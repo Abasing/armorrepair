@@ -184,8 +184,14 @@ after a live server replied with an unexpected wording.
 - The real engine must stay Minecraft-free behind `GamePort`/`HelperLink`;
   the moment a Minecraft import sneaks back into `NativeFlow`, the test
   classpath breaks and that IS the test failing early - keep it that way.
-- `log4j-api` is the only third-party jar the headless runtime needs; any
-  copy from the Gradle caches works (run.sh searches them).
+- **log4j must not be an environment dependency**: CI containers keep
+  their Gradle homes in unpredictable places, and the first CI run died
+  hunting for a log4j-api jar. run.sh now compiles a ~40-line test stub
+  (headless/stubs) and only uses a real jar when one turns up. The stub's
+  Logger MUST be an INTERFACE - the compiled engine classes issue
+  invokeinterface calls against log4j's interface, and a stub class fails
+  with IncompatibleClassChangeError. `HEADLESS_FORCE_LOG4J_STUB=1` forces
+  the fallback so it can be exercised anywhere.
 - A simulated "restarted" helper must NOT re-arm its death counter
   (`SimLink.retired`) - a real restart yields a healthy process; re-failing
   after N commands made the rollback path fail a test that was correct.
