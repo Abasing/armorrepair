@@ -25,4 +25,4 @@ Thumbs.db
 
 # test rig output
 testrig/**/logs/
-native/helper_mock/
+native/helper_mock

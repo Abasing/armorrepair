@@ -184,6 +184,15 @@ jobs:
           fi
           git add build.gradle
           git commit -m "release: $TAG - version bump [skip ci]"
+          # The bump is committed now - any REMAINING dirt is checkout noise
+          # from the container run (it would block the pull --rebase below).
+          # Show it, then discard it.
+          if ! git diff --quiet || ! git diff --cached --quiet; then
+            echo "::warning::unexpected dirty files after the bump commit (discarded):"
+            git status --porcelain || true
+            git checkout -- . || true
+            git reset --hard HEAD >/dev/null
+          fi
           for attempt in 1 2; do
             if git pull --rebase origin develop && git push origin develop; then
               echo "bump pushed as $(git rev-parse --short HEAD)"
