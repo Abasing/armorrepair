@@ -29,6 +29,14 @@ regions are 18x18 (`isPointInRegion` allows x/y in `[pos-1, pos+17]`).
   moves the displaced item via `InventoryPlayer.getFirstEmptyStack`, which
   scans the hotbar first. This is the v1.x "my sword jumped to another
   slot" bug. Armor <-> EMPTY hotbar slot is a pure two-way exchange.
+- **Mode-2 (slotClick) exact semantics, verified line by line in the
+  decompiled `Container.slotClick`**: the clicked stack is COPIED to the
+  hotbar slot first; only when the displaced hotbar item cannot enter the
+  clicked slot (e.g. a sword into an armor slot) is it relocated through
+  `getFirstEmptyStack` (which scans `mainInventory` 0-35 = hotbar 0-8 FIRST,
+  then the main rows) - and the swap is refused outright when no empty
+  slot exists. `SimGame.swapMode2` in `headless/` is a transcription of
+  that code and must stay in sync with it.
 - `keyTyped` in `GuiContainer` handles ESC/inventory-key close itself, then
   calls `checkHotbarKeys(keyCode)`, then the drop/pick-block keys (Q over a
   hovered slot drops it!). Overriding `keyTyped` does NOT block
@@ -45,6 +53,27 @@ regions are 18x18 (`isPointInRegion` allows x/y in `[pos-1, pos+17]`).
   `C16PacketClientStatus(OPEN_INVENTORY_ACHIEVEMENT)` +
   `displayGuiScreen(new GuiInventory)` - bit-identical when the mod issues
   the same two calls (verified in the decompiled `runTick`).
+- **The runTick keybind loops are gated on `currentScreen == null`**
+  (verified): with a screen open, E goes to `GuiContainer.keyTyped` (close),
+  digits go to `checkHotbarKeys` (swap the hovered slot). That is why the
+  exe presses E once with no screen open (open) and once with the screen
+  open (close) - the SAME key, two different vanilla paths, exactly like a
+  player.
+- **`GuiOpenEvent` (Forge 1.8.9)** fires from `displayGuiScreen` with a
+  PUBLIC `gui` field - assigning a replacement instance swaps the screen
+  that opens. This is how the guarded twins survive the exe-opened screens:
+  the vanilla client opens the real screen for a real key press, the event
+  handler swaps in `GuardedInventory`/`GuardedChat` while a flow is active.
+- `GuiChat.inputField` is protected (SRG `field_146415_a`) - readable from
+  a subclass (the guarded chat) and reflectively (both names) otherwise.
+- **TWO armor-index conventions exist in this codebase and they are
+  OPPOSITE**: `RepairBrain.Snapshot.armor[]` is BOOTS-first
+  (`armor[0]=boots .. armor[3]=helmet`, read as container slot `8-i`), while
+  `NativeFlow`/`GamePort.armorView` is HELMET-first (`armorIndex 0..3` =
+  container slot `5+armorIndex`). The initial McPort read the armor slots
+  with the inverted formula (helmet verified against the boots slot) - the
+  headless test caught it before it ever shipped. Keep the mapping comments
+  at both boundaries and never "simplify" them apart.
 - Forge 1.8.9 has **no outgoing chat event** (only
   `ClientChatReceivedEvent`; `ClientChatEvent` came much later). To make
   sure the typed command cannot be corrupted, the flow READS BACK the chat
@@ -149,6 +178,19 @@ after a live server replied with an unexpected wording.
 - The GitHub job-logs endpoint redirects to signed blob storage - do not
   send the Authorization header to the redirect target (403 signature
   error); follow the Location header without it.
+
+## Headless-test facts (headless/)
+
+- The real engine must stay Minecraft-free behind `GamePort`/`HelperLink`;
+  the moment a Minecraft import sneaks back into `NativeFlow`, the test
+  classpath breaks and that IS the test failing early - keep it that way.
+- `log4j-api` is the only third-party jar the headless runtime needs; any
+  copy from the Gradle caches works (run.sh searches them).
+- A simulated "restarted" helper must NOT re-arm its death counter
+  (`SimLink.retired`) - a real restart yields a healthy process; re-failing
+  after N commands made the rollback path fail a test that was correct.
+- Wall-clock is fine: the flow already polls at 5 ms, so a whole 10-scenario
+  suite with 1 s timeouts runs in a few seconds. No tick simulation needed.
 
 ## Environment / process rules
 

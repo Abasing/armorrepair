@@ -3,16 +3,20 @@
 [![build](https://github.com/Abasing/armorrepair/actions/workflows/build.yml/badge.svg)](https://github.com/Abasing/armorrepair/actions/workflows/build.yml)
 [![release](https://github.com/Abasing/armorrepair/actions/workflows/release.yml/badge.svg)](https://github.com/Abasing/armorrepair/actions/workflows/release.yml)
 
-Client-side armor repair keybind for Forge 1.8.9. Press one key and the mod
-repairs exactly ONE armor piece - the most damaged one you are wearing -
-through the server's `/repair hand` command, then puts it back on and selects
-your splash healing potion. Nothing automatic, nothing silent: every repair
-is a deliberate keypress.
+Client-side armor repair keybind for Forge 1.8.9. Press the repair key
+(default **Y**, twice - see the double-press safety) and the mod repairs
+exactly ONE armor piece - the most damaged one you are wearing - through the
+server's `/repair hand` command, then puts it back on and selects your splash
+healing potion. Nothing automatic, nothing silent: every repair is a
+deliberate keypress.
 
-**v4.0.0 is a behavior change:** the automatic durability scan is gone.
-Repairs are manual (keybind or `/armorrepair repair`), one piece per press,
-with spam protection, a debug toggle, and click safety while a flow runs.
-The [CHANGELOG](CHANGELOG.md) has the full history.
+**v4.1.0:** the mod is a pure coordinator now - the external helper exe
+performs EVERY game-visible action at the OS level, including opening the
+inventory and the chat with the real E/T keys; a headless end-to-end test
+(139 checks) runs the real flow engine against a faithful simulator of the
+vanilla mechanics on every push. **v4.0.0** removed the automatic durability
+scan (manual repairs only). The [CHANGELOG](CHANGELOG.md) has the full
+history.
 
 - [How it works](#how-it-works)
 - [The repair keybind](#the-repair-keybind)
@@ -26,14 +30,16 @@ The [CHANGELOG](CHANGELOG.md) has the full history.
 Two input modes, selected by `inputMode` in the config:
 
 - **`exe` (default)** - an external helper exe (owned by the mod, unpacked
-  from its jar, killed automatically when Minecraft exits) performs every
-  game-visible action as REAL input: the cursor is moved onto the armor slot
-  with a genuine `SendInput` event, the hotbar digit keys, the chat typing
-  and the Enter are posted as real window messages. The vanilla client
-  builds and sends every packet itself. The mod only READS state to verify
-  each step - and it verifies the hover before every key press: the flow
-  refuses to press anything unless the game itself confirms the armor slot
-  as the hovered one (`GuiContainer.theSlot`).
+  to `config/armorrepair/`, killed automatically when Minecraft exits)
+  performs every game-visible action as REAL input: the inventory and chat
+  keys are pressed for real (the vanilla client opens the screens and sends
+  C16/C0D itself), the cursor is moved onto the armor slot with a genuine
+  `SendInput` event, the hotbar digit keys, the chat typing and the Enter
+  are posted as real window messages. The vanilla client builds and sends
+  every packet itself. The mod only READS state to verify each step - and
+  it verifies the hover before every key press: the flow refuses to press
+  anything unless the game itself confirms the armor slot as the hovered
+  one (`GuiContainer.theSlot`).
 - **`packet` (fallback)** - the v2.x path: the mod itself performs the
   `PlayerControllerMP.windowClick` mode-2 swaps, C09 held-item changes and
   `sendChatMessage` inside a vanilla C16/C0D inventory-screen session.
@@ -41,14 +47,14 @@ Two input modes, selected by `inputMode` in the config:
 In exe mode the flow is:
 
 ```
-keybind press
- ├─ inventory opens (C16 + guarded screen, packet-identical to pressing E)
+double-Y (the keybind)
+ ├─ inventory key pressed through the exe (the vanilla E path: C16 + screen)
  ├─ cursor moves onto the armor slot (real SendInput)
  ├─ hover VERIFIED via GuiContainer.theSlot   <- hard abort if it is not
  ├─ digit key                                 <- vanilla mode-2 swap packet
- ├─ inventory closes (C0D)
+ ├─ inventory key pressed again               <- vanilla close path (C0D)
  ├─ digit key                                 <- vanilla selects the slot (C09)
- ├─ chat opens, "/repair hand" is TYPED, field READ BACK, Enter (C01)
+ ├─ chat key pressed (T), "/repair hand" TYPED, field READ BACK, Enter (C01)
  ├─ server confirms (chat pattern or durability sync)
  ├─ the same verified swap puts the piece back on
  └─ the splash healing potion is selected; your cursor returns where it was
@@ -60,9 +66,13 @@ can never drop or shuffle items mid-swap (`guardInput`, default on).
 
 ## The repair keybind
 
-Default **R**, rebindable under Options > Controls > Armor Repair.
+Default **Y**, rebindable under Options > Controls > Armor Repair.
 
-- exactly ONE piece per press: the equipped piece with the **lowest
+- **double-press safety (default on)**: the key must be pressed TWICE within
+  half a second before a flow starts - a single accidental press mid-fight
+  does nothing but draw one gray hint line. Toggle with
+  `/armorrepair safety on|off`.
+- exactly ONE piece per trigger: the equipped piece with the **lowest
   remaining durability in percent** (ties: largest absolute damage). Pieces
   at 100% are never touched.
 - requires an **empty hotbar slot** bound to a keyboard key (the helper
@@ -79,6 +89,7 @@ Default **R**, rebindable under Options > Controls > Armor Repair.
 | `status` | state, keybind, input mode, helper exe, cooldown, config summary |
 | `repair` | trigger ONE flow now - the same thing the keybind does |
 | `debug [on\|off]` | toggle the verbose console narrative (default off, persisted) |
+| `safety [on\|off]` | toggle the double-press requirement (default on, persisted) |
 | `on` / `off` | enable/disable the keybind and `/armorrepair repair` |
 | `test` | one narrated diagnostic flow with a PASS/FAIL verdict (a server permission denial counts as PASS - it proves the chain works) |
 | `reload` | re-read `config/armorrepair.cfg` |
@@ -95,6 +106,7 @@ shown by `/armorrepair status`. Highlights:
 | `command` | `/repair hand` | the command typed into chat while the piece is held |
 | `successPattern` | SkyPVP line | regex matched against the server's reply |
 | `cooldownTicks` | `20` | anti-spam cooldown after every flow |
+| `requireDoublePress` | `true` | the repair key must be pressed twice (safety) |
 | `preferHealPotion` | `true` | select the hotbar splash healing potion afterwards |
 | `guardInput` | `true` | block your clicks/keys on the flow's screens |
 | `debug` | `false` | verbose console narrative (`/armorrepair debug` toggles) |
@@ -107,9 +119,10 @@ shown by `/armorrepair status`. Highlights:
   mode for that flow and warns once in chat.
 - Antivirus note: the helper is an unsigned ~72 KB binary that moves the
   cursor and posts window input; some AVs may flag it. Whitelist
-  `%TEMP%\armorrepair-helper*\ArmorRepairHelper.exe` (or the mod jar) if it
-  gets quarantined - `/armorrepair status` shows whether it is running,
-  `/armorrepair restart` retries.
+  `<gameDir>/config/armorrepair/ArmorRepairHelper.exe` (or the mod jar) if
+  it gets quarantined - `/armorrepair status` shows whether it is running,
+  `/armorrepair restart` retries. The exe lives in the mod's config folder
+  (NOT a temp dir), with a README.txt next to it explaining what it is.
 
 ## Building
 
@@ -129,6 +142,8 @@ Rebuild it from `native/ArmorRepairHelper.c` when the protocol changes:
 x86_64-w64-mingw32-clang -O2 -Wall -Wextra -static \
     -o ArmorRepairHelper.exe native/ArmorRepairHelper.c -luser32
 bash native/protocol_test.sh        # protocol regression test (mock build)
+bash headless/run.sh                # headless END-TO-END test (139 checks:
+                                    #   the real flow engine vs the simulator)
 ```
 
 Full toolchain reconstruction (including JDK 8 / Gradle / mingw downloads)

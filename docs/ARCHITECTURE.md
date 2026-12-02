@@ -8,17 +8,28 @@ the design live in [ENGINEERING_LOG.md](ENGINEERING_LOG.md).
 ```
 net.zaminmc.armorrepair
  ├─ ArmorRepair            @Mod entry: config, keybind, helper startup, shutdown hook
- ├─ ArmorRepairHandler     the Forge adapter: tick pump, snapshot builder, output adapter
- ├─ RepairKeybind          the "repair armor" keybind (default R) + spam drain
- ├─ ArmorRepairCommand     /armorrepair (status|repair|debug|on|off|test|reload|restart)
+ ├─ ArmorRepairHandler     the Forge adapter: tick pump, snapshot builder, output adapter,
+ │                         GuiOpenEvent guarded-screen swap
+ ├─ RepairKeybind          the "repair armor" keybind (default Y) + spam drain +
+ │                         double-press safety (requireDoublePress)
+ ├─ ArmorRepairCommand     /armorrepair (status|repair|debug|safety|on|off|test|reload|restart)
  ├─ ArmorRepairConfig      config/armorrepair.cfg
  ├─ RepairBrain            PURE state machine (no Minecraft imports, unit-testable)
  └─ helper/
+     ├─ NativeFlow         the exe-driven flow - PURE ENGINE, no Minecraft imports
+     ├─ GamePort           the seam: every state read the flow needs
+     ├─ McPort             GamePort against the live client (reflection + client-thread hops)
+     ├─ HelperLink         the seam: every exe command the flow issues
+     ├─ BridgeLink         HelperLink onto the HelperBridge process protocol
      ├─ HelperBridge       owns the exe process: unpack, spawn, line protocol, heartbeat
-     ├─ NativeFlow         the exe-driven flow (runs on the ArmorRepair-Native executor)
      ├─ GuardedScreens     GuardedInventory / GuardedChat - the flow's own screens
      ├─ InputGuard         the announcement gate that separates flow input from player input
-     └─ WinKeys            LWJGL keycode <-> Windows VK mapping
+     └─ WinKeys            LWJGL keycode <-> Windows VK mapping (both directions)
+headless/                        (NOT in the jar - the end-to-end test rig)
+ ├─ SimGame                faithful vanilla-1.8.9-mechanics simulator (implements GamePort)
+ ├─ SimLink                the fake exe (implements HelperLink) + fault injection
+ ├─ HeadlessTest           10 scenarios / 139 checks driving the REAL NativeFlow
+ └─ run.sh                 compile + run (also runs in CI on every push)
 native/
  ├─ ArmorRepairHelper.c    the helper exe source (protocol v4)
  ├─ protocol_test.sh       protocol regression test (Linux mock build)
@@ -35,12 +46,14 @@ performs the game-visible actions:
 | swaps | real digit key over a verified hover -> vanilla `checkHotbarKeys` sends the mode-2 click | `PlayerControllerMP.windowClick(0, slot, hotbar, 2)` |
 | held item | real digit key -> vanilla `runTick` sends C09 | `inventory.currentItem` + C09 packet |
 | command | real WM_CHAR typing + Enter -> vanilla GuiChat sends C01 | `sendChatMessage` |
-| inventory screen | C16 + `displayGuiScreen(GuardedInventory)` (identical packets to the E key) | C16 + GuiInventory (guiAssist) |
+| inventory screen | real inventory key press (E) -> vanilla `runTick` opens C16 + GuiInventory; E again closes through `GuiContainer.keyTyped` (C0D) | C16 + GuiInventory (guiAssist) |
+| chat screen | real chat key press (T) -> vanilla `runTick` opens GuiChat | (packet mode never opens chat) |
 | who builds packets | the vanilla client, always | the mod, through vanilla controller calls |
 
 `exe` exists because the server owner wants every action to look exactly
-like a player. `packet` stays as the emergency fallback (non-Windows,
-antivirus quarantine) and is also the mode the headless test rig drives.
+like a player - the mod is ONLY the coordinator: it reads state, plans,
+tells the helper what to do and verifies every step. `packet` stays as the
+emergency fallback (non-Windows, antivirus quarantine).
 
 ## RepairBrain - the pure state machine
 
@@ -83,18 +96,24 @@ the v1.x "my sword jumped to another slot" bug. Armor <-> empty hotbar slot
 is a pure two-way exchange: nothing else can move. When no empty slot
 exists, the request is refused BEFORE anything is clicked.
 
-## NativeFlow - the exe-driven flow
+## NativeFlow - the pure exe-driven flow
 
 `NativeFlow` runs on a single background executor
-(`ArmorRepair-Native`) while the brain waits in `NATIVE`. Everything the
-flow does to the game is either a READ (screens, inventory, `theSlot`) or a
-command to the helper exe. Phases:
+(`ArmorRepair-Native`) while the brain waits in `NATIVE`. It has **no
+Minecraft imports**: every state read goes through the `GamePort` seam
+(production: `McPort`; the headless test: `SimGame`) and every action goes
+through `HelperLink` (production: `BridgeLink` -> `HelperBridge`; the test:
+`SimLink`). The flow logic is therefore exactly the code that ships in the
+jar AND exactly the code the headless test verifies. Phases:
 
-- **A - armor to hotbar**: open the guarded inventory, aim the cursor at the
-  armor slot, VERIFY the hover, press the digit, wait for the piece to land
-  in the staging slot (with misfire diagnosis on timeout), close.
-- **B - select + command**: digit key (hotbar select, no screen open), open
-  the guarded chat, type the command, READ BACK the input field, Enter.
+- **A - armor to hotbar**: exe presses the inventory key (vanilla E path
+  opens the screen), aim the cursor at the armor slot, VERIFY the hover,
+  press the digit, wait for the piece to land in the staging slot (with
+  misfire diagnosis on timeout), exe presses the inventory key again
+  (vanilla close path).
+- **B - select + command**: digit key (hotbar select, no screen open), exe
+  presses the chat key (vanilla T path), type the command, READ BACK the
+  input field, Enter.
 - **C - confirm**: poll the server reply queue (success regex / permission
   denial / failure markers) and the synced durability; timeout = rollback.
 - **D - restore**: the same verified swap, reversed; one re-press retry if
@@ -102,8 +121,8 @@ command to the helper exe. Phases:
 - **E - finish**: select the splash healing potion (or the original slot).
 
 Every exit path funnels through `cleanupQuietly()`: guard down, cursor
-restored (`MREST`), and any screen the FLOW opened closed (never a screen
-the player opened - those are never the guarded classes).
+restored (`MREST`), and any screen the flow has open closed through the
+exe (the mod-side close only runs when the helper is dead).
 
 ### The verified hover (the core safety property)
 
@@ -123,19 +142,25 @@ unless the game itself confirms the intended slot as hovered:
    slot means the player's cursor moved between verify and press - the flow
    reports exactly how to undo it by hand (the armor never left the body).
 
-### Why the mod opens the screens itself
+### The exe opens the screens (and the guard survives it)
 
-The vanilla E key path is `C16PacketClientStatus(OPEN_INVENTORY)` +
-`displayGuiScreen(new GuiInventory)` (verified in the decompiled `runTick`).
-The mod performs the same two calls with a `GuardedInventory` - bit-identical
-on the wire, plus three wins: the screen class is ours (click safety), the
-inventory keybind no longer needs to be keyboard-bound, and there is one
-less key-press round trip. The swap digits, hover, typing and Enter remain
-REAL input.
+v4.1.0 made the split strict: the mod never calls `displayGuiScreen` or
+`closeScreen` for a flow. The helper presses the player's REAL keybinds -
+the inventory key to open (the vanilla `runTick` path sends C16 and opens
+the screen itself), the inventory key again to close (the vanilla
+`GuiContainer.keyTyped` path, C0D), the chat key to open the chat. The
+click/key guard survives through `GuiOpenEvent`: while a flow is active,
+`ArmorRepairHandler.onGuiOpen` replaces the about-to-open vanilla
+`GuiInventory`/`GuiChat` with its guarded twin, so the screen the exe just
+opened is click-dead for the player while only announced keys pass. When no
+flow runs, the event handler does nothing - the player's own screens are
+never touched. A mouse-bound inventory/chat keybind is refused with a clean
+message before anything is pressed.
 
 ## GuardedScreens + InputGuard - click safety
 
-While a flow runs, its screens belong to the flow:
+While a flow runs, the screens it caused are guarded (the exe opens them
+with real keys; `GuiOpenEvent` swaps in the guarded twins - see above):
 
 - `GuardedInventory`: `mouseClicked` / `mouseClickMove` / `mouseReleased`
   are no-ops (the flow never clicks - it hovers and presses digits), and
@@ -158,9 +183,11 @@ While a flow runs, its screens belong to the flow:
 See [HELPER_PROTOCOL.md](HELPER_PROTOCOL.md) for the line protocol and
 [../native/README.md](../native/README.md) for builds. Key properties:
 
-- owned by the mod: unpacked from the jar to a temp dir, spawned with the
-  JVM pid, killed by three independent mechanisms (shutdown hook + QUIT,
-  stdin EOF, process-handle watcher in the exe);
+- owned by the mod: unpacked from the jar into the mod's config folder
+  (`<gameDir>/config/armorrepair/ArmorRepairHelper.exe`, v4.1.0 - a temp
+  dir hid it from users and disk cleanup), spawned with the JVM pid,
+  killed by three independent mechanisms (shutdown hook + QUIT, stdin EOF,
+  process-handle watcher in the exe);
 - keyboard input only ever goes to the Minecraft window (pid + `LWJGL`
   window class); mouse moves only ever go to screen coordinates inside the
   Minecraft window rect and never outside the virtual desktop;

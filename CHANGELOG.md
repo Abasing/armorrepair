@@ -3,6 +3,58 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.1.0] - unreleased
+
+The mod becomes a pure coordinator, the exe does everything, and the whole
+flow is now verified end to end by a headless live test.
+
+### Added
+
+- **Double-press safety** (`requireDoublePress`, default on, runtime command
+  `/armorrepair safety [on|off]`): the repair key must be pressed TWICE
+  within half a second before a flow starts - a single accidental press
+  mid-fight does nothing but draw one gray hint line ("Press Y again to
+  repair"). The default repair key moves from R to **Y**.
+- **Headless end-to-end test** (`headless/`, 139 checks, runs in CI on
+  every push): the flow engine was split behind two seams (`GamePort` for
+  every state read, `HelperLink` for every exe command), making `NativeFlow`
+  itself Minecraft-free - so the test drives the REAL engine, the exact
+  class that ships in the jar, against `SimGame`, a faithful simulator of
+  the vanilla 1.8.9 mechanics transcribed from the decompiled sources
+  (runTick key handling, the GuiContainer close/hotbar-swap paths,
+  `Container.slotClick` mode 2 including the `getFirstEmptyStack`
+  relocation, GuiChat typing, the `isPointInRegion` hover math). Scenarios:
+  both happy paths, permission/refusal/timeout rollbacks, the 3.0.0
+  hover-drift bug as a permanent regression (wrong coordinates now PROVEN to
+  mean a hard abort with nothing pressed), corrupted typing caught by the
+  read-back, a mid-flow helper death recovered through the exe, the
+  dead-player catastrophic path, and the brain's gating. Every scenario
+  asserts the click-safety invariant: no digit is ever pressed while any
+  slot other than the target armor slot is hovered, and nothing outside the
+  armor slot and the staging slot ever moves.
+
+### Changed
+
+- **The exe now opens and closes every screen with real key presses** - the
+  mod never calls `displayGuiScreen`/`closeScreen` for a flow anymore. The
+  helper presses the player's real inventory key (the vanilla `runTick` E
+  path sends C16 and opens the screen; pressing it again closes through the
+  vanilla `GuiContainer.keyTyped` path, C0D) and the real chat key (the
+  vanilla T path). The click/key guard survives through `GuiOpenEvent`:
+  while a flow is active the freshly opened vanilla screen is swapped for
+  its guarded twin, so the player's clicks stay dead mid-flow (Esc and the
+  inventory key always work).
+- The helper exe unpacks to the mod's config folder
+  (`<gameDir>/config/armorrepair/ArmorRepairHelper.exe`, with a README.txt)
+  instead of a temp directory - visible to users, survives disk cleanup,
+  refreshed from the jar whenever the bundled bytes change.
+
+### Fixed
+
+- `McPort` initially read the armor slots with an inverted index convention
+  (helmet verified against the boots slot) - caught by the new headless
+  test before it ever shipped.
+
 ## [4.0.0] - unreleased
 
 Manual repairs, verified hovers, click safety, automated dev releases.
