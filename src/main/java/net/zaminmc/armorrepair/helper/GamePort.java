@@ -10,9 +10,13 @@ import net.zaminmc.armorrepair.RepairBrain;
  * implements this interface with a faithful simulator of the vanilla
  * 1.8.9 mechanics and runs the REAL flow logic against it.
  *
- * All reads are safe to call from the ArmorRepair-Native executor thread;
- * the production implementation ({@link McPort}) hops to the client thread
- * where the vanilla classes require it.
+ * All reads are designed to be called from the ArmorRepair-Native executor
+ * thread. The production implementation ({@link McPort}) hops to the client
+ * thread for the reads that need consistent layout state ({@link #slotGuiPoint},
+ * {@link #emergencyCloseScreen}) and reads simple fields (screen kind, item
+ * views, hovered slot, chat text) directly - such a read can see a state that
+ * is at most one frame old, which the flow's polling design absorbs; it never
+ * MUTATES game state off-thread.
  */
 public interface GamePort {
 
