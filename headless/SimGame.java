@@ -1,0 +1,479 @@
+package net.zaminmc.armorrepair.helper;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import net.zaminmc.armorrepair.RepairBrain;
+
+/**
+ * THE HEADLESS LIVE GAME - a faithful model of the vanilla 1.8.9 client
+ * mechanics the exe flow depends on, implementing {@link GamePort} so the
+ * REAL {@link NativeFlow} logic can be driven end to end without a
+ * Minecraft window ("headless live test").
+ *
+ * Every mechanic below was taken from the decompiled 1.8.9 sources, not
+ * from memory (see docs/ENGINEERING_LOG.md):
+ *
+ *   - runTick key handling (currentScreen == null): the inventory key sends
+ *     C16 and opens GuiInventory; the chat key opens GuiChat; hotbar digits
+ *     set inventory.currentItem (+ C09).
+ *   - GuiContainer.keyTyped: ESC / the inventory key close the screen
+ *     (EntityPlayerSP.closeScreen -> C0D); digits go to checkHotbarKeys.
+ *   - checkHotbarKeys: with nothing held on the cursor and a slot hovered,
+ *     the digit swaps THE HOVERED SLOT with the hotbar slot (windowClick
+ *     mode 2).
+ *   - Container.slotClick mode 2 (verified line by line): the clicked stack
+ *     goes to the hotbar slot; when the displaced hotbar item cannot enter
+ *     the clicked slot it is RELOCATED through getFirstEmptyStack (hotbar
+ *     scanned FIRST) - the v1.x "sword jump"; a swap with an empty hotbar
+ *     slot is a pure two-way exchange.
+ *   - GuiChat: ESC closes without sending; Enter sends the field as C01 and
+ *     closes; typed characters append to the field.
+ *   - GuiContainer hover: a slot is hovered when the GUI-space cursor is in
+ *     [pos-1, pos+17] of its 18x18 cell (isPointInRegion with 16x16).
+ */
+final class SimGame implements GamePort {
+
+    // ------------------------------------------------------------- geometry
+
+    /** Window client area on screen (matches the helper mock: 100,50,854,480). */
+    static final int WIN_X = 100, WIN_Y = 50, WIN_W = 854, WIN_H = 480;
+    /** GUI (scaled) resolution: 854x480 client pixels at GUI scale 2. */
+    static final int GUI_W = 427, GUI_H = 240;
+    static final int GUI_LEFT = (GUI_W - 176) / 2;   // GuiContainer.initGui arithmetic
+    static final int GUI_TOP = (GUI_H - 166) / 2;
+
+    /** ContainerPlayer slot layout (GUI units, top-left of each cell). */
+    static final int[] SLOT_X = new int[45];
+    static final int[] SLOT_Y = new int[45];
+
+    static {
+        SLOT_X[0] = 144; SLOT_Y[0] = 36;                     // crafting result
+        int[] gridX = {88, 106};                             // 2x2 craft grid 1-4
+        for (int i = 0; i < 4; i++) {
+            SLOT_X[1 + i] = gridX[i % 2];
+            SLOT_Y[1 + i] = 26 + 18 * (i / 2);
+        }
+        for (int k = 0; k < 4; k++) {                        // armor 5-8 (helmet..boots)
+            SLOT_X[5 + k] = 8;
+            SLOT_Y[5 + k] = 8 + 18 * k;
+        }
+        for (int i = 0; i < 27; i++) {                       // main 9-35
+            SLOT_X[9 + i] = 8 + 18 * (i % 9);
+            SLOT_Y[9 + i] = 84 + 18 * (i / 9);
+        }
+        for (int i = 0; i < 9; i++) {                        // hotbar 36-44
+            SLOT_X[36 + i] = 8 + 18 * i;
+            SLOT_Y[36 + i] = 142;
+        }
+    }
+
+    // ------------------------------------------------------------ test items
+
+    /** Simple stack record (id/count/damage/maxDamage). */
+    static final class Stack {
+        final int id;
+        final int count;
+        int damage;
+        final int maxDamage;
+
+        Stack(int id, int count, int damage, int maxDamage) {
+            this.id = id;
+            this.count = count;
+            this.damage = damage;
+            this.maxDamage = maxDamage;
+        }
+
+        RepairBrain.ItemView view() {
+            return new RepairBrain.ItemView(id, count, damage, maxDamage);
+        }
+    }
+
+    // helmet id 1, chestplate 2, leggings 3, boots 4 (fake ids; armor slots
+    // 5..8 accept exactly their own type), splash heal potion id 5
+    static final int HELMET = 1, CHEST = 2, LEGS = 3, BOOTS = 4, POTION = 5;
+    static final int[] ARMOR_IDS = {HELMET, CHEST, LEGS, BOOTS};
+
+    // ---------------------------------------------------------------- state
+
+    final Stack[] slots = new Stack[45];     // window 0 container slots
+    int currentItem = 0;                     // held hotbar index
+    int screen = SCREEN_NONE;
+    String chatField = "";
+    volatile boolean playerAlive = true;
+    int cursorX = 600, cursorY = 400;        // the player's cursor (screen coords)
+
+    // keybinds (LWJGL keycodes - defaults: E=18 inventory, T=20 chat, 1..9 = 2..10)
+    final int[] hotbarKeys = {2, 3, 4, 5, 6, 7, 8, 9, 10};
+    int inventoryKey = 18;
+    int chatKey = 20;
+
+    // --------------------------------------------------------------- server
+
+    /** What the fake server does with "/repair hand". */
+    enum ServerMode { REPAIR_HELD, PERMISSION_DENIED, REFUSE, SILENT }
+
+    volatile ServerMode serverMode = ServerMode.REPAIR_HELD;
+    volatile long serverDelayMs = 40;
+
+    /** Command lines that actually reached the server (C01 payloads). */
+    final List<String> serverReceived = new ArrayList<String>();
+    /** Everything that happened, for the assertions ("C16 open", "swap ...", ...). */
+    final List<String> events = new ArrayList<String>();
+    /**
+     * Every digit key pressed while the inventory screen was open:
+     * {vk, hoveredContainerSlot, hotbarIndex} - the click-safety assertions
+     * run over this (a digit may only ever be pressed over the target slot).
+     */
+    final List<int[]> digitPressesInInventory = new ArrayList<int[]>();
+
+    private final ScheduledExecutorService server =
+            Executors.newSingleThreadScheduledExecutor(new java.util.concurrent.ThreadFactory() {
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "SimGame-Server");
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+
+    // ------------------------------------------------------- input handling
+
+    /** Apply one exe key press (a VK) with the vanilla semantics. */
+    void pressVk(int vk) {
+        int lwjgl = WinKeys.unmap(vk);
+        if (lwjgl < 0) {
+            events.add("UNMAPPED VK 0x" + Integer.toHexString(vk));
+            return;
+        }
+        if (screen == SCREEN_NONE) {
+            // Minecraft.runTick, currentScreen == null
+            if (lwjgl == inventoryKey) {
+                screen = SCREEN_INVENTORY;
+                events.add("C16 OPEN_INVENTORY + GuiInventory");
+            } else if (lwjgl == chatKey) {
+                screen = SCREEN_CHAT;
+                chatField = "";
+                events.add("open chat (GuiChat)");
+            } else {
+                int digit = hotbarDigit(lwjgl);
+                if (digit >= 0) {
+                    currentItem = digit;
+                    events.add("C09 held " + digit);
+                }
+            }
+        } else if (screen == SCREEN_INVENTORY) {
+            // GuiContainer.keyTyped
+            if (lwjgl == 1 || lwjgl == inventoryKey) {   // ESC or the inventory key
+                screen = SCREEN_NONE;
+                events.add("C0D CloseWindow(0)");
+            } else {
+                int digit = hotbarDigit(lwjgl);
+                if (digit >= 0) {
+                    int hovered = hoveredContainerSlot();
+                    digitPressesInInventory.add(new int[]{vk, hovered, digit});
+                    // GuiContainer.checkHotbarKeys: needs a hovered slot and
+                    // nothing held on the cursor (the sim never holds one)
+                    if (hovered >= 0) {
+                        events.add("C0E click window=0 slot=" + hovered
+                                + " button=" + digit + " mode=2 (swap)");
+                        swapMode2(hovered, digit);
+                    } else {
+                        events.add("digit " + (digit + 1) + " over NO slot - vanilla no-op");
+                    }
+                }
+            }
+        } else if (screen == SCREEN_CHAT) {
+            // GuiChat.keyTyped
+            if (lwjgl == 1) {
+                screen = SCREEN_NONE;
+                events.add("close chat (Esc, nothing sent)");
+            } else if (lwjgl == 28) {   // Enter
+                String line = chatField;
+                screen = SCREEN_NONE;
+                chatField = "";
+                events.add("C01 ChatMessage \"" + line + "\"");
+                serverReceived.add(line);
+                serverHandle(line);
+            }
+            // other keys reach the text box as typing; modeled via typeCharRun
+        }
+    }
+
+    /** Apply an MCHAR run (WM_CHAR characters into the chat field). */
+    void typeCharRun(String text) {
+        if (screen != SCREEN_CHAT) {
+            events.add("TYPE while no chat open (dropped): \"" + text + "\"");
+            return;
+        }
+        chatField += text;
+    }
+
+    /** The fake server handles one received command line. */
+    private void serverHandle(final String line) {
+        final ServerMode mode = serverMode;
+        final long delay = serverDelayMs;
+        server.schedule(new Runnable() {
+            public void run() {
+                if (!"/repair hand".equals(line)) {
+                    pushChat("Unknown command. Type /help for help.");
+                    return;
+                }
+                if (mode == ServerMode.SILENT) return;   // the timeout test
+                if (mode == ServerMode.PERMISSION_DENIED) {
+                    pushChat("I'm sorry, but you do not have permission to execute this command."
+                            + " Please contact the server administrators if you believe that"
+                            + " this is in error.");
+                    return;
+                }
+                if (mode == ServerMode.REFUSE) {
+                    pushChat("You cannot afford to repair this item.");
+                    return;
+                }
+                // REPAIR_HELD: repair the held item, sync the inventory, reply
+                Stack held = slots[36 + currentItem];
+                if (held == null || held.maxDamage <= 0) {
+                    pushChat("You must be holding a repairable item.");
+                    return;
+                }
+                held.damage = 0;   // S2F WindowItems durability sync
+                events.add("SERVER repaired held (slot " + (36 + currentItem) + ")");
+                pushChat("Your item in hand has been repaired.");
+            }
+        }, delay, TimeUnit.MILLISECONDS);
+    }
+
+    /** The server pushes a chat line - arrives like the Handler's chat event. */
+    private void pushChat(String line) {
+        events.add("SERVER chat: \"" + line + "\"");
+        NativeFlow.REPLY_QUEUE.add(line);
+    }
+
+    // ---------------------------------------------- vanilla container logic
+
+    /**
+     * Container.slotClick mode 2, transcribed from the decompiled 1.8.9
+     * source: the clicked stack goes to the hotbar slot; a displaced hotbar
+     * item that cannot enter the clicked slot is relocated through
+     * getFirstEmptyStack (hotbar scanned first) - the "sword jump".
+     */
+    private void swapMode2(int slotId, int hotbarIdx) {
+        Stack hotbar = slots[36 + hotbarIdx];      // getStackInSlot(button) == hotbar
+        Stack clicked = slots[slotId];
+        boolean hotbarValidForSlot = isValidForSlot(slotId, hotbar);
+        if (clicked != null) {
+            boolean ok = hotbar == null || hotbarValidForSlot;
+            int firstEmptyMain = -1;              // mainInventory index, 0-8 = hotbar
+            if (!ok) {
+                firstEmptyMain = firstEmptyStack();
+                ok = firstEmptyMain > -1;
+            }
+            if (!ok) {
+                events.add("  swap REFUSED (displaced item cannot enter slot, no empty slot)");
+                return;
+            }
+            slots[36 + hotbarIdx] = clicked;      // clicked stack -> hotbar
+            if (hotbar != null && !hotbarValidForSlot) {
+                if (firstEmptyMain > -1) {
+                    slots[toContainerSlot(firstEmptyMain)] = hotbar;   // relocated
+                    slots[slotId] = null;
+                    events.add("  displaced hotbar item relocated to container slot "
+                            + toContainerSlot(firstEmptyMain) + " (the sword jump)");
+                }
+            } else {
+                slots[slotId] = hotbar;           // plain two-way exchange
+            }
+        } else if (hotbar != null && hotbarValidForSlot) {
+            slots[slotId] = hotbar;               // hotbar -> empty slot (the re-equip)
+            slots[36 + hotbarIdx] = null;
+        }
+    }
+
+    /** Armor slots only accept their own piece; everything else accepts all. */
+    private static boolean isValidForSlot(int slotId, Stack stack) {
+        if (slotId < 5 || slotId > 8) return true;
+        return stack != null && stack.id == ARMOR_IDS[slotId - 5];
+    }
+
+    /** InventoryPlayer.getFirstEmptyStack: mainInventory 0-35, hotbar first. */
+    private int firstEmptyStack() {
+        for (int m = 0; m < 36; m++) {
+            if (slots[toContainerSlot(m)] == null) return m;
+        }
+        return -1;
+    }
+
+    /** mainInventory index (0-8 hotbar, 9-35 main) -> container slot id. */
+    private static int toContainerSlot(int mainIndex) {
+        return mainIndex < 9 ? 36 + mainIndex : mainIndex;
+    }
+
+    /** The hotbar index a keycode selects, or -1. */
+    private int hotbarDigit(int lwjgl) {
+        for (int i = 0; i < 9; i++) {
+            if (hotbarKeys[i] == lwjgl) return i;
+        }
+        return -1;
+    }
+
+    // -------------------------------------------------------------- GamePort
+
+    @Override
+    public boolean playerActive() {
+        return playerAlive;
+    }
+
+    @Override
+    public int screenKind() {
+        return screen;
+    }
+
+    @Override
+    public String screenName() {
+        switch (screen) {
+            case SCREEN_NONE: return "none";
+            case SCREEN_INVENTORY: return "GuiInventory";
+            case SCREEN_CHAT: return "GuiChat";
+            default: return "Other";
+        }
+    }
+
+    @Override
+    public int heldSlot() {
+        return currentItem;
+    }
+
+    @Override
+    public RepairBrain.ItemView hotbarView(int hotbarIndex) {
+        Stack s = slots[36 + hotbarIndex];
+        return s == null ? new RepairBrain.ItemView(-1, 0, 0, 0) : s.view();
+    }
+
+    @Override
+    public RepairBrain.ItemView armorView(int armorIndex) {
+        Stack s = slots[5 + armorIndex];          // 0=helmet..3=boots
+        return s == null ? new RepairBrain.ItemView(-1, 0, 0, 0) : s.view();
+    }
+
+    /**
+     * GuiContainer.drawScreen's hover computation: the GUI-space cursor must
+     * be in [pos-1, pos+17] of the 18x18 cell (isPointInRegion, 16x16).
+     */
+    @Override
+    public int hoveredContainerSlot() {
+        if (screen != SCREEN_INVENTORY) return -1;
+        int gx = (cursorX - WIN_X) * GUI_W / WIN_W;
+        int gy = (cursorY - WIN_Y) * GUI_H / WIN_H;
+        for (int slot = 0; slot < 45; slot++) {
+            int x = GUI_LEFT + SLOT_X[slot];
+            int y = GUI_TOP + SLOT_Y[slot];
+            if (gx >= x - 1 && gx <= x + 17 && gy >= y - 1 && gy <= y + 17) {
+                return slot;
+            }
+        }
+        return -1;
+    }
+
+    @Override
+    public int[] slotGuiPoint(int containerSlot) {
+        if (screen != SCREEN_INVENTORY) return null;
+        return new int[]{
+                GUI_LEFT + SLOT_X[containerSlot] + 8,
+                GUI_TOP + SLOT_Y[containerSlot] + 8,
+                GUI_W, GUI_H};
+    }
+
+    @Override
+    public String chatFieldText() {
+        return screen == SCREEN_CHAT ? chatField : null;
+    }
+
+    @Override
+    public int hotbarKeyVk(int slot) {
+        return WinKeys.map(hotbarKeys[slot]);
+    }
+
+    @Override
+    public int hotbarKeyLwjgl(int slot) {
+        return hotbarKeys[slot];
+    }
+
+    @Override
+    public int inventoryKeyVk() {
+        return WinKeys.map(inventoryKey);
+    }
+
+    @Override
+    public int inventoryKeyLwjgl() {
+        return inventoryKey;
+    }
+
+    @Override
+    public int chatKeyVk() {
+        return WinKeys.map(chatKey);
+    }
+
+    @Override
+    public int healPotionHotbarSlot() {
+        for (int i = 0; i < 9; i++) {
+            Stack s = slots[36 + i];
+            if (s != null && s.id == POTION) return i;
+        }
+        return -1;
+    }
+
+    @Override
+    public boolean emergencyCloseScreen() {
+        if (screen == SCREEN_NONE) return true;
+        events.add("EMERGENCY mod-side close of " + screenName());
+        screen = SCREEN_NONE;
+        chatField = "";
+        return true;
+    }
+
+    // ------------------------------------------------------------- helpers
+
+    /** Standard test body: full armor (mixed damage), sword, potion, junk. */
+    void standardBody() {
+        for (int i = 0; i < 45; i++) slots[i] = null;
+        slots[5] = new Stack(HELMET, 1, 200, 300);      // helmet 33% left (most damaged)
+        slots[6] = new Stack(CHEST, 1, 100, 500);
+        slots[7] = new Stack(LEGS, 1, 50, 450);
+        slots[8] = new Stack(BOOTS, 1, 0, 400);         // boots fully repaired
+        slots[36] = new Stack(99, 1, 0, 1000);          // sword in hotbar 0 (held)
+        slots[37] = new Stack(POTION, 1, 0, 0);         // splash heal potion in hotbar 1
+        for (int i = 2; i < 8; i++) slots[36 + i] = new Stack(50 + i, 3, 0, 0);   // junk
+        slots[44] = null;                               // ONE empty hotbar slot (index 8)
+        for (int i = 9; i < 18; i++) slots[i] = new Stack(200 + i, 1, 0, 0);      // main items
+        currentItem = 0;
+        screen = SCREEN_NONE;
+        chatField = "";
+        playerAlive = true;
+        cursorX = 600;
+        cursorY = 400;
+        serverMode = ServerMode.REPAIR_HELD;
+        serverDelayMs = 40;
+        serverReceived.clear();
+        events.clear();
+        digitPressesInInventory.clear();
+        NativeFlow.REPLY_QUEUE.clear();
+    }
+
+    /** Full slot dump for the "nothing else moved" assertions. */
+    String dump() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 45; i++) {
+            Stack s = slots[i];
+            sb.append(i).append(':');
+            sb.append(s == null ? "-" : s.id + "/" + s.damage).append(' ');
+        }
+        sb.append("held=").append(currentItem).append(" screen=").append(screenName());
+        return sb.toString();
+    }
+
+    void shutdown() {
+        server.shutdownNow();
+    }
+}

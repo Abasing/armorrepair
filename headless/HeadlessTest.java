@@ -1,0 +1,546 @@
+package net.zaminmc.armorrepair.helper;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import net.zaminmc.armorrepair.RepairBrain;
+
+/**
+ * THE HEADLESS LIVE TEST - runs the REAL exe-flow engine ({@link NativeFlow},
+ * the exact class that ships in the jar) end to end against the
+ * {@link SimGame} vanilla-mechanics simulator, through every scenario that
+ * ever failed live:
+ *
+ *   1. happy path            - server repairs + chat reply
+ *   2. durability sync       - server repairs without any reply line
+ *   3. permission denial     - rollback, the chain itself proven
+ *   4. server refusal        - rollback on a failure-pattern reply
+ *   5. silent server         - timeout rollback
+ *   6. HOVER DRIFT           - the v3 live bug: wrong coordinates must mean
+ *                              a hard abort, never a pressed digit
+ *   7. corrupted typing      - the read-back must stop a wrong command
+ *   8. helper dies mid-flow  - restart + rollback through the exe
+ *   9. player dies mid-flow  - catastrophic path with a manual-action note
+ *  10. brain-level gating    - piece selection, no-empty-hotbar refusal
+ *
+ * The click-safety invariant is asserted after EVERY scenario: a digit key
+ * may only ever be pressed while the game itself reports the TARGET armor
+ * slot as hovered, and nothing but the staging slot and the armor slot may
+ * ever change.
+ *
+ * Run:  bash headless/run.sh   (exit 0 = all green)
+ */
+public final class HeadlessTest {
+
+    private static int checks;
+    private static int failures;
+    private static final List<String> failureLines = new ArrayList<String>();
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("== ArmorRepair headless live test ==");
+        System.out.println("real engine: NativeFlow + InputGuard + WinKeys + RepairBrain"
+                + " (the classes from build/classes/main, no stubs of the flow logic)\n");
+
+        scenarioHappyChatReply();
+        scenarioHappyDurabilitySync();
+        scenarioPermissionDenied();
+        scenarioServerRefusal();
+        scenarioSilentServer();
+        scenarioHoverDrift();
+        scenarioCorruptedTyping();
+        scenarioHelperDiesMidFlow();
+        scenarioPlayerDiesMidFlow();
+        scenarioBrainGating();
+
+        System.out.println();
+        for (String f : failureLines) {
+            System.out.println("FAILED: " + f);
+        }
+        System.out.println();
+        System.out.println(failures == 0
+                ? "== ALL " + checks + " CHECKS PASSED =="
+                : "== " + failures + " OF " + checks + " CHECKS FAILED ==");
+        System.exit(failures == 0 ? 0 : 1);
+    }
+
+    // ------------------------------------------------------------ scenarios
+
+    /** Captures the single result a flow produces. */
+    private static final class Capture implements NativeFlow.Listener {
+        RepairBrain.NativeResult result;
+
+        public void onNativeFinished(RepairBrain.NativeResult r) {
+            this.result = r;
+        }
+    }
+
+    private static void scenarioHappyChatReply() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("happy: success", r != null && r.success);
+        check("happy: helmet repaired and equipped",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("happy: staging hotbar slot empty again", game.slots[44] == null);
+        check("happy: held slot is the splash potion (hotbar 1)", game.currentItem == 1);
+        check("happy: exactly one command reached the server",
+                game.serverReceived.size() == 1 && "/repair hand".equals(game.serverReceived.get(0)));
+        check("happy: vanilla open packet sent by the real E-key path",
+                hasEvent(game, "C16 OPEN_INVENTORY"));
+        check("happy: vanilla close packet sent (twice: after unequip and re-equip)",
+                countEvents(game, "C0D CloseWindow(0)") == 2);
+        check("happy: held-item packets (C09) sent by the real digit path",
+                hasEvent(game, "C09 held 8") && hasEvent(game, "C09 held 1"));
+        check("happy: chat packet (C01) sent by the real Enter path",
+                hasEvent(game, "C01 ChatMessage \"/repair hand\""));
+        checkSafety(game, 5, "happy");
+        checkUntouched(game, "happy");
+        game.shutdown();
+    }
+
+    private static void scenarioHappyDurabilitySync() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.serverDelayMs = 40;
+        // REPAIR_HELD already syncs durability; make the chat reply invisible
+        // to the success pattern by... it matches, so instead verify the
+        // durability-drop confirmation path explicitly: silent REPLY but
+        // repaired item. Simplest faithful form: the server repairs and
+        // never pushes a chat line (some cores do exactly that).
+        game.serverMode = SimGame.ServerMode.SILENT;
+        // ... but SILENT does not repair either. Repair WITHOUT a reply:
+        game.serverMode = SimGame.ServerMode.REPAIR_HELD;
+        // emulate a core that repairs without chatting by swallowing pushes:
+        // easiest - set the success pattern to something that never matches
+        // and rely on the durability drop (the server still pushes, but the
+        // flow must confirm via damage before the reply is even read).
+        // -> handled by using a brain with an empty success pattern.
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainWithSuccessPattern(160, "");
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("durability sync: success", r != null && r.success);
+        check("durability sync: confirmed by the durability drop",
+                r != null && r.sawDurabilityDrop);
+        check("durability sync: helmet repaired and equipped",
+                game.slots[5] != null && game.slots[5].damage == 0);
+        checkSafety(game, 5, "durability sync");
+        checkUntouched(game, "durability sync");
+        game.shutdown();
+    }
+
+    private static void scenarioPermissionDenied() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.serverMode = SimGame.ServerMode.PERMISSION_DENIED;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("permission: flow failed", r != null && !r.success);
+        check("permission: counts as permission-pass (the chain works)",
+                r != null && r.permissionPass);
+        check("permission: armor rolled back damaged",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("permission: command still reached the server",
+                game.serverReceived.contains("/repair hand"));
+        check("permission: held slot restored", game.currentItem == 0);
+        checkSafety(game, 5, "permission");
+        checkUntouched(game, "permission");
+        game.shutdown();
+    }
+
+    private static void scenarioServerRefusal() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.serverMode = SimGame.ServerMode.REFUSE;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("refusal: flow failed", r != null && !r.success);
+        check("refusal: not a permission pass", r != null && !r.permissionPass);
+        check("refusal: armor rolled back",
+                game.slots[5] != null && game.slots[5].damage == 200);
+        check("refusal: staging slot empty again", game.slots[44] == null);
+        checkSafety(game, 5, "refusal");
+        checkUntouched(game, "refusal");
+        game.shutdown();
+    }
+
+    private static void scenarioSilentServer() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.serverMode = SimGame.ServerMode.SILENT;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(20), game, link, 0, 8, 0,   // 1 s timeout
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("silent: flow failed on the timeout", r != null && !r.success
+                && r.failReason != null && r.failReason.contains("no server reply"));
+        check("silent: armor rolled back anyway",
+                game.slots[5] != null && game.slots[5].damage == 200);
+        check("silent: held slot restored", game.currentItem == 0);
+        checkSafety(game, 5, "silent");
+        checkUntouched(game, "silent");
+        game.shutdown();
+    }
+
+    /**
+     * THE v3 LIVE BUG, as a permanent regression test: when the hover lands
+     * on the wrong slot (drifting coordinates, moved window, wrong math),
+     * the flow must HARD ABORT - never press the digit, never touch any
+     * item. In 3.0.0 this exact situation swapped inventory items into the
+     * hotbar on the live server.
+     */
+    private static void scenarioHoverDrift() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        link.hoverDriftX = 36;   // every hover lands one cell off
+        link.hoverDriftY = 36;
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("drift: flow failed", r != null && !r.success);
+        check("drift: hard abort message names the aim failure",
+                r != null && r.failReason != null && r.failReason.contains("could not aim"));
+        check("drift: NOTHING was pressed, NOTHING was moved",
+                game.digitPressesInInventory.isEmpty() && game.slots[44] == null);
+        check("drift: armor never left the body",
+                game.slots[5] != null && game.slots[5].damage == 200);
+        check("drift: no command was sent", game.serverReceived.isEmpty());
+        check("drift: the failed flow still closed its screen",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        checkUntouched(game, "drift");
+        game.shutdown();
+    }
+
+    private static void scenarioCorruptedTyping() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        link.dropFirstTypedChar = true;   // "/repair hand" lands as "repair hand"
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("typo: flow failed", r != null && !r.success);
+        check("typo: the read-back caught the corrupted field",
+                r != null && r.failReason != null
+                        && r.failReason.contains("did not land in the chat field"));
+        check("typo: NOTHING reached the server", game.serverReceived.isEmpty());
+        check("typo: armor rolled back",
+                game.slots[5] != null && game.slots[5].damage == 200);
+        checkSafety(game, 5, "typo");
+        checkUntouched(game, "typo");
+        game.shutdown();
+    }
+
+    private static void scenarioHelperDiesMidFlow() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        // die right after the unequip digit: armor is in the hotbar, the
+        // screen is still open - the worst moment to lose the helper
+        link.failAfterCommands = 5;
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("helper death: flow failed", r != null && !r.success);
+        check("helper death: armor re-equipped through the restarted helper",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("helper death: no command was sent", game.serverReceived.isEmpty());
+        check("helper death: held slot restored", game.currentItem == 0);
+        check("helper death: rolled back cleanly",
+                r != null && r.note != null && r.note.contains("rolled back"));
+        check("helper death: screen closed at the end",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        checkSafety(game, 5, "helper death");
+        checkUntouched(game, "helper death");
+        game.shutdown();
+    }
+
+    private static void scenarioPlayerDiesMidFlow() throws Exception {
+        final SimGame game = new SimGame();
+        game.standardBody();
+        game.serverMode = SimGame.ServerMode.SILENT;   // keeps the flow in phase C
+        final SimLink link = new SimLink(game);
+        Thread killer = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    Thread.sleep(300);        // armor is off, flow waits for the reply
+                } catch (InterruptedException ignored) {
+                }
+                game.playerAlive = false;
+            }
+        });
+        killer.start();
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(20), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        killer.join();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("player death: flow failed", r != null && !r.success);
+        check("player death: catastrophic note demands manual action",
+                r != null && r.note != null && r.note.startsWith("MANUAL ACTION NEEDED"));
+        check("player death: the armor is still in the staging hotbar slot "
+                + "(documented behavior - a dead player cannot swap)",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET);
+        game.shutdown();
+    }
+
+    /** Brain-level gating (the pure state machine that starts every flow). */
+    private static void scenarioBrainGating() {
+        // piece selection: helmet (33% left) must be picked over chest (80%),
+        // legs (89%), boots (100% - must never be touched); staging slot = 8
+        final List<int[]> started = new ArrayList<int[]>();
+        RepairBrain brain = brain(160);
+        RepairBrain.Snapshot s = snapshot(standardHotbar(), true);
+        RecordingOutput out = new RecordingOutput(started);
+        String reason = brain.requestManualRepair(s, out, false);
+        check("gating: flow started", reason == null && !started.isEmpty());
+        check("gating: most damaged piece picked (helmet, index 0)",
+                !started.isEmpty() && started.get(0)[0] == 0);
+        check("gating: the EMPTY hotbar slot used as staging",
+                !started.isEmpty() && started.get(0)[1] == 8);
+
+        // full hotbar: clean refusal BEFORE anything is clicked
+        started.clear();
+        RepairBrain brain2 = brain(160);
+        RepairBrain.Snapshot full = snapshot(standardHotbarFull(), true);
+        String reason2 = brain2.requestManualRepair(full, new RecordingOutput(started), false);
+        check("gating: full hotbar refused with the clean reason",
+                "no empty hotbar slot".equals(reason2) && started.isEmpty());
+
+        // everything at 100%: nothing to repair
+        RepairBrain.ItemView[] perfect = new RepairBrain.ItemView[9];
+        for (int i = 0; i < 9; i++) perfect[i] = emptyView();
+        RepairBrain.Snapshot perfectSnap = snapshot(perfect, false);
+        String reason3 = brain(160).requestManualRepair(perfectSnap,
+                new RecordingOutput(started), false);
+        check("gating: perfect armor -> nothing to repair",
+                "nothing to repair".equals(reason3));
+    }
+
+    // ------------------------------------------------------------- plumbing
+
+    /** Output that records startNativeFlow calls (the brain's exe handoff). */
+    private static final class RecordingOutput implements RepairBrain.Output {
+        private final List<int[]> started;
+
+        RecordingOutput(List<int[]> started) {
+            this.started = started;
+        }
+
+        public boolean startNativeFlow(int armorIndex, int hotbarE, RepairBrain.Snapshot s) {
+            started.add(new int[]{armorIndex, hotbarE});
+            return true;
+        }
+
+        public void cancelNativeFlow() {
+        }
+
+        public void chatLine(String kind, String message) {
+        }
+
+        public void clickSwap(int containerSlot, int hotbarIndex) {
+        }
+
+        public void setHeld(int hotbarIndex) {
+        }
+
+        public void sendChat(String message) {
+        }
+
+        public void openInventory() {
+        }
+
+        public void closeInventory() {
+        }
+
+        public void log(String level, String message) {
+        }
+
+        public void testLine(String kind, String message) {
+        }
+    }
+
+    /** Standard settings (humanize OFF for deterministic timing). */
+    private static RepairBrain brain(int repairTimeoutTicks) {
+        return brainWithSuccessPattern(repairTimeoutTicks,
+                "(?i)(your item in hand has been repaired|has been repaired|repaired your)");
+    }
+
+    private static RepairBrain brainWithSuccessPattern(int repairTimeoutTicks, String pattern) {
+        return new RepairBrain(new RepairBrain.Settings(
+                true, "/repair hand", pattern,
+                new String[]{
+                        "do not have permission", "don't have permission",
+                        "no permission", "not permitted", "command.notpermitted",
+                        "permission denied", "insufficient permission",
+                        "unknown command", "invalid command", "unknown or incomplete command",
+                        "must be holding", "must hold", "nothing to repair",
+                        "cannot repair", "can't repair", "cannot afford", "not enough"},
+                repairTimeoutTicks, 20, 4, 1, 1,
+                false, // humanize OFF - deterministic
+                true, true, true));
+    }
+
+    private static RepairBrain.ItemView emptyView() {
+        return new RepairBrain.ItemView(-1, 0, 0, 0);
+    }
+
+    private static RepairBrain.ItemView[] standardHotbar() {
+        RepairBrain.ItemView[] hotbar = new RepairBrain.ItemView[9];
+        for (int i = 0; i < 9; i++) hotbar[i] = new RepairBrain.ItemView(50 + i, 3, 0, 0);
+        hotbar[0] = new RepairBrain.ItemView(99, 1, 0, 1000);   // sword (held)
+        hotbar[1] = new RepairBrain.ItemView(SimGame.POTION, 1, 0, 0);
+        hotbar[8] = emptyView();                                 // ONE empty slot
+        return hotbar;
+    }
+
+    private static RepairBrain.ItemView[] standardHotbarFull() {
+        RepairBrain.ItemView[] hotbar = new RepairBrain.ItemView[9];
+        for (int i = 0; i < 9; i++) hotbar[i] = new RepairBrain.ItemView(50 + i, 3, 0, 0);
+        return hotbar;
+    }
+
+    private static RepairBrain.Snapshot snapshot(RepairBrain.ItemView[] hotbar,
+                                                 boolean damagedArmor) {
+        RepairBrain.ItemView[] main = new RepairBrain.ItemView[27];
+        for (int i = 0; i < 27; i++) main[i] = emptyView();
+        // Snapshot armor array is BOOTS-first: armor[0]=boots .. armor[3]=helmet
+        RepairBrain.ItemView[] armor = new RepairBrain.ItemView[4];
+        armor[3] = damagedArmor ? new RepairBrain.ItemView(SimGame.HELMET, 1, 200, 300)
+                : new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        armor[2] = damagedArmor ? new RepairBrain.ItemView(SimGame.CHEST, 1, 100, 500)
+                : new RepairBrain.ItemView(SimGame.CHEST, 1, 0, 500);
+        armor[1] = damagedArmor ? new RepairBrain.ItemView(SimGame.LEGS, 1, 50, 450)
+                : new RepairBrain.ItemView(SimGame.LEGS, 1, 0, 450);
+        armor[0] = new RepairBrain.ItemView(SimGame.BOOTS, 1, 0, 400);   // 100% - never touched
+        boolean[] keyUsable = new boolean[9];
+        for (int i = 0; i < 9; i++) keyUsable[i] = true;
+        return new RepairBrain.Snapshot(true, true, false, 0, hotbar, main, armor,
+                new String[0], true, true, keyUsable, 1);
+    }
+
+    // ------------------------------------------------------------ assertions
+
+    /**
+     * THE click-safety invariant: every digit key that was pressed while the
+     * inventory was open must have been pressed over the TARGET armor slot
+     * (the game's own hovered-slot state said so at press time). This is the
+     * property whose absence caused the 3.0.0 live inventory shuffle.
+     */
+    private static void checkSafety(SimGame game, int targetSlot, String tag) {
+        check(tag + ": digit keys pressed with the inventory open: "
+                + game.digitPressesInInventory.size(),
+                !game.digitPressesInInventory.isEmpty());
+        for (int[] p : game.digitPressesInInventory) {
+            check(tag + ": digit press (vk 0x" + Integer.toHexString(p[0])
+                    + ", hotbar " + p[2] + ") was over the TARGET slot " + targetSlot
+                    + " (hovered " + p[1] + ")", p[1] == targetSlot);
+        }
+        // nothing else may ever have moved: no clicks exist in the protocol,
+        // and no swap may touch any slot other than the armor + staging slot
+        for (String e : game.events) {
+            if (e.startsWith("C0E click")) {
+                boolean okSlot = e.contains("slot=" + targetSlot + " ");
+                check(tag + ": swap only ever targeted the armor slot (\"" + e + "\")", okSlot);
+            }
+            if (e.contains("relocated")) {
+                check(tag + ": NO item was ever relocated (the sword jump) (\"" + e + "\")",
+                        false);
+            }
+        }
+    }
+
+    /** Only the armor slot, the staging slot and the held selection change. */
+    private static void checkUntouched(SimGame game, String tag) {
+        check(tag + ": chest untouched",
+                game.slots[6] != null && game.slots[6].id == SimGame.CHEST
+                        && game.slots[6].damage == 100);
+        check(tag + ": leggings untouched",
+                game.slots[7] != null && game.slots[7].id == SimGame.LEGS
+                        && game.slots[7].damage == 50);
+        check(tag + ": boots (100%) untouched",
+                game.slots[8] != null && game.slots[8].id == SimGame.BOOTS
+                        && game.slots[8].damage == 0);
+        check(tag + ": sword still in hotbar 0",
+                game.slots[36] != null && game.slots[36].id == 99);
+        check(tag + ": potion still in hotbar 1",
+                game.slots[37] != null && game.slots[37].id == SimGame.POTION);
+        boolean junk = true;
+        for (int i = 2; i < 8; i++) {
+            if (game.slots[36 + i] == null || game.slots[36 + i].id != 50 + i) junk = false;
+        }
+        check(tag + ": junk hotbar slots 2-7 untouched", junk);
+        boolean main = true;
+        for (int i = 9; i < 18; i++) {
+            if (game.slots[i] == null || game.slots[i].id != 200 + i) main = false;
+        }
+        check(tag + ": main inventory rows untouched", main);
+    }
+
+    private static boolean hasEvent(SimGame game, String prefix) {
+        for (String e : game.events) {
+            if (e.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    private static int countEvents(SimGame game, String prefix) {
+        int n = 0;
+        for (String e : game.events) {
+            if (e.startsWith(prefix)) n++;
+        }
+        return n;
+    }
+
+    private static void check(String what, boolean ok) {
+        checks++;
+        if (!ok) {
+            failures++;
+            failureLines.add(what);
+            System.out.println("  FAIL  " + what);
+        } else {
+            System.out.println("  ok    " + what);
+        }
+    }
+
+    private HeadlessTest() {
+    }
+}

@@ -1,0 +1,89 @@
+package net.zaminmc.armorrepair.helper;
+
+import net.zaminmc.armorrepair.RepairBrain;
+
+/**
+ * The seam between the pure exe-flow engine ({@link NativeFlow}) and the
+ * live Minecraft client. Everything the flow needs to KNOW about the game
+ * comes through here - the flow never touches Minecraft classes itself,
+ * which is what makes the headless end-to-end test possible: the test
+ * implements this interface with a faithful simulator of the vanilla
+ * 1.8.9 mechanics and runs the REAL flow logic against it.
+ *
+ * All reads are safe to call from the ArmorRepair-Native executor thread;
+ * the production implementation ({@link McPort}) hops to the client thread
+ * where the vanilla classes require it.
+ */
+public interface GamePort {
+
+    int SCREEN_NONE = 0;
+    int SCREEN_INVENTORY = 1; // the player's own inventory (guarded twin included)
+    int SCREEN_CHAT = 2;      // the chat box (guarded twin included)
+    int SCREEN_OTHER = 3;     // any other screen (chest, book, menu, ...)
+
+    /** False when the player is gone/dead; the flow resets. */
+    boolean playerActive();
+
+    /** Which screen is currently open ({@code SCREEN_*}). */
+    int screenKind();
+
+    /** Short diagnostic name of the open screen ("GuiChest", "none", ...). */
+    String screenName();
+
+    /** Currently selected hotbar index (0-8), -1 when unknown. */
+    int heldSlot();
+
+    /** Server-synced view of a hotbar slot (index 0-8). */
+    RepairBrain.ItemView hotbarView(int hotbarIndex);
+
+    /** Server-synced view of an armor slot (armorIndex 0=helmet..3=boots). */
+    RepairBrain.ItemView armorView(int armorIndex);
+
+    /**
+     * The container slot the game itself considers hovered right now
+     * (vanilla {@code GuiContainer.theSlot}), or -1 when none/unknown.
+     * This is the ground truth the flow verifies BEFORE pressing a digit.
+     */
+    int hoveredContainerSlot();
+
+    /**
+     * The center of a container slot in GUI units, anchored to the LIVE
+     * open inventory screen: {@code {guiX, guiY, scaledWidth, scaledHeight}}.
+     * Null when the inventory screen is not open.
+     */
+    int[] slotGuiPoint(int containerSlot);
+
+    /**
+     * The live text of the chat input field (guarded chat or vanilla chat),
+     * or null when no chat is open / the field is unreadable.
+     */
+    String chatFieldText();
+
+    /** Windows VK of a hotbar slot's keybind, or -1 when mouse-bound. */
+    int hotbarKeyVk(int slot);
+
+    /** LWJGL keycode of a hotbar slot's keybind (guard announcements). */
+    int hotbarKeyLwjgl(int slot);
+
+    /** Windows VK of the inventory keybind (open/close the inventory). */
+    int inventoryKeyVk();
+
+    /** LWJGL keycode of the inventory keybind. */
+    int inventoryKeyLwjgl();
+
+    /** Windows VK of the chat keybind (open the chat box). */
+    int chatKeyVk();
+
+    /**
+     * First hotbar slot holding a splash potion of healing, or -1. Hotbar
+     * only - inventory potions cannot be thrown mid-fight.
+     */
+    int healPotionHotbarSlot();
+
+    /**
+     * LAST-RESORT mod-side close of a screen the flow left open (only ever
+     * called when the helper exe is dead - the normal close path is a real
+     * key press through the exe). Returns true when no screen is left open.
+     */
+    boolean emergencyCloseScreen();
+}

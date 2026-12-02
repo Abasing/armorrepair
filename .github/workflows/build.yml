@@ -57,6 +57,11 @@ jobs:
           ./gradlew --no-daemon build
           ls -la build/libs/
 
+      - name: Headless end-to-end test (the real exe-flow engine vs the simulator)
+        run: |
+          set -euo pipefail
+          bash headless/run.sh
+
       - name: Upload the jar artifacts
         uses: actions/upload-artifact@v4
         with:

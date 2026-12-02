@@ -68,12 +68,17 @@ public final class WinKeys {
     };
 
     private static final int[] LWJGL_TO_VK = new int[256];
+    /** Reverse table (VK -> LWJGL keycode), first mapping wins. */
+    private static final int[] VK_TO_LWJGL = new int[256];
 
     static {
         for (int i = 0; i < LWJGL_TO_VK.length; i++) LWJGL_TO_VK[i] = -1;
+        for (int i = 0; i < VK_TO_LWJGL.length; i++) VK_TO_LWJGL[i] = -1;
         for (int i = 0; i < MAP.length; i += 2) {
             int lwjgl = MAP[i];
-            if (lwjgl >= 0 && lwjgl < 256) LWJGL_TO_VK[lwjgl] = MAP[i + 1];
+            int vk = MAP[i + 1];
+            if (lwjgl >= 0 && lwjgl < 256) LWJGL_TO_VK[lwjgl] = vk;
+            if (vk >= 0 && vk < 256 && VK_TO_LWJGL[vk] < 0) VK_TO_LWJGL[vk] = lwjgl;
         }
     }
 
@@ -94,6 +99,16 @@ public final class WinKeys {
     public static int map(int keyCode) {
         if (keyCode <= 0 || keyCode >= 256) return -1;
         return LWJGL_TO_VK[keyCode];
+    }
+
+    /**
+     * @return the LWJGL keycode a posted Windows VK arrives as (the round
+     * trip through LWJGL's scancode handling), or -1 if unmappable. Used by
+     * the headless simulator to apply exe key presses.
+     */
+    public static int unmap(int vk) {
+        if (vk <= 0 || vk >= 256) return -1;
+        return VK_TO_LWJGL[vk];
     }
 
     /** Human-readable name of an LWJGL keycode for log lines. */

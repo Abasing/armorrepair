@@ -213,6 +213,12 @@ jobs:
           V="${{ steps.version.outputs.version }}"
           ls -la "build/libs/ArmorRepair-$V.jar" "build/libs/ArmorRepair-$V-sources.jar"
 
+      - name: Headless end-to-end test (the real exe-flow engine vs the simulator)
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          bash headless/run.sh
+
       - name: Tag the release (lightweight)
         if: steps.version.outputs.skip != 'true'
         run: |
