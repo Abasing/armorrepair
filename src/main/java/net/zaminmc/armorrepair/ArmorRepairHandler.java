@@ -152,8 +152,17 @@ public class ArmorRepairHandler {
         // consumePress() drains every queued press (spam protection), so a
         // hammered key triggers at most one flow - and presses that arrive
         // while a flow runs are dropped, never queued.
+        // v4.1.0: with double-press safety ON (default) the first press only
+        // arms the trigger - the second press within 500 ms starts the flow.
         if (RepairKeybind.consumePress()) {
             triggerRepair(mc, player, false);
+        } else if (RepairKeybind.takeHint()) {
+            // the hint is only drawn when a flow could actually start;
+            // while busy/cooling down it is swallowed silently
+            if (!brain.isBusy() && brain.getCooldownRemaining() == 0) {
+                chatOnClient(mc, "info", "Press " + RepairKeybind.name()
+                        + " again to repair");
+            }
         }
 
         // apply a finished native (exe) flow result on the client thread

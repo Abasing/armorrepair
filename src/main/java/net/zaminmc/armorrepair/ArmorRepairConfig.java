@@ -50,6 +50,11 @@ public final class ArmorRepairConfig {
     /** Show the minimal colored one-liners in chat (success/fail/warn). */
     public static boolean chatNotifications = true;
 
+    /** v4.1.0: the repair key must be pressed TWICE within 500 ms to start
+     *  a flow (double-Y safety against accidental triggers). Toggle at
+     *  runtime with /armorrepair safety [on|off]. */
+    public static boolean requireDoublePress = true;
+
     /** "exe" = external helper drives the game (default, Abaser-style);
      *  "packet" = legacy mod-side clicks. */
     public static String inputMode = "exe";
@@ -62,14 +67,23 @@ public final class ArmorRepairConfig {
     public static boolean guardInput = true;
 
     private static File configFile;
+    /** The game's config directory (v4.1.0: the helper exe unpacks into
+     *  <configDir>/armorrepair/ instead of a temp dir). */
+    private static File configDir;
     private static Configuration cached;
 
     private ArmorRepairConfig() {
     }
 
-    public static void init(File configDir) {
-        configFile = new File(configDir, "armorrepair.cfg");
+    public static void init(File dir) {
+        configDir = dir;
+        configFile = new File(dir, "armorrepair.cfg");
         load();
+    }
+
+    /** The game's config directory (or null before init). */
+    public static File getConfigDir() {
+        return configDir;
     }
 
     public static void load() {
@@ -112,6 +126,12 @@ public final class ArmorRepairConfig {
         if (!"exe".equalsIgnoreCase(inputMode) && !"packet".equalsIgnoreCase(inputMode)) {
             inputMode = "exe";
         }
+        requireDoublePress = c.getBoolean("requireDoublePress", "general", requireDoublePress,
+                "v4.1.0 double-press safety: the repair key (default Y) must be pressed\n"
+                        + "TWICE within half a second before a repair flow starts - a single\n"
+                        + "accidental press (mid-fight, reaching for another key) does\n"
+                        + "nothing. The first press of a pair shows one gray hint line.\n"
+                        + "Toggle at runtime with /armorrepair safety on|off.");
         preferHealPotion = c.getBoolean("preferHealPotion", "general", preferHealPotion,
                 "After a SUCCESSFUL repair, select the first hotbar slot holding a SPLASH\n"
                         + "potion of healing (only hotbar slots count - potions in the main\n"
@@ -182,6 +202,19 @@ public final class ArmorRepairConfig {
         }
     }
 
+    /**
+     * Runtime toggle for /armorrepair safety [on|off]: the double-press
+     * requirement, persisted to the config file.
+     */
+    public static void setSafety(boolean on) {
+        requireDoublePress = on;
+        if (cached != null) {
+            cached.get("general", "requireDoublePress", true,
+                    "double-press safety").set(on);
+            cached.save();
+        }
+    }
+
     /** True when the external helper exe mode is selected. */
     public static boolean exeMode() {
         return "exe".equalsIgnoreCase(inputMode);
@@ -201,6 +234,7 @@ public final class ArmorRepairConfig {
         return "enabled=" + enabled + " mode=" + inputMode + " command=\"" + command
                 + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
                 + "t guiAssist=" + guiAssist + " preferHealPotion=" + preferHealPotion
-                + " guardInput=" + guardInput + " debug=" + debug;
+                + " guardInput=" + guardInput + " doublePress=" + requireDoublePress
+                + " debug=" + debug;
     }
 }

@@ -14,9 +14,9 @@ import net.minecraft.util.EnumChatFormatting;
 import net.zaminmc.armorrepair.helper.HelperBridge;
 
 /**
- * /armorrepair [status|repair|debug|on|off|test|reload|restart] - client-side
- * control command. ("/repairarmor ..." is registered as an alias and works
- * exactly the same.)
+ * /armorrepair [status|repair|debug|safety|on|off|test|reload|restart] -
+ * client-side control command. ("/repairarmor ..." is registered as an
+ * alias and works exactly the same.)
  *
  *   status  (default) show state, keybind, input mode, helper exe, config
  *   repair  v4.0.0: trigger ONE repair flow now - the same thing the keybind
@@ -24,6 +24,10 @@ import net.zaminmc.armorrepair.helper.HelperBridge;
  *   debug   v4.0.0: toggle the verbose console logging (debug + debugChat),
  *           persisted to the config; "debug on" / "debug off" set it
  *           explicitly. Default is off - the console stays clean.
+ *   safety  v4.1.0: toggle the double-press requirement (default ON: the
+ *           repair key must be pressed TWICE within half a second - a
+ *           single accidental press does nothing). "safety on" /
+ *           "safety off" set it explicitly. Persisted to the config.
  *   on/off  enable or disable the repair keybind and /armorrepair repair
  *   test    run ONE narrated repair flow NOW on the most-damaged equipped
  *           piece and print a PASS/FAIL verdict. A server PERMISSION denial
@@ -54,7 +58,7 @@ public class ArmorRepairCommand extends CommandBase {
 
     @Override
     public String getCommandUsage(ICommandSender sender) {
-        return "/armorrepair [status|repair|debug|on|off|test|reload|restart]";
+        return "/armorrepair [status|repair|debug|safety|on|off|test|reload|restart]";
     }
 
     @Override
@@ -78,7 +82,13 @@ public class ArmorRepairCommand extends CommandBase {
             int cd = brain.getCooldownRemaining();
             say(sender, EnumChatFormatting.GRAY + "keybind: " + EnumChatFormatting.WHITE
                     + RepairKeybind.name() + EnumChatFormatting.GRAY + " (Options > Controls >"
-                    + " Armor Repair) - one piece per press"
+                    + " Armor Repair) - one piece per press, "
+                    + (ArmorRepairConfig.requireDoublePress
+                        ? EnumChatFormatting.GREEN + "double-press safety ON"
+                            + EnumChatFormatting.GRAY + " (press " + RepairKeybind.name()
+                            + " twice - /armorrepair safety off to disable)"
+                        : EnumChatFormatting.YELLOW + "double-press safety OFF"
+                            + EnumChatFormatting.GRAY + " (single press triggers)")
                     + (cd > 0 ? EnumChatFormatting.YELLOW + "  [cooling down "
                         + String.format("%.1f", cd / 20.0) + "s]" : "")
                     + EnumChatFormatting.GRAY + "  debug: "
@@ -139,6 +149,25 @@ public class ArmorRepairCommand extends CommandBase {
                         + " - full flow narrative in the console"
                     : EnumChatFormatting.RED + "disabled" + EnumChatFormatting.WHITE
                         + " - console stays clean"));
+        } else if ("safety".equals(sub)) {
+            boolean on;
+            if (args.length > 1) {
+                String arg = args[1].toLowerCase();
+                if (!"on".equals(arg) && !"off".equals(arg)) {
+                    throw new WrongUsageException("/armorrepair safety [on|off]");
+                }
+                on = "on".equals(arg);
+            } else {
+                on = !ArmorRepairConfig.requireDoublePress; // plain toggle
+            }
+            ArmorRepairConfig.setSafety(on);
+            say(sender, "Double-press safety " + (on
+                    ? EnumChatFormatting.GREEN + "enabled" + EnumChatFormatting.WHITE
+                        + " - press " + RepairKeybind.name() + " TWICE (within half a second)"
+                        + " to start a repair; a single press does nothing"
+                    : EnumChatFormatting.RED + "disabled" + EnumChatFormatting.WHITE
+                        + " - a single " + RepairKeybind.name()
+                        + " press starts the repair immediately"));
         } else if ("test".equals(sub)) {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc == null || mc.thePlayer == null) {
@@ -179,13 +208,14 @@ public class ArmorRepairCommand extends CommandBase {
                                                 BlockPos pos) {
         if (args.length == 1) {
             List<String> out = new ArrayList<String>();
-            for (String s : new String[]{"status", "repair", "debug", "on", "off", "test",
-                    "reload", "restart"}) {
+            for (String s : new String[]{"status", "repair", "debug", "safety", "on", "off",
+                    "test", "reload", "restart"}) {
                 if (s.startsWith(args[0].toLowerCase())) out.add(s);
             }
             return out;
         }
-        if (args.length == 2 && "debug".equals(args[0].toLowerCase())) {
+        String head = args[0].toLowerCase();
+        if (args.length == 2 && ("debug".equals(head) || "safety".equals(head))) {
             List<String> out = new ArrayList<String>();
             for (String s : new String[]{"on", "off"}) {
                 if (s.startsWith(args[1].toLowerCase())) out.add(s);

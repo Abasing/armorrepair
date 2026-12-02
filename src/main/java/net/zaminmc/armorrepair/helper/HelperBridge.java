@@ -1,5 +1,6 @@
 package net.zaminmc.armorrepair.helper;
 
+import java.io.ByteArrayOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
@@ -9,7 +10,6 @@ import java.io.OutputStream;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -17,9 +17,12 @@ import java.util.concurrent.TimeUnit;
 import net.zaminmc.armorrepair.ArmorRepair;
 
 /**
- * Owns the ArmorRepairHelper exe: unpacks it from the mod jar, starts it with
- * the Minecraft JVM pid, speaks the line protocol over its stdin/stdout and
- * keeps it alive for the whole game session (Abaser-style mod-owned helper).
+ * Owns the ArmorRepairHelper exe: unpacks it from the mod jar into the mod's
+ * config folder (<gameDir>/config/armorrepair/, v4.1.0 - it used to be a
+ * temp dir, which made it invisible to users and got wiped by disk cleanup),
+ * starts it with the Minecraft JVM pid, speaks the line protocol over its
+ * stdin/stdout and keeps it alive for the whole game session (Abaser-style
+ * mod-owned helper).
  *
  * Lifecycle guarantees (the helper must never outlive Minecraft):
  *   1. the JVM shutdown hook sends QUIT and destroys the process;
@@ -34,6 +37,13 @@ import net.zaminmc.armorrepair.ArmorRepair;
 public final class HelperBridge {
 
     private static final String RESOURCE = "/assets/armorrepair/native/ArmorRepairHelper.exe";
+    /** Unpacked next to the exe so users who find the folder know what it is. */
+    private static final String README_TEXT =
+            "ArmorRepairHelper.exe belongs to the ArmorRepair mod. It performs the\n"
+            + "real key presses and cursor moves for the repair keybind (the mod\n"
+            + "itself never fakes player input). It is started and stopped by the\n"
+            + "mod automatically and is safe to delete - the mod recreates it from\n"
+            + "its jar on the next start.\n";
     private static final long CMD_TIMEOUT_MS = 2500;
 
     private static Process process;
@@ -153,19 +163,55 @@ public final class HelperBridge {
         }
     }
 
-    /** Unpack the bundled exe to a fresh temp dir; returns its path. */
+    /**
+     * Unpack the bundled exe into the mod's config folder
+     * (<gameDir>/config/armorrepair/ArmorRepairHelper.exe). The file is
+     * refreshed whenever the bundled bytes differ (mod update); it is NOT
+     * deleted on exit - it lives in the config folder, visible and owned by
+     * the mod, and a leftover exe is harmlessly overwritten on the next
+     * start. A short README next to it explains what it is.
+     */
     private static Path unpack() throws IOException {
         InputStream in = HelperBridge.class.getResourceAsStream(RESOURCE);
         if (in == null) throw new IOException("helper exe missing from the mod jar: " + RESOURCE);
-        Path dir = Files.createTempDirectory("armorrepair-helper");
-        Path exe = dir.resolve("ArmorRepairHelper.exe");
-        Files.copy(in, exe, StandardCopyOption.REPLACE_EXISTING);
-        in.close();
-        File f = exe.toFile();
-        f.setExecutable(true, false);
-        f.deleteOnExit();
-        exePath = exe.toString();
-        return exe;
+        try {
+            byte[] bundled = readAll(in);
+            File dir = exeDirectory();
+            Files.createDirectories(dir.toPath());
+            Path exe = dir.toPath().resolve("ArmorRepairHelper.exe");
+            if (!Files.exists(exe) || !java.util.Arrays.equals(bundled,
+                    Files.readAllBytes(exe))) {
+                Files.write(exe, bundled);
+            }
+            File readme = new File(dir, "README.txt");
+            if (!readme.exists()) {
+                Files.write(readme.toPath(), README_TEXT.getBytes("UTF-8"));
+            }
+            File f = exe.toFile();
+            f.setExecutable(true, false);
+            f.setReadable(true, false);
+            exePath = exe.toString();
+            return exe;
+        } finally {
+            in.close();
+        }
+    }
+
+    /** <configDir>/armorrepair (falls back to ./config/armorrepair). */
+    private static File exeDirectory() {
+        File base = net.zaminmc.armorrepair.ArmorRepairConfig.getConfigDir();
+        if (base == null) base = new File("config");
+        return new File(base, "armorrepair");
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(64 * 1024);
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
     }
 
     private static long getJvmPid() {
