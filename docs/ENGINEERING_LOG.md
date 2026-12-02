@@ -101,10 +101,65 @@ regions are 18x18 (`isPointInRegion` allows x/y in `[pos-1, pos+17]`).
   is dropped, and vice versa. The helper always posts a balanced
   down+up pair with the proper bit30/bit31 state bits, so nothing is
   filtered away.
-- `TranslateMessage` in LWJGL's native message loop turns a posted
-  WM_KEYDOWN into a WM_CHAR for keys that map to characters - Enter
-  arrives as ONE combined Keyboard event (keycode 28 AND char '\r'),
-  which is what GuiChat sends on.
+- **The native pump, source-verified**: `Java_org_lwjgl_opengl_WindowsDisplay_nUpdate`
+  calls `handleMessages`, whose loop is
+  `while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessage(&msg); }`
+  - no window filter and no message-range filter, so every posted
+  message runs through TranslateMessage. `PeekMessageW`,
+  `TranslateMessage` and `DispatchMessageW` are all in the import table
+  of the exact `lwjgl64.dll` MC 1.8.9 ships (lwjgl-platform
+  2.9.4-nightly-20150209, taken from the local Gradle cache and
+  inspected directly) - the pump path is a property of the shipped
+  binary, not a GitHub-master guess.
+- `TranslateMessage` turns a WM_KEYDOWN into a WM_CHAR posted to the
+  queue TAIL for keys that map to a character under the CURRENT
+  keyboard state (so it is dispatched right after the key). Two
+  consequences: a synthesized char would follow the player's live
+  modifier/caps state, and EVERY posted WM_KEYDOWN gets a char
+  synthesized - which is exactly why the helper types with WM_CHAR ONLY
+  (`MCHAR`): deterministic, and no KEYDOWN left for TranslateMessage to
+  double.
+- **The retained-event merge** (`WindowsKeyboard.handleKey` /
+  `handleChar`, verified in the shipped 2.9.4-nightly bytecode, not just
+  GitHub master): `handleKey` parks each key event as "retained" with
+  char 0; a WM_CHAR arriving while a char-less key event is retained
+  MERGES into it; the next `handleKey` or the frame's `read()` flushes
+  the combined event. A posted WM_KEYDOWN plus its synthesized WM_CHAR
+  therefore reach Minecraft as ONE combined Keyboard event (keycode 28
+  AND char '\r' for Enter - what GuiChat sends on), never as a separate
+  char event that could type into a text field.
+- **No duplicate characters are possible** (the external review's
+  question, settled at source level and pinned as regressions): `MKEY`
+  posts only WM_KEYDOWN/WM_KEYUP (T, E, Enter, ESC, digits) - their
+  synthesized chars ride INSIDE the merged key events, where GuiChat's
+  keycode branches use them for nothing; `MCHAR` posts only WM_CHAR -
+  standalone keycode-0 events with nothing to double. The REJECTED
+  alternative (typing each character as WM_KEYDOWN + WM_CHAR) is
+  modeled in `headless/WinPump.java` (`postKeyedCharRun`) and
+  demonstrably DOUBLES every character: the synthesized char types
+  through GuiTextField's default case, the explicit char through
+  `keyTyped(char, 0)`. The headless suite pins both the doubling itself
+  and that the exact field read-back aborts it with NOTHING reaching
+  the server.
+- **Minecraft 1.8.9 routing** (MCP 9.19 decompile): with no screen
+  open, runTick feeds every event through `KeyBinding.onTick(keycode)`
+  and polls the keybinds (chat open, inventory open + C16, hotbar
+  digits + C09) only AFTER the whole batch - so the T that opens the
+  chat can never type its own 't' into the freshly opened field (its
+  merged key event was consumed in-game, before the screen existed).
+  A screen open at frame start drains the whole batch itself
+  (`GuiScreen.handleInput` -> `handleKeyboardInput` ->
+  `keyTyped(char, keyCode)`, DOWN events only); GuiChat sends on key
+  28/156 and types every other event's char through GuiTextField's
+  default case (filtered by `ChatAllowedCharacters.isAllowedCharacter`:
+  char >= 32, char != 127, char != 167).
+- The whole chain - thread message queue, pump, TranslateMessage,
+  retained-event merge, per-VK dedup, runTick routing - is modeled 1:1
+  in `headless/WinPump.java` (the OS/LWJGL layer) + `SimGame.java`
+  (the vanilla routing) and exercised end to end by the headless suite:
+  the two pump scenarios assert the merged T/Enter events, the
+  WM_CHAR-only typing, the auto-repeat dedup and the rejected-design
+  doubling.
 - **Posted `WM_MOUSEMOVE` proved NOT to move the GUI cursor in the live
   3.0.0 test** (`GuiContainer.theSlot` kept reporting the slot under the
   player's REAL cursor while the posted target sat elsewhere). Whatever
@@ -264,8 +319,18 @@ after a live server replied with an unexpected wording.
 - A simulated "restarted" helper must NOT re-arm its death counter
   (`SimLink.retired`) - a real restart yields a healthy process; re-failing
   after N commands made the rollback path fail a test that was correct.
-- Wall-clock is fine: the flow already polls at 5 ms, so a whole 10-scenario
-  suite with 1 s timeouts runs in a few seconds. No tick simulation needed.
+- Wall-clock is fine: the flow already polls at 5 ms, so the whole
+  16-scenario suite with 1 s timeouts runs in a few seconds. No tick
+  simulation needed.
+- The simulator is TWO layers, like the real machine: `WinPump` (the
+  OS/LWJGL input layer - the thread message queue, the
+  PeekMessage/TranslateMessage/DispatchMessage pump, the
+  WindowsKeyboard retained-event merge and per-VK dedup) feeds
+  `SimGame` (the vanilla runTick/keyTyped routing). Everything the fake
+  exe posts goes through the pump - no test shortcut may skip it, or
+  the suite stops exercising the exact input mechanics the live client
+  runs. New input-behavior regressions should be pinned as raw-event
+  assertions over `WinPump.rawEvents` (see the two pump scenarios).
 
 ## Environment / process rules
 

@@ -15,15 +15,21 @@ flow is now verified end to end by a headless live test.
   within half a second before a flow starts - a single accidental press
   mid-fight does nothing but draw one gray hint line ("Press Y again to
   repair"). The default repair key moves from R to **Y**.
-- **Headless end-to-end test** (`headless/`, 178 checks in 13 scenarios, runs in
+- **Headless end-to-end test** (`headless/`, 208 checks in 16 scenarios, runs in
   CI on every push): the flow engine was split behind two seams (`GamePort` for
   every state read, `HelperLink` for every exe command), making `NativeFlow`
   itself Minecraft-free - so the test drives the REAL engine, the exact
-  class that ships in the jar, against `SimGame`, a faithful simulator of
-  the vanilla 1.8.9 mechanics transcribed from the decompiled sources
-  (runTick key handling, the GuiContainer close/hotbar-swap paths,
-  `Container.slotClick` mode 2 including the `getFirstEmptyStack`
-  relocation, GuiChat typing, the `isPointInRegion` hover math). Scenarios:
+  class that ships in the jar, against a TWO-LAYER simulator of everything
+  between the exe's `PostMessageW` calls and the vanilla client's actions:
+  `WinPump` models the OS/LWJGL input layer at source level (thread message
+  queue, the native `PeekMessage`/`TranslateMessage`/`DispatchMessage` pump,
+  `WindowsKeyboard`'s retained-event merge and per-VK dedup - verified
+  against the exact lwjgl-platform 2.9.4-nightly-20150209 binaries MC 1.8.9
+  ships), and `SimGame` models the vanilla 1.8.9 mechanics transcribed from
+  the decompiled sources (runTick key handling, the GuiContainer
+  close/hotbar-swap paths, `Container.slotClick` mode 2 including the
+  `getFirstEmptyStack` relocation, GuiChat typing, the `isPointInRegion`
+  hover math). Scenarios:
   both happy paths, permission/refusal/timeout rollbacks, the 3.0.0
   hover-drift bug as a permanent regression (wrong coordinates now PROVEN to
   mean a hard abort with nothing pressed), corrupted typing caught by the
@@ -31,7 +37,15 @@ flow is now verified end to end by a headless live test.
   dead-player catastrophic path, the brain's gating, and three audit
   regressions: a staging slot that fills mid-flow (pickup), an armor slot
   that fills again before the restore, and a success-looking chat line
-  that arrives before the command was sent. Every scenario
+  that arrives before the command was sent. Two pump scenarios pin the
+  source-level PostMessageW/TranslateMessage/WM_CHAR verdict from the
+  external review: the merged T/Enter events (the chat-opening T and the
+  sending Enter each arrive as ONE combined event - no stray 't', one
+  command), WM_CHAR-only typing (no character can ever be duplicated),
+  the auto-repeat per-VK dedup, and the REJECTED keyed-char typing design
+  (WM_KEYDOWN + WM_CHAR per character), which the model shows doubles
+  every character and which the exact field read-back must abort with
+  nothing reaching the server. Every scenario
   asserts the click-safety invariant: no digit is ever pressed while any
   slot other than the target armor slot is hovered, and nothing outside the
   armor slot and the staging slot ever moves.

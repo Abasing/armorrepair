@@ -17,11 +17,32 @@ import net.zaminmc.armorrepair.RepairBrain;
  * Every mechanic below was taken from the decompiled 1.8.9 sources, not
  * from memory (see docs/ENGINEERING_LOG.md):
  *
- *   - runTick key handling (currentScreen == null): the inventory key sends
- *     C16 and opens GuiInventory; the chat key opens GuiChat; hotbar digits
- *     set inventory.currentItem (+ C09).
- *   - GuiContainer.keyTyped: ESC / the inventory key close the screen
- *     (EntityPlayerSP.closeScreen -> C0D); digits go to checkHotbarKeys.
+ * Two layers, split exactly like the real machine:
+ *   - {@link WinPump} (OS/LWJGL): the thread message queue, the native
+ *     PeekMessage/TranslateMessage/DispatchMessage pump and WindowsKeyboard
+ *     (the retained-event merge, the per-VK dedup) - everything between
+ *     the helper exe's PostMessageW calls and a Keyboard event.
+ *   - {@link SimGame} (vanilla client, this file): Minecraft.runTick's
+ *     event routing and post-batch keybind polling, GuiScreen/
+ *     GuiContainer/GuiChat keyTyped, GuiTextField + ChatAllowedCharacters,
+ *     Container.slotClick mode 2.
+ *
+ * The vanilla mechanics pinned here:
+ *
+ *   - runTick key handling (currentScreen == null): every DOWN event ticks
+ *     its KeyBinding; the ACTIONS (inventory key -> C16 + GuiInventory,
+ *     chat key -> GuiChat, hotbar digits -> inventory.currentItem + C09)
+ *     happen only AFTER the whole batch, via the isPressed() polling that
+ *     opens the chat too - which is why a chat-opening T can never type
+ *     its own 't' into the freshly opened field (the merged key event was
+ *     consumed in-game, before the screen existed).
+ *   - a screen open at frame start drains the whole batch itself
+ *     (GuiScreen.handleInput -> handleKeyboardInput): keyTyped(char, key)
+ *     fires on DOWN events only; GuiContainer.keyTyped closes on
+ *     ESC/inventory key (EntityPlayerSP.closeScreen -> C0D) and routes
+ *     digits to checkHotbarKeys; GuiChat sends on key 28/156 and types
+ *     every other event's char through GuiTextField's default case
+ *     (ChatAllowedCharacters filter).
  *   - checkHotbarKeys: with nothing held on the cursor and a slot hovered,
  *     the digit swaps THE HOVERED SLOT with the hotbar slot (windowClick
  *     mode 2).
@@ -30,8 +51,9 @@ import net.zaminmc.armorrepair.RepairBrain;
  *     the clicked slot it is RELOCATED through getFirstEmptyStack (hotbar
  *     scanned FIRST) - the v1.x "sword jump"; a swap with an empty hotbar
  *     slot is a pure two-way exchange.
- *   - GuiChat: ESC closes without sending; Enter sends the field as C01 and
- *     closes; typed characters append to the field.
+ *   - GuiChat: ESC closes without sending; Enter sends the trimmed field
+ *     as C01 when non-empty and closes; typed characters append to the
+ *     field.
  *   - GuiContainer hover: a slot is hovered when the GUI-space cursor is in
  *     [pos-1, pos+17] of its 18x18 cell (isPointInRegion with 16x16).
  */
@@ -111,6 +133,14 @@ final class SimGame implements GamePort {
     int inventoryKey = 18;
     int chatKey = 20;
 
+    /**
+     * KeyBinding press counters, indexed by LWJGL keycode: runTick's event
+     * loop increments them per DOWN event (KeyBinding.onTick) and the
+     * post-batch isPressed() polling consumes them ({@link
+     * #applyDeferredKeybinds()}).
+     */
+    private final int[] keybindTicks = new int[256];
+
     // --------------------------------------------------------------- server
 
     /** What the fake server does with "/repair hand". */
@@ -143,75 +173,149 @@ final class SimGame implements GamePort {
 
     // ------------------------------------------------------- input handling
 
-    /** Apply one exe key press (a VK) with the vanilla semantics. */
-    void pressVk(int vk) {
-        int lwjgl = WinKeys.unmap(vk);
-        if (lwjgl < 0) {
-            events.add("UNMAPPED VK 0x" + Integer.toHexString(vk));
+    /**
+     * One LWJGL Keyboard event as delivered by {@link WinPump} after the OS
+     * message queue was pumped - the vanilla 1.8.9 routing, transcribed
+     * from the decompiled sources:
+     *
+     * - a screen open at FRAME start drains the batch itself
+     *   (GuiScreen.handleInput -> handleKeyboardInput): keyTyped(char,
+     *   keyCode) runs on DOWN events only, UP events are swallowed, and a
+     *   screen that closed mid-batch still eats the rest of the batch
+     *   (the handleInput loop runs on the old GuiScreen object).
+     * - no screen at frame start: runTick's event loop -
+     *   KeyBinding.onTick(keycode) per DOWN event - and every keybind
+     *   ACTION happens only after the whole batch via isPressed() polling
+     *   ({@link #applyDeferredKeybinds()}).
+     *
+     * @param keycode the LWJGL keycode (0 for a standalone char event)
+     * @param down   the event state (true = key down)
+     * @param chr    the event character (0 for a bare key event, the merged
+     *               synthesized char for a combined one)
+     * @param screenOpenAtFrameStart whether a screen was open when the
+     *               frame began (Minecraft.runTick's routing decision)
+     */
+    void lwjglEvent(int keycode, boolean down, int chr,
+                    boolean screenOpenAtFrameStart) {
+        if (screenOpenAtFrameStart) {
+            if (!down) {
+                return;   // handleKeyboardInput: keyTyped only on DOWN
+            }
+            if (screen == SCREEN_INVENTORY) {
+                keyTypedInventory(keycode);
+            } else if (screen == SCREEN_CHAT) {
+                keyTypedChat(chr, keycode);
+            }
+            // SCREEN_OTHER: no other screen is ever opened in this model;
+            // a screen that closed mid-batch keeps swallowing (vanilla
+            // keeps draining the old GuiScreen's handleInput loop)
             return;
         }
-        if (screen == SCREEN_NONE) {
-            // Minecraft.runTick, currentScreen == null
-            if (lwjgl == inventoryKey) {
-                screen = SCREEN_INVENTORY;
-                events.add("C16 OPEN_INVENTORY + GuiInventory");
-                if (onInventoryOpen != null) onInventoryOpen.run();
-            } else if (lwjgl == chatKey) {
-                screen = SCREEN_CHAT;
-                chatField = "";
-                events.add("open chat (GuiChat)");
-            } else {
-                int digit = hotbarDigit(lwjgl);
-                if (digit >= 0) {
-                    currentItem = digit;
-                    events.add("C09 held " + digit);
-                }
+        if (down && keycode > 0 && keycode < 256) {
+            keybindTicks[keycode]++;   // KeyBinding.onTick(keycode)
+        }
+    }
+
+    /**
+     * Minecraft.runTick's post-batch keybind polling - runs only when the
+     * frame began with no screen open. isPressed() CONSUMES the ticks, so
+     * a key pressed twice inside one batch still acts once. The chat opens
+     * here (keyBindChat.isPressed()), the inventory opens here (C16 +
+     * GuiInventory), and the digit keybinds switch the held slot
+     * (EntityPlayerSP syncs it as C09).
+     */
+    void applyDeferredKeybinds() {
+        if (keybindTicks[chatKey] > 0) {
+            keybindTicks[chatKey] = 0;
+            screen = SCREEN_CHAT;
+            chatField = "";
+            events.add("open chat (GuiChat)");
+        }
+        if (keybindTicks[inventoryKey] > 0) {
+            keybindTicks[inventoryKey] = 0;
+            screen = SCREEN_INVENTORY;
+            events.add("C16 OPEN_INVENTORY + GuiInventory");
+            if (onInventoryOpen != null) onInventoryOpen.run();
+        }
+        for (int i = 0; i < 9; i++) {
+            if (keybindTicks[hotbarKeys[i]] > 0) {
+                keybindTicks[hotbarKeys[i]] = 0;
+                currentItem = i;
+                events.add("C09 held " + i);
             }
-        } else if (screen == SCREEN_INVENTORY) {
-            // GuiContainer.keyTyped
-            if (lwjgl == 1 || lwjgl == inventoryKey) {   // ESC or the inventory key
-                screen = SCREEN_NONE;
-                events.add("C0D CloseWindow(0)");
+        }
+    }
+
+    /**
+     * GuiContainer.keyTyped: ESC or the inventory key close through
+     * EntityPlayerSP.closeScreen (C0D CloseWindow); digits go to
+     * checkHotbarKeys, which matches the KEYBIND KEYCODE - the event's own
+     * character is irrelevant for the swap.
+     */
+    private void keyTypedInventory(int keycode) {
+        if (keycode == 1 || keycode == inventoryKey) {   // ESC or the inventory key
+            screen = SCREEN_NONE;
+            events.add("C0D CloseWindow(0)");
+            return;
+        }
+        int digit = hotbarDigit(keycode);
+        if (digit >= 0) {
+            int hovered = hoveredContainerSlot();
+            digitPressesInInventory.add(new int[]{WinKeys.map(keycode), hovered, digit});
+            // GuiContainer.checkHotbarKeys: needs a hovered slot and
+            // nothing held on the cursor (the sim never holds one)
+            if (hovered >= 0) {
+                events.add("C0E click window=0 slot=" + hovered
+                        + " button=" + digit + " mode=2 (swap)");
+                swapMode2(hovered, digit);
             } else {
-                int digit = hotbarDigit(lwjgl);
-                if (digit >= 0) {
-                    int hovered = hoveredContainerSlot();
-                    digitPressesInInventory.add(new int[]{vk, hovered, digit});
-                    // GuiContainer.checkHotbarKeys: needs a hovered slot and
-                    // nothing held on the cursor (the sim never holds one)
-                    if (hovered >= 0) {
-                        events.add("C0E click window=0 slot=" + hovered
-                                + " button=" + digit + " mode=2 (swap)");
-                        swapMode2(hovered, digit);
-                    } else {
-                        events.add("digit " + (digit + 1) + " over NO slot - vanilla no-op");
-                    }
-                }
+                events.add("digit " + (digit + 1) + " over NO slot - vanilla no-op");
             }
-        } else if (screen == SCREEN_CHAT) {
-            // GuiChat.keyTyped
-            if (lwjgl == 1) {
-                screen = SCREEN_NONE;
-                events.add("close chat (Esc, nothing sent)");
-            } else if (lwjgl == 28) {   // Enter
-                String line = chatField;
-                screen = SCREEN_NONE;
-                chatField = "";
+        }
+    }
+
+    /**
+     * GuiChat.keyTyped + GuiTextField.textboxKeyTyped: ESC closes without
+     * sending; Enter (28) / numpad Enter (156) sends the trimmed field as
+     * C01 when non-empty and closes; every other event types its character
+     * when ChatAllowedCharacters accepts it. The character rides the event
+     * itself - a combined key event (a WM_KEYDOWN whose synthesized WM_CHAR
+     * merged into it) types through the same default case, which is exactly
+     * why the helper types with WM_CHAR ONLY (see WinPump: the rejected
+     * keyed-char design doubles every character through these two paths).
+     */
+    private void keyTypedChat(int chr, int keycode) {
+        if (keycode == 1) {   // ESC
+            screen = SCREEN_NONE;
+            chatField = "";
+            events.add("close chat (Esc, nothing sent)");
+            return;
+        }
+        if (keycode == 28 || keycode == 156) {   // Enter / numpad Enter
+            String line = chatField.trim();
+            screen = SCREEN_NONE;
+            chatField = "";
+            if (!line.isEmpty()) {
                 events.add("C01 ChatMessage \"" + line + "\"");
                 serverReceived.add(line);
                 serverHandle(line);
             }
-            // other keys reach the text box as typing; modeled via typeCharRun
-        }
-    }
-
-    /** Apply an MCHAR run (WM_CHAR characters into the chat field). */
-    void typeCharRun(String text) {
-        if (screen != SCREEN_CHAT) {
-            events.add("TYPE while no chat open (dropped): \"" + text + "\"");
             return;
         }
-        chatField += text;
+        // GuiTextField.textboxKeyTyped: the cursor-moving control keys
+        // (home/left/right/end/delete) are cursor-model no-ops here;
+        // backspace deletes the last character; the default case filters
+        // through ChatAllowedCharacters (char >= 32, != 127, != 167)
+        if (keycode == 14) {   // backspace
+            if (!chatField.isEmpty()) {
+                chatField = chatField.substring(0, chatField.length() - 1);
+            }
+        } else if (keycode != 199 && keycode != 203 && keycode != 205
+                && keycode != 207 && keycode != 211) {
+            if (chr != 167 && chr >= 32 && chr != 127) {
+                chatField += (char) chr;
+            }
+        }
     }
 
     /** The fake server handles one received command line. */

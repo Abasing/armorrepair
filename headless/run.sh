@@ -73,7 +73,7 @@ CP="$CLASSES${LOG4J_CP:+:$LOG4J_CP}:$OUT/stubs"
 
 echo "== compiling the simulator =="
 "$JDK8/bin/javac" -encoding UTF-8 -cp "$CP" \
-    -d "$OUT" headless/SimGame.java headless/SimLink.java headless/HeadlessTest.java
+    -d "$OUT" headless/WinPump.java headless/SimGame.java headless/SimLink.java headless/HeadlessTest.java
 
 echo "== running the headless live test =="
 "$JDK8/bin/java" -cp "$CP:$OUT" net.zaminmc.armorrepair.helper.HeadlessTest

@@ -26,9 +26,12 @@ net.zaminmc.armorrepair
      ├─ InputGuard         the announcement gate that separates flow input from player input
      └─ WinKeys            LWJGL keycode <-> Windows VK mapping (both directions)
 headless/                        (NOT in the jar - the end-to-end test rig)
+ ├─ WinPump                the OS/LWJGL input layer: message queue,
+ │                         PeekMessage/TranslateMessage pump, WindowsKeyboard
+ │                         retained-event merge + per-VK dedup
  ├─ SimGame                faithful vanilla-1.8.9-mechanics simulator (implements GamePort)
  ├─ SimLink                the fake exe (implements HelperLink) + fault injection
- ├─ HeadlessTest           13 scenarios / 178 checks driving the REAL NativeFlow
+ ├─ HeadlessTest           16 scenarios / 208 checks driving the REAL NativeFlow
  └─ run.sh                 compile + run (also runs in CI on every push)
 native/
  ├─ ArmorRepairHelper.c    the helper exe source (protocol v4)

@@ -6,10 +6,12 @@ import java.util.List;
 /**
  * THE FAKE EXE - the headless twin of the ArmorRepairHelper. Implements
  * {@link HelperLink}: every command the REAL flow engine sends is applied
- * to the {@link SimGame} with the same OS-level semantics the real exe has
- * (a key press is a WM_KEYDOWN/UP pair that the vanilla client processes, a
- * hover is a SendInput move that relocates the cursor), and is recorded for
- * the assertions.
+ * to the {@link SimGame} through the {@link WinPump} with the same OS-level
+ * semantics the real exe has (a key press is a WM_KEYDOWN/WM_KEYUP pair
+ * posted into the window's message queue and pumped through the LWJGL
+ * loop - TranslateMessage included; typed text is a run of WM_CHAR
+ * messages, exactly the real MCHAR; a hover is a SendInput move that
+ * relocates the cursor), and is recorded for the assertions.
  *
  * Fault injection knobs (all default off):
  *   - hoverDriftX/Y: every hover lands offset by this many pixels - the v3
@@ -18,16 +20,24 @@ import java.util.List;
  *     N commands (the mid-flow helper-death rollback path)
  *   - dropFirstTypedChar: the first typed character is lost (the read-back
  *     must catch it and NOTHING may reach the server)
+ *   - typeAsKeyedCharRun: type each character as WM_KEYDOWN + WM_CHAR
+ *     instead of WM_CHAR only - the REJECTED input design, which
+ *     TranslateMessage demonstrably doubles (the read-back must catch it
+ *     and NOTHING may reach the server)
  */
 final class SimLink implements HelperLink {
 
     final SimGame game;
+    /** The OS/LWJGL input layer the fake exe posts into. */
+    final WinPump pump;
     /** Screen-pixel offset applied to every hover target (fault injection). */
     int hoverDriftX = 0, hoverDriftY = 0;
     /** 0 = never fail; otherwise throw Failure once this many commands ran. */
     int failAfterCommands = 0;
     /** Drop the first typed character (fault injection). */
     boolean dropFirstTypedChar = false;
+    /** Type as WM_KEYDOWN+WM_CHAR per character - the REJECTED design. */
+    boolean typeAsKeyedCharRun = false;
 
     private int commandCount;
     private boolean failed;           // latched after failAfterCommands fired
@@ -39,6 +49,7 @@ final class SimLink implements HelperLink {
 
     SimLink(SimGame game) {
         this.game = game;
+        this.pump = new WinPump(game);
     }
 
     private void gate() throws Failure {
@@ -72,7 +83,7 @@ final class SimLink implements HelperLink {
         gate();
         commandCount++;
         sent.add("key 0x" + Integer.toHexString(vk));
-        game.pressVk(vk);
+        pump.postKey(vk);   // MKEY: WM_KEYDOWN + WM_KEYUP, ~18 ms apart
     }
 
     @Override
@@ -89,13 +100,18 @@ final class SimLink implements HelperLink {
     public void type(String text) throws Failure {
         gate();
         commandCount++;
-        sent.add("type \"" + text + "\"" + (dropFirstTypedChar ? " (first char dropped)" : ""));
+        sent.add("type \"" + text + "\"" + (dropFirstTypedChar ? " (first char dropped)" : "")
+                + (typeAsKeyedCharRun ? " (as WM_KEYDOWN+WM_CHAR - the rejected design)" : ""));
         String t = text;
         if (dropFirstTypedChar && t.length() > 0) {
             t = t.substring(1);
             dropFirstTypedChar = false;   // one-shot
         }
-        game.typeCharRun(t);
+        if (typeAsKeyedCharRun) {
+            pump.postKeyedCharRun(t);   // fault injection: doubles every char
+        } else {
+            pump.postCharRun(t);        // MCHAR: one WM_CHAR per character
+        }
     }
 
     @Override
@@ -103,7 +119,7 @@ final class SimLink implements HelperLink {
         gate();
         commandCount++;
         sent.add("enter");
-        game.pressVk(0x0D);   // VK_RETURN
+        pump.postKey(0x0D);   // VK_RETURN
     }
 
     @Override

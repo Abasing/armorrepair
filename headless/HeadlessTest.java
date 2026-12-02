@@ -32,6 +32,18 @@ import net.zaminmc.armorrepair.RepairBrain;
  *                              before the command was sent must NOT confirm
  *                              anything (the reply queue is cleared right
  *                              before Enter)
+ *  14. PUMP SEMANTICS        - the OS/LWJGL layer itself (WinPump): the
+ *                              merged T/Enter events, the WM_CHAR-only
+ *                              typing, the per-VK auto-repeat dedup, and
+ *                              the rejected keyed-char design doubling
+ *                              every character - the source-level verdict
+ *                              on PostMessageW/TranslateMessage/WM_CHAR,
+ *                              pinned as assertions
+ *  15. KEYED-CHAR TYPING     - the rejected design end to end: if the
+ *                              helper typed WM_KEYDOWN+WM_CHAR per char,
+ *                              every character would double and the exact
+ *                              field read-back must abort with NOTHING
+ *                              reaching the server
  *
  * The click-safety invariant is asserted after EVERY scenario: a digit key
  * may only ever be pressed while the game itself reports the TARGET armor
@@ -63,6 +75,8 @@ public final class HeadlessTest {
         scenarioStagingOccupiedAtPress();
         scenarioRestoreSlotOccupied();
         scenarioUnrelatedSuccessLine();
+        scenarioPumpSemantics();
+        scenarioKeyedCharTyping();
         scenarioBrainGating();
 
         System.out.println();
@@ -113,6 +127,12 @@ public final class HeadlessTest {
                 hasEvent(game, "C09 held 8") && hasEvent(game, "C09 held 1"));
         check("happy: chat packet (C01) sent by the real Enter path",
                 hasEvent(game, "C01 ChatMessage \"/repair hand\""));
+        check("happy: the chat-opening T arrived as ONE merged event, no stray 't' ever typed",
+                hasRawEvent(link, "key=20 down=1 char=116")
+                        && !hasRawEvent(link, "key=0 down=1 char=116"));
+        check("happy: Enter arrived as ONE combined event (keycode 28 AND char 13)",
+                countRawEvents(link, "key=28 down=1") == 1
+                        && hasRawEvent(link, "key=28 down=1 char=13"));
         checkSafety(game, 5, "happy");
         checkUntouched(game, "happy");
         game.shutdown();
@@ -461,6 +481,111 @@ public final class HeadlessTest {
         game.shutdown();
     }
 
+    /**
+     * THE SOURCE-LEVEL PostMessageW/TranslateMessage VERDICT, pinned as
+     * assertions over the modeled OS/LWJGL layer (WinPump: the thread
+     * message queue, the PeekMessage/TranslateMessage/DispatchMessage pump,
+     * WindowsKeyboard's retained-event merge and per-VK dedup):
+     *
+     *   - the T that opens the chat arrives as ONE COMBINED event (keycode
+     *     20 AND char 't'): TranslateMessage synthesizes the WM_CHAR for the
+     *     posted WM_KEYDOWN, the pump dispatches it right after, and the
+     *     retained-event merge absorbs it into the key event - so the 't'
+     *     can never type into the freshly opened chat field (the event was
+     *     consumed in-game, before the screen existed);
+     *   - typed text (MCHAR = WM_CHAR only) lands as standalone keycode-0
+     *     events and types EXACTLY ONCE - there is no WM_KEYDOWN for
+     *     TranslateMessage to double;
+     *   - a repeated WM_KEYDOWN for a VK already down is dropped by the
+     *     per-VK dedup, while its synthesized repeat WM_CHAR lands
+     *     standalone (auto-repeat typing, no second key event);
+     *   - the REJECTED design (WM_KEYDOWN + WM_CHAR per typed character,
+     *     see WinPump.postKeyedCharRun) demonstrably DOUBLES every
+     *     character: the synthesized char rides the merged key event (typed
+     *     through GuiTextField's default case) while the explicit char
+     *     lands as its own event (typed through keyTyped(char, 0)).
+     */
+    private static void scenarioPumpSemantics() {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        WinPump pump = link.pump;
+
+        // T opens the chat through runTick's post-batch keybind poll; the
+        // merged key event (key 20, char 't') was consumed in-game
+        pump.postKey(0x54);
+        check("pump: T opened the chat (keybind poll)",
+                game.screenKind() == GamePort.SCREEN_CHAT);
+        check("pump: T is ONE COMBINED event (key=20 down=1 char=116)",
+                countRawEvents(link, "key=20 down=1") == 1
+                        && hasRawEvent(link, "key=20 down=1 char=116"));
+        check("pump: no standalone 't' char event was ever delivered",
+                !hasRawEvent(link, "key=0 down=1 char=116"));
+        check("pump: the 't' never typed into the field",
+                "".equals(game.chatFieldText()));
+
+        // MCHAR text: pure WM_CHAR, each char exactly once
+        pump.postCharRun("/help");
+        check("pump: MCHAR text typed exactly once",
+                "/help".equals(game.chatFieldText()));
+
+        // the rejected design doubles every character at the pump level
+        pump.postKeyedCharRun("ab");
+        check("pump: the rejected keyed-char design DOUBLES every character",
+                "/helpaabb".equals(game.chatFieldText()));
+
+        // ESC closes as one combined event, nothing sent
+        pump.postKey(0x1B);
+        check("pump: ESC closed the chat, nothing sent",
+                game.screenKind() == GamePort.SCREEN_NONE
+                        && game.serverReceived.isEmpty());
+
+        // E opens the inventory; holding it with auto-repeat firing: the
+        // per-VK dedup drops every repeated key event, but each repeat's
+        // synthesized WM_CHAR lands standalone - and types NOWHERE because
+        // the inventory has no text field
+        pump.postHeldKey(0x45, 2);
+        check("pump: E opened the inventory",
+                game.screenKind() == GamePort.SCREEN_INVENTORY);
+        check("pump: auto-repeat dropped by the dedup - exactly ONE E key event",
+                countRawEvents(link, "key=18 down=1") == 1);
+        check("pump: the repeats' synthesized chars landed standalone",
+                hasRawEvent(link, "key=0 down=1 char=101"));
+        check("pump: the repeat chars typed nothing (no text field in GuiContainer)",
+                game.screenKind() == GamePort.SCREEN_INVENTORY);
+        game.shutdown();
+    }
+
+    /**
+     * The rejected typing design END TO END: with every character posted as
+     * WM_KEYDOWN + WM_CHAR (instead of the real MCHAR = WM_CHAR only),
+     * TranslateMessage doubles the whole command, the exact field read-back
+     * must abort the flow, and NOTHING may reach the server.
+     */
+    private static void scenarioKeyedCharTyping() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        link.typeAsKeyedCharRun = true;   // the rejected design
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("keyed chars: flow failed", r != null && !r.success);
+        check("keyed chars: the read-back caught the doubled field",
+                r != null && r.failReason != null
+                        && r.failReason.contains("did not land in the chat field"));
+        check("keyed chars: NOTHING reached the server", game.serverReceived.isEmpty());
+        check("keyed chars: armor rolled back",
+                game.slots[5] != null && game.slots[5].damage == 200);
+        check("keyed chars: held slot restored", game.currentItem == 0);
+        checkSafety(game, 5, "keyed chars");
+        checkUntouched(game, "keyed chars");
+        game.shutdown();
+    }
+
     /** Brain-level gating (the pure state machine that starts every flow). */
     private static void scenarioBrainGating() {
         // piece selection: helmet (33% left) must be picked over chest (80%),
@@ -664,6 +789,19 @@ public final class HeadlessTest {
     private static int countEvents(SimGame game, String prefix) {
         int n = 0;
         for (String e : game.events) {
+            if (e.startsWith(prefix)) n++;
+        }
+        return n;
+    }
+
+    /** Raw LWJGL event delivered by the pump ("key=20 down=1 char=116")? */
+    private static boolean hasRawEvent(SimLink link, String raw) {
+        return link.pump.rawEvents.contains(raw);
+    }
+
+    private static int countRawEvents(SimLink link, String prefix) {
+        int n = 0;
+        for (String e : link.pump.rawEvents) {
             if (e.startsWith(prefix)) n++;
         }
         return n;
