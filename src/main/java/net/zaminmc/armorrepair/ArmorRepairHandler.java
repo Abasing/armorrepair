@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.item.Item;
@@ -18,9 +19,12 @@ import net.minecraft.network.play.client.C16PacketClientStatus;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraftforge.client.event.ClientChatReceivedEvent;
+import net.minecraftforge.client.event.GuiOpenEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
+import net.zaminmc.armorrepair.helper.GuardedScreens;
 import net.zaminmc.armorrepair.helper.HelperBridge;
+import net.zaminmc.armorrepair.helper.InputGuard;
 import net.zaminmc.armorrepair.helper.NativeFlow;
 import net.zaminmc.armorrepair.helper.WinKeys;
 
@@ -205,6 +209,31 @@ public class ArmorRepairHandler {
         }
         if (NativeFlow.REPLY_QUEUE.size() < 16) {
             NativeFlow.REPLY_QUEUE.add(text);
+        }
+    }
+
+    /**
+     * v4.1.0: the helper EXE opens the flow's screens with REAL key presses
+     * (the vanilla runTick E/T path runs unmodified - the mod never calls
+     * displayGuiScreen for a flow anymore, it only coordinates). This event
+     * swaps the about-to-open vanilla screen for its guarded twin WHILE A
+     * FLOW IS ACTIVE, which keeps the click/key guard working: the screen
+     * the exe just opened is click-dead for the player, and only the keys
+     * the flow announces pass through. Screens opened when no flow runs are
+     * never touched.
+     */
+    @SubscribeEvent
+    public void onGuiOpen(GuiOpenEvent event) {
+        if (event == null || event.gui == null) return;
+        if (!ArmorRepairConfig.guardInput || !InputGuard.isActive()) return;
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc == null || mc.thePlayer == null) return;
+        if (event.gui instanceof GuiInventory
+                && !(event.gui instanceof GuardedScreens.GuardedInventory)) {
+            event.gui = new GuardedScreens.GuardedInventory(mc.thePlayer);
+        } else if (event.gui instanceof GuiChat
+                && !(event.gui instanceof GuardedScreens.GuardedChat)) {
+            event.gui = new GuardedScreens.GuardedChat();
         }
     }
 

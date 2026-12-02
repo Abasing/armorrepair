@@ -8,16 +8,15 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.entity.EntityPlayerSP;
 import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.gui.GuiTextField;
 import net.minecraft.client.gui.inventory.GuiContainer;
 import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.inventory.Slot;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.ItemPotion;
-import net.minecraft.network.play.client.C16PacketClientStatus;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
 
@@ -29,14 +28,18 @@ import net.zaminmc.armorrepair.RepairBrain;
 import net.minecraftforge.fml.relauncher.ReflectionHelper;
 
 /**
- * v4.0.0 EXE-mode repair flow. Runs on the background "ArmorRepair-Native"
- * executor while the {@link RepairBrain} waits in its NATIVE state.
+ * v4.1.0 EXE-mode repair flow. Runs on the background "ArmorRepair-Native"
+ * executor while the {@link RepairBrain} waits in its NATIVE state. The mod
+ * is ONLY the coordinator here: it reads state, tells the helper what to do
+ * and verifies every step afterwards - it never performs a game-visible
+ * action itself (no packets, no displayGuiScreen, no closeScreen).
  *
- * Every game-visible action is REAL input delivered by the external
+ * EVERY game-visible action is REAL input delivered by the external
  * ArmorRepairHelper exe:
  *
- *   1. C16 OPEN_INVENTORY + inventory screen (the packet-path vanilla runTick
- *      uses for the E key, opened by the mod so it can be a guarded screen)
+ *   1. inventory key -> the vanilla runTick E-key path opens the inventory
+ *                      screen (C16 OPEN_INVENTORY + GuiInventory); the
+ *                      handler's GuiOpenEvent swap makes it a guarded screen
  *   2. cursor move   -> SendInput absolute move onto the armor slot (a REAL
  *                      input event; v3's posted WM_MOUSEMOVE never moved the
  *                      GUI cursor - see the helper source header)
@@ -47,26 +50,27 @@ import net.minecraftforge.fml.relauncher.ReflectionHelper;
  *                      items ended up in the hotbar)
  *   4. digit key     -> vanilla GuiContainer.checkHotbarKeys swaps THE
  *                      HOVERED (verified!) slot with the hotbar slot
- *   5. inventory closed (C0D CloseWindow via the vanilla closeScreen path)
+ *   5. inventory key -> the vanilla GuiContainer close path (C0D
+ *                      CloseWindow through EntityPlayerSP.closeScreen)
  *   6. digit key     -> vanilla hotbar select + C09 HeldItemChange
- *   7. WM_CHAR text  -> vanilla GuiChat types the repair command; the field
+ *   7. chat key      -> the vanilla runTick T-key path opens the chat box
+ *   8. WM_CHAR text  -> vanilla GuiChat types the repair command; the field
  *                      is READ BACK and must match exactly before Enter
- *   8. Enter         -> vanilla sends C01 ChatMessage
- *   9. repair confirmed by the server's chat reply or durability sync
- *  10. steps 1-5 again -> the piece is swapped back onto the armor slot
- *  11. final digit   -> selects the splash potion of healing (if one is in
+ *   9. Enter         -> vanilla sends C01 ChatMessage
+ *  10. repair confirmed by the server's chat reply or durability sync
+ *  11. steps 1-5 again -> the piece is swapped back onto the armor slot
+ *  12. final digit   -> selects the splash potion of healing (if one is in
  *                      the hotbar) or the previously held slot; the player's
  *                      cursor is restored to where it was
  *
  * Click safety (guardInput): while the flow's own screens are open, the
  * player's clicks are dead and their keys are swallowed except the escape
- * keys - see {@link GuardedScreens} and {@link InputGuard}.
+ * keys - see {@link GuardedScreens} and {@link InputGuard}. The screens are
+ * opened by the EXE with real key presses; ArmorRepairHandler.onGuiOpen
+ * swaps them for their guarded twins at open time.
  *
- * The mod itself never sends a game packet in this mode - it only READS state
- * (screens, inventory, the hovered slot) to verify each step, exactly like a
- * player watching the screen. Speed comes from state-aware polling (5 ms)
- * instead of fixed tick delays: the whole armor-off window is typically a few
- * hundred milliseconds.
+ * Speed comes from state-aware polling (5 ms) instead of fixed tick delays:
+ * the whole armor-off window is typically a few hundred milliseconds.
  */
 public final class NativeFlow implements Runnable {
 
@@ -76,6 +80,11 @@ public final class NativeFlow implements Runnable {
     /** GuiContainer.theSlot (hovered slot) - SRG name first, then MCP name. */
     private static Field theSlotField;
     private static boolean theSlotTried;
+
+    /** GuiChat.inputField (vanilla chat, read back when the player's own chat
+     *  box is the one open) - SRG name first, then MCP name. */
+    private static Field chatFieldField;
+    private static boolean chatFieldTried;
 
     private static final long SCREEN_WAIT_MS = 900;
     private static final long ACTION_WAIT_MS = 450;
@@ -172,17 +181,10 @@ public final class NativeFlow implements Runnable {
         }
         try {
             final Minecraft mc = Minecraft.getMinecraft();
-            onClientThread(mc, new Runnable() {
-                public void run() {
-                    GuiScreen s = mc.currentScreen;
-                    if (s instanceof GuardedScreens.GuardedChat) {
-                        mc.displayGuiScreen(null);          // chat close sends nothing
-                    } else if (s instanceof GuardedScreens.GuardedInventory
-                            && mc.thePlayer != null) {
-                        mc.thePlayer.closeScreen();          // C0D CloseWindow(0)
-                    }
-                }
-            }, null);
+            // v4.1.0: close a leftover flow screen through the EXE (real
+            // key press); closeFlowScreen only falls back to a mod-side
+            // close when the helper is dead
+            closeFlowScreen(mc);
         } catch (Throwable ignored) {
             // best effort
         }
@@ -499,57 +501,62 @@ public final class NativeFlow implements Runnable {
     // ------------------------------------------------------ screens + chat
 
     /**
-     * Open the player's own inventory exactly like the vanilla E key path
-     * (C16 OPEN_INVENTORY_ACHIEVEMENT + GuiInventory), but as OUR guarded
-     * screen so the flow's clicks/keys are safe (see GuardedScreens).
+     * Open the player's own inventory with the REAL inventory key press
+     * through the helper exe (v4.1.0: the mod never opens screens itself -
+     * it only coordinates). The vanilla runTick E-key path runs unmodified:
+     * C16 OPEN_INVENTORY_ACHIEVEMENT goes out and displayGuiScreen(new
+     * GuiInventory) fires GuiOpenEvent, where the handler swaps in the
+     * GuardedInventory while a flow is active.
      */
-    private void openOwnInventory(Minecraft mc) {
-        onClientThread(mc, new Runnable() {
-            public void run() {
-                Minecraft m = Minecraft.getMinecraft();
-                EntityPlayerSP p = m.thePlayer;
-                if (p != null && !(m.currentScreen instanceof GuiInventory)) {
-                    p.sendQueue.addToSendQueue(new C16PacketClientStatus(
-                            C16PacketClientStatus.EnumState.OPEN_INVENTORY_ACHIEVEMENT));
-                    m.displayGuiScreen(new GuardedScreens.GuardedInventory(p));
-                }
-            }
-        }, null);
-    }
-
-    /** Close it exactly like E/Esc: C0D CloseWindow(0) + screen down. */
-    private void closeOwnInventory(Minecraft mc) {
-        onClientThread(mc, new Runnable() {
-            public void run() {
-                Minecraft m = Minecraft.getMinecraft();
-                if (m.thePlayer != null && m.currentScreen instanceof GuiInventory) {
-                    m.thePlayer.closeScreen();
-                }
-            }
-        }, null);
-    }
-
-    /** Close any screen this flow opened (guarded classes only). */
-    private void closeOurScreens(Minecraft mc) {
-        onClientThread(mc, new Runnable() {
-            public void run() {
-                Minecraft m = Minecraft.getMinecraft();
-                GuiScreen s = m.currentScreen;
-                if (s instanceof GuardedScreens.GuardedChat) {
-                    m.displayGuiScreen(null);
-                } else if (s instanceof GuardedScreens.GuardedInventory && m.thePlayer != null) {
-                    m.thePlayer.closeScreen();
-                }
-            }
-        }, null);
+    private void openOwnInventory(Minecraft mc) throws Abort, HelperBridge.HelperException {
+        final int vk = inventoryKeyVk();
+        if (vk < 0) {
+            throw new Abort("the inventory key is bound to a mouse button or unmappable -"
+                    + " rebind it to a keyboard key (Options > Controls)");
+        }
+        waitScreenClear(mc, "before opening the inventory");
+        HelperBridge.key(vk);
+        log("debug", "inventory key posted through the helper (vanilla E-key open path)");
     }
 
     /**
-     * Open the chat, type the command with REAL WM_CHAR input, verify the
-     * input field holds EXACTLY the command, then press a real Enter. The
-     * field read-back is the typing check: if the characters never landed
-     * (or the player's typing corrupted them) nothing is sent and the flow
-     * aborts cleanly instead of leaking a garbage command to the server.
+     * Close it with the real inventory key press: the vanilla
+     * GuiContainer.keyTyped close path (EntityPlayerSP.closeScreen -> C0D
+     * CloseWindow). The guarded screen always lets the inventory key
+     * through - it is the player's panic button too.
+     */
+    private void closeOwnInventory(Minecraft mc) throws Abort, HelperBridge.HelperException {
+        final int vk = inventoryKeyVk();
+        if (vk < 0) {
+            throw new Abort("the inventory key became unmappable mid-flow");
+        }
+        HelperBridge.key(vk);
+        log("debug", "inventory key posted through the helper (vanilla close path)");
+    }
+
+    /**
+     * Open the chat with the real chat key press through the helper exe -
+     * the vanilla runTick T-key path (displayGuiScreen(new GuiChat)), which
+     * the handler's GuiOpenEvent swap turns into the guarded chat while a
+     * flow is active.
+     */
+    private void openOwnChat(Minecraft mc) throws Abort, HelperBridge.HelperException {
+        final int vk = chatKeyVk();
+        if (vk < 0) {
+            throw new Abort("the chat key is bound to a mouse button or unmappable -"
+                    + " rebind it to a keyboard key (Options > Controls)");
+        }
+        HelperBridge.key(vk);
+        log("debug", "chat key posted through the helper (vanilla T-key open path)");
+    }
+
+    /**
+     * Open the chat (real key press), type the command with REAL WM_CHAR
+     * input, verify the input field holds EXACTLY the command, then press a
+     * real Enter. The field read-back is the typing check: if the characters
+     * never landed (or the player's typing corrupted them) nothing is sent
+     * and the flow aborts cleanly instead of leaking a garbage command to
+     * the server.
      */
     private void typeRepairCommand(Minecraft mc) throws Abort, HelperBridge.HelperException {
         openOwnChat(mc);
@@ -604,22 +611,98 @@ public final class NativeFlow implements Runnable {
 
     /** The live text of the flow's chat screen (client thread read). */
     private static String chatText(Minecraft mc) {
-        if (mc.currentScreen instanceof GuardedScreens.GuardedChat) {
-            return ((GuardedScreens.GuardedChat) mc.currentScreen).inputText();
+        GuiScreen s = mc.currentScreen;
+        if (s instanceof GuardedScreens.GuardedChat) {
+            return ((GuardedScreens.GuardedChat) s).inputText();
+        }
+        if (s instanceof GuiChat) {
+            // the player's own chat box is open (rare race) - read the
+            // vanilla field directly: SRG name first, then MCP name
+            Field f = vanillaChatField();
+            if (f != null) {
+                try {
+                    Object tf = f.get(s);
+                    return tf instanceof GuiTextField ? ((GuiTextField) tf).getText() : null;
+                } catch (IllegalAccessException ignored) {
+                    return null;
+                }
+            }
         }
         return null;
     }
 
-    private void openOwnChat(Minecraft mc) {
+    private static Field vanillaChatField() {
+        if (!chatFieldTried) {
+            chatFieldTried = true;
+            try {
+                chatFieldField = ReflectionHelper.findField(GuiChat.class,
+                        "field_146415_a", "inputField");
+                chatFieldField.setAccessible(true);
+            } catch (Throwable t) {
+                chatFieldField = null;
+            }
+        }
+        return chatFieldField;
+    }
+
+    /**
+     * Close any screen the flow has open - through the exe with a real key
+     * press (inventory key for inventory screens, ESC for chat); the
+     * mod-side close only runs as a last-resort fallback when the helper is
+     * dead (leaving a guarded screen up would be worse).
+     *
+     * @return true when no GuiInventory/GuiChat is left open afterwards
+     */
+    private boolean closeFlowScreen(Minecraft mc) {
+        GuiScreen s = mc.currentScreen;
+        if (!(s instanceof GuiInventory) && !(s instanceof GuiChat)) {
+            return true; // nothing of ours is open
+        }
+        boolean chat = s instanceof GuiChat;
+        try {
+            if (HelperBridge.isAlive()) {
+                int vk = chat ? 0x1B : inventoryKeyVk(); // ESC closes chat, E closes inventory
+                if (vk > 0) {
+                    HelperBridge.key(vk);
+                    long deadline = System.currentTimeMillis() + 500;
+                    while (mc.currentScreen != null && System.currentTimeMillis() < deadline) {
+                        sleepQuiet(10);
+                    }
+                    if (mc.currentScreen == null) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // fall through to the mod-side emergency close
+        }
+        // LAST RESORT (helper dead): the mod closes the screen itself. This
+        // is a safety restore, not a gameplay action - the vanilla close
+        // path is used so the packets stay identical.
         onClientThread(mc, new Runnable() {
             public void run() {
                 Minecraft m = Minecraft.getMinecraft();
-                if (m.currentScreen == null) {
-                    m.displayGuiScreen(new GuardedScreens.GuardedChat());
+                GuiScreen cur = m.currentScreen;
+                if (cur instanceof GuiChat) {
+                    m.displayGuiScreen(null);      // chat close sends nothing
+                } else if (cur instanceof GuiInventory && m.thePlayer != null) {
+                    m.thePlayer.closeScreen();     // C0D CloseWindow(0)
                 }
             }
         }, null);
+        log("warn", "a screen was closed mod-side as an emergency (the helper exe"
+                + " could not do it) - this is the only mod-side screen action");
+        return mc.currentScreen == null;
     }
+
+    private static void sleepQuiet(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
 
     // -------------------------------------------------------------- rollback
 
@@ -634,7 +717,7 @@ public final class NativeFlow implements Runnable {
             }
             if (!armorMoved && !armorInStage(mc) && armorSlotOccupied(mc)) {
                 // nothing (or only the server) moved the piece: just close our screen
-                closeOurScreens(mc);
+                closeFlowScreen(mc);
                 if (misfireNote != null) {
                     log("warn", "EXE flow failed before the armor moved: " + a.getMessage());
                     return result(false, permissionDenied, a.getMessage(), misfireNote);
@@ -652,7 +735,7 @@ public final class NativeFlow implements Runnable {
             // gets a moment to be closed by them
             if (mc.currentScreen instanceof GuardedScreens.GuardedInventory
                     || mc.currentScreen instanceof GuardedScreens.GuardedChat) {
-                closeOurScreens(mc);
+                closeFlowScreen(mc);
             } else {
                 long deadline = System.currentTimeMillis() + ROLLBACK_SCREEN_WAIT_MS;
                 while (mc.currentScreen != null
@@ -859,6 +942,66 @@ public final class NativeFlow implements Runnable {
             return WinKeys.map(mc.gameSettings.keyBindsHotbar[slot].getKeyCode());
         } catch (Throwable t) {
             return -1;
+        }
+    }
+
+    /**
+     * Windows VK of the player's INVENTORY keybind (what the helper presses
+     * to open and close the inventory screen through the vanilla paths), or
+     * -1 when it is mouse-bound/unmappable. Direct field access, so the
+     * reobfuscation to SRG names keeps it working in production.
+     */
+    static int inventoryKeyVk() {
+        try {
+            Minecraft mc = Minecraft.getMinecraft();
+            return WinKeys.map(mc.gameSettings.keyBindInventory.getKeyCode());
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** The LWJGL keycode of the inventory keybind (guard announcements). */
+    static int inventoryKeyLwjgl() {
+        try {
+            Minecraft mc = Minecraft.getMinecraft();
+            int code = mc.gameSettings.keyBindInventory.getKeyCode();
+            return code > 0 ? code : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /**
+     * Windows VK of the player's CHAT keybind (what the helper presses to
+     * open the chat box through the vanilla T-key path), or -1 when it is
+     * mouse-bound/unmappable.
+     */
+    static int chatKeyVk() {
+        try {
+            Minecraft mc = Minecraft.getMinecraft();
+            return WinKeys.map(mc.gameSettings.keyBindChat.getKeyCode());
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /**
+     * Wait until the player has no screen open (the exe's open-key presses
+     * only open screens from the in-game state; a screen the player just
+     * opened gets a brief moment to close first). A clean abort names the
+     * blocking screen when it stays open.
+     */
+    private void waitScreenClear(Minecraft mc, String what) throws Abort {
+        long deadline = System.currentTimeMillis() + 600;
+        while (mc.currentScreen != null) {
+            checkCancelled();
+            requirePlayer(mc);
+            if (System.currentTimeMillis() > deadline) {
+                String s = mc.currentScreen.getClass().getSimpleName();
+                throw new Abort("a screen is blocking the flow (" + what + "): " + s
+                        + " - close it first, then press the repair key again");
+            }
+            sleep(POLL_MS);
         }
     }
 
