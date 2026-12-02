@@ -5,16 +5,21 @@ import java.io.File;
 import net.minecraftforge.common.config.Configuration;
 
 /**
- * config/armorrepair.cfg - v3.0.0 keys (older files are upgraded: unknown
- * old keys are ignored, missing new keys get the defaults below).
+ * config/armorrepair.cfg - v4.0.0 keys (older files are upgraded: unknown old
+ * keys are ignored, missing new keys get the defaults below).
+ *
+ * v4.0.0 removed the automatic-repair keys (thresholdPercent,
+ * checkIntervalTicks, retryCooldownTicks, maxConsecutiveFailures,
+ * autoResumeTicks, assumedRepairedTicks, ...) - repairs are manual now, one
+ * per keybind press, and a single cooldown covers them.
  *
  * Everything is documented in-game via the config comments; /armorrepair
- * status prints the effective values and /armorrepair reload re-reads them.
+ * status prints the effective values, /armorrepair debug toggles the verbose
+ * console output at runtime and /armorrepair reload re-reads everything.
  */
 public final class ArmorRepairConfig {
 
     public static boolean enabled = true;
-    public static int thresholdPercent = 30;
     public static String command = "/repair hand";
     public static String successPattern =
             "(?i)(your item in hand has been repaired|has been repaired|repaired your)";
@@ -26,26 +31,24 @@ public final class ArmorRepairConfig {
             "must be holding", "must hold", "nothing to repair",
             "cannot repair", "can't repair", "cannot afford", "not enough"};
     public static int repairTimeoutTicks = 160;    // 8 s upper bound
-    public static int retryCooldownTicks = 200;    // 10 s
-    public static int checkIntervalTicks = 10;     // 2 s
-    public static int verifyDelayTicks = 4;        // 200 ms (v3: was 6)
-    public static int stepDelayTicks = 1;          // v3: was 3 (speed!)
-    public static int settleTicks = 1;             // v3: was 3 (speed!)
+    /** v4.0.0: cooldown after every flow before the next manual repair. */
+    public static int cooldownTicks = 20;          // 1 s
+    public static int verifyDelayTicks = 4;        // 200 ms
+    public static int stepDelayTicks = 1;
+    public static int settleTicks = 1;
     public static boolean humanize = true;
-    public static int maxConsecutiveFailures = 3;
-    public static int autoResumeTicks = 6000;      // 5 min
-    /** After a chat-confirmed repair with no durability sync, guard the piece this long. */
-    public static int assumedRepairedTicks = 6000; // 5 min
-    /** Total debug: flow details in the log. */
-    public static boolean debug = true;
-    /** Total debug: log EVERY chat/system line the server sends. */
-    public static boolean debugChat = true;
-    /** Mirror the FULL flow narrative into the in-game chat. v3 default: false. */
-    public static boolean echoToChat = false;
-    /** Open the real inventory screen while the swap clicks run (like pressing E). */
+    /** Packet-mode only: open the inventory screen around the swap clicks. */
     public static boolean guiAssist = true;
 
-    // ---- v3.0.0 ------------------------------------------------------------
+    /** v4.0.0: verbose flow logging to the console (default OFF - toggle
+     *  at runtime with /armorrepair debug on|off). */
+    public static boolean debug = false;
+    /** Log EVERY chat/system line the server sends (implies debug noise). */
+    public static boolean debugChat = false;
+    /** Mirror the FULL flow narrative into the in-game chat. */
+    public static boolean echoToChat = false;
+    /** Show the minimal colored one-liners in chat (success/fail/warn). */
+    public static boolean chatNotifications = true;
 
     /** "exe" = external helper drives the game (default, Abaser-style);
      *  "packet" = legacy mod-side clicks. */
@@ -53,10 +56,13 @@ public final class ArmorRepairConfig {
     /** After a successful repair select the first hotbar splash potion of
      *  healing; fall back to the previously held slot. */
     public static boolean preferHealPotion = true;
-    /** Show the minimal colored one-liners in chat (success/fail/warn). */
-    public static boolean chatNotifications = true;
+    /** v4.0.0: block the player's own clicks/keys while a repair flow has
+     *  its screens open (accidental drops and slot swaps become impossible;
+     *  only ever active during a flow - normal screens are untouched). */
+    public static boolean guardInput = true;
 
     private static File configFile;
+    private static Configuration cached;
 
     private ArmorRepairConfig() {
     }
@@ -69,80 +75,28 @@ public final class ArmorRepairConfig {
     public static void load() {
         if (configFile == null) return;
         Configuration c = new Configuration(configFile);
+        cached = c;
         // Reading a category creates it with the comments; values default to
         // the field values above.
         enabled = c.getBoolean("enabled", "general", enabled,
-                "Master switch for the automatic armor repair.");
-        thresholdPercent = clamp(c.getInt("thresholdPercent", "general", thresholdPercent,
-                1, 99,
-                "Repair an armor piece when its remaining durability (in percent of the\n"
-                + "maximum) drops to this value or below."), 1, 99);
+                "Master switch for the repair keybind and /armorrepair repair.");
         command = c.getString("command", "general", command,
                 "The repair command sent to the server while the armor piece is held.");
+        cooldownTicks = clamp(c.getInt("cooldownTicks", "general", cooldownTicks,
+                0, 1200,
+                "v4.0.0: after every repair flow (success or failure), wait this many\n"
+                + "ticks (20 = 1 second) before the next keybind press can start one.\n"
+                + "Together with the press-draining keybind this is the anti-spam\n"
+                + "protection: hammered or held keys never queue a burst of flows."),
+                0, 1200);
         guiAssist = c.getBoolean("guiAssist", "general", guiAssist,
-                "Open the real inventory screen (exactly like pressing E) while the swap\n"
-                + "clicks run, and close it again afterwards - C16 OPEN_INVENTORY on open,\n"
-                + "C0D CloseWindow(0) on close, the packet sequence a real player\n"
-                + "produces. Servers like SkyPVP DROP window clicks that arrive without\n"
-                + "an open inventory screen, so leave this on unless you are sure your\n"
-                + "server accepts invisible clicks.");
-        successPattern = c.getString("successPattern", "detection", successPattern,
-                "Regex matched (case-insensitive) against every server chat line while a\n"
-                + "repair is pending. A match confirms success immediately - this is how the\n"
-                + "SKYPVP line \"Your item in hand has been repaired.\" is detected.\n"
-                + "Empty string disables reply detection (the 8 s timeout is the fallback).");
-        failurePatterns = c.getStringList("failurePatterns", "detection", failurePatterns,
-                "Case-insensitive substrings that mark a refusal reply; the flow rolls\n"
-                + "back immediately instead of waiting for the timeout. The permission\n"
-                + "entries (command.notPermitted, no permission, ...) also make\n"
-                + "/armorrepair test report a PASS when the account lacks the repair\n"
-                + "permission (e.g. an alt account).");
-        repairTimeoutTicks = clamp(c.getInt("repairTimeoutTicks", "timing", repairTimeoutTicks,
-                20, 1200,
-                "How long to wait for the server's reply, in ticks (20 = 1 second)."),
-                20, 1200);
-        retryCooldownTicks = clamp(c.getInt("retryCooldownTicks", "timing", retryCooldownTicks,
-                0, 72000,
-                "After a failed attempt, wait this many ticks before retrying the same\n"
-                + "armor piece."), 0, 72000);
-        checkIntervalTicks = clamp(c.getInt("checkIntervalTicks", "timing", checkIntervalTicks,
-                1, 1200, "Ticks between armor durability scans."), 1, 1200);
-        verifyDelayTicks = clamp(c.getInt("verifyDelayTicks", "timing", verifyDelayTicks,
-                1, 100,
-                "Ticks to wait after a click before trusting the server-synced inventory\n"
-                + "view (rejections arrive as a resync 1-2 ticks after the click)."), 1, 100);
-        stepDelayTicks = clamp(c.getInt("stepDelayTicks", "timing", stepDelayTicks,
-                0, 100, "Small pause between flow steps - looks human, leaves room for syncs."),
-                0, 100);
-        settleTicks = clamp(c.getInt("settleTicks", "timing", settleTicks, 0, 100,
-                "Pause between selecting the armor and sending the command, and after\n"
-                + "the server's confirmation."), 0, 100);
-        humanize = c.getBoolean("humanize", "timing", humanize,
-                "Add 0-2 ticks of random jitter to every wait.");
-        maxConsecutiveFailures = clamp(c.getInt("maxConsecutiveFailures", "safety",
-                maxConsecutiveFailures, 0, 100,
-                "Pause auto-repair after this many consecutive failed flows (0 = never)."),
-                0, 100);
-        autoResumeTicks = clamp(c.getInt("autoResumeTicks", "safety", autoResumeTicks,
-                0, 72000,
-                "Auto-resume after a failure pause after this many ticks (0 = only via\n"
-                + "/armorrepair on)."), 0, 72000);
-        assumedRepairedTicks = clamp(c.getInt("assumedRepairedTicks", "safety",
-                assumedRepairedTicks, 0, 72000,
-                "After a repair the SERVER confirmed by chat but never synced\n"
-                + "durability for (SkyPVP-style cores), leave the piece alone for this\n"
-                + "many ticks so it is not repaired again every few seconds."), 0, 72000);
-        debug = c.getBoolean("debug", "debug", debug,
-                "Total debug: log every click (with packet parameters), every\n"
-                + "verification and every state change to latest.log.");
-        debugChat = c.getBoolean("debugChat", "debug", debugChat,
-                "Total debug: log EVERY chat/system message the server sends, whether a\n"
-                + "repair is running or not.");
-        echoToChat = c.getBoolean("echoToChat", "debug", echoToChat,
-                "Mirror the FULL flow narrative into the in-game chat. v3 default is\n"
-                        + "false: the chat stays clean (see chatNotifications) and the\n"
-                        + "narrative goes to the console / latest.log.");
-        // ---- v3.0.0 ----
+                "Packet-mode only: open the real inventory screen (exactly like\n"
+                + "pressing E) while the swap clicks run, and close it again\n"
+                + "afterwards - C16 OPEN_INVENTORY on open, C0D CloseWindow(0) on\n"
+                + "close, the packet sequence a real player produces. Servers like\n"
+                + "SkyPVP DROP window clicks that arrive without an open inventory\n"
+                + "screen, so leave this on unless you are sure your server accepts\n"
+                + "invisible clicks.");
         inputMode = c.getString("inputMode", "general", inputMode,
                 "v3.0.0 input architecture:\n"
                         + "  exe    - the external ArmorRepairHelper exe (unpacked and owned\n"
@@ -163,10 +117,69 @@ public final class ArmorRepairConfig {
                         + "potion of healing (only hotbar slots count - potions in the main\n"
                         + "inventory cannot be used mid-fight). If there is none, the\n"
                         + "previously held slot is selected instead.");
+        guardInput = c.getBoolean("guardInput", "general", guardInput,
+                "v4.0.0: while a repair flow has the inventory (or chat) screen open,\n"
+                        + "block YOUR clicks and keys on that screen - an accidental click\n"
+                        + "can never drop or relocate items mid-flow. The block is only ever\n"
+                        + "active while a flow runs; screens you open yourself are untouched.\n"
+                        + "The helper's own key presses are exempted.");
+        successPattern = c.getString("successPattern", "detection", successPattern,
+                "Regex matched (case-insensitive) against every server chat line while a\n"
+                + "repair is pending. A match confirms success immediately - this is how the\n"
+                + "SKYPVP line \"Your item in hand has been repaired.\" is detected.\n"
+                + "Empty string disables reply detection (the 8 s timeout is the fallback).");
+        failurePatterns = c.getStringList("failurePatterns", "detection", failurePatterns,
+                "Case-insensitive substrings that mark a refusal reply; the flow rolls\n"
+                + "back immediately instead of waiting for the timeout. The permission\n"
+                + "entries (command.notPermitted, no permission, ...) also make\n"
+                + "/armorrepair test report a PASS when the account lacks the repair\n"
+                + "permission (e.g. an alt account).");
+        repairTimeoutTicks = clamp(c.getInt("repairTimeoutTicks", "timing", repairTimeoutTicks,
+                20, 1200,
+                "How long to wait for the server's reply, in ticks (20 = 1 second)."),
+                20, 1200);
+        verifyDelayTicks = clamp(c.getInt("verifyDelayTicks", "timing", verifyDelayTicks,
+                1, 100,
+                "Ticks to wait after a click before trusting the server-synced inventory\n"
+                + "view (rejections arrive as a resync 1-2 ticks after the click)."), 1, 100);
+        stepDelayTicks = clamp(c.getInt("stepDelayTicks", "timing", stepDelayTicks,
+                0, 100, "Small pause between flow steps - looks human, leaves room for syncs."),
+                0, 100);
+        settleTicks = clamp(c.getInt("settleTicks", "timing", settleTicks, 0, 100,
+                "Pause between selecting the armor and sending the command, and after\n"
+                + "the server's confirmation."), 0, 100);
+        humanize = c.getBoolean("humanize", "timing", humanize,
+                "Add 0-2 ticks of random jitter to every wait.");
+        debug = c.getBoolean("debug", "debug", debug,
+                "Verbose flow logging: every click (with packet parameters), every\n"
+                + "verification and every state change to the console / latest.log.\n"
+                + "Default OFF - the console stays clean; toggle at runtime with\n"
+                + "/armorrepair debug on|off.");
+        debugChat = c.getBoolean("debugChat", "debug", debugChat,
+                "Log EVERY chat/system message the server sends, whether a repair is\n"
+                + "running or not. Only meaningful with debug on.");
+        echoToChat = c.getBoolean("echoToChat", "debug", echoToChat,
+                "Mirror the FULL flow narrative into the in-game chat. Default is\n"
+                + "false: the chat stays clean (see chatNotifications) and the\n"
+                + "narrative goes to the console / latest.log.");
         chatNotifications = c.getBoolean("chatNotifications", "debug", chatNotifications,
                 "Show minimal colored one-liners in the chat: repair success/failure and\n"
-                        + "helper problems. Everything else goes to the console.");
+                + "helper problems. Everything else goes to the console.");
         if (c.hasChanged()) c.save();
+    }
+
+    /**
+     * Runtime toggle for /armorrepair debug [on|off]: flips both debug keys and
+     * persists them to the config file.
+     */
+    public static void setDebug(boolean on) {
+        debug = on;
+        debugChat = on;
+        if (cached != null) {
+            cached.get("debug", "debug", false, "verbose flow logging").set(on);
+            cached.get("debug", "debugChat", false, "log every chat line").set(on);
+            cached.save();
+        }
     }
 
     /** True when the external helper exe mode is selected. */
@@ -179,18 +192,15 @@ public final class ArmorRepairConfig {
     }
 
     public static RepairBrain.Settings buildSettings() {
-        return new RepairBrain.Settings(enabled, thresholdPercent, command, successPattern,
-                failurePatterns, repairTimeoutTicks, retryCooldownTicks, checkIntervalTicks,
-                verifyDelayTicks, stepDelayTicks, settleTicks, humanize,
-                maxConsecutiveFailures, autoResumeTicks, assumedRepairedTicks, guiAssist,
-                exeMode(), preferHealPotion);
+        return new RepairBrain.Settings(enabled, command, successPattern, failurePatterns,
+                repairTimeoutTicks, cooldownTicks, verifyDelayTicks, stepDelayTicks,
+                settleTicks, humanize, guiAssist, exeMode(), preferHealPotion);
     }
 
     public static String summary() {
-        return "enabled=" + enabled + " mode=" + inputMode + " threshold=" + thresholdPercent
-                + "% command=\"" + command + "\" successPattern=\"" + successPattern
-                + "\" timeout=" + repairTimeoutTicks + "t guiAssist=" + guiAssist
-                + " preferHealPotion=" + preferHealPotion + " debug=" + debug
-                + " debugChat=" + debugChat;
+        return "enabled=" + enabled + " mode=" + inputMode + " command=\"" + command
+                + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
+                + "t guiAssist=" + guiAssist + " preferHealPotion=" + preferHealPotion
+                + " guardInput=" + guardInput + " debug=" + debug;
     }
 }

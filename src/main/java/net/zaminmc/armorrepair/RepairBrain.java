@@ -6,17 +6,22 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * Pure, Minecraft-free state machine for the automatic armor repair flow.
- * v2.0.0 - complete rewrite.
+ * Pure, Minecraft-free state machine for the armor repair flow.
+ * v4.0.0 - manual repairs: every flow is triggered by the repair keybind or
+ * /armorrepair repair and repairs exactly ONE piece - the equipped piece
+ * with the LOWEST remaining durability (pieces at 100% are never touched).
  *
- * THE ONE RULE THIS VERSION ENFORCES (learned from the live SkyPVP failure):
- * the armor is ONLY ever swapped with a hotbar slot that is EMPTY in the
- * server-synced view. Vanilla 1.8.9 Container.slotClick (mode 2, hotbar swap)
- * moves a non-armor item that cannot enter the armor slot - e.g. the sword
- * you are holding - to the FIRST EMPTY slot anywhere in the inventory
- * (InventoryPlayer.getFirstEmptyStack scans the hotbar first). That is exactly
- * the "my sword jumped to another slot and I was left hanging" bug. Swapping
- * armor <-> empty hotbar slot is a pure two-way exchange: nothing else moves.
+ * THE ONE RULE THIS STATE MACHINE ENFORCES (learned from the live SkyPVP
+ * failure): the armor is ONLY ever swapped with a hotbar slot that is EMPTY
+ * in the server-synced view. Vanilla 1.8.9 Container.slotClick (mode 2,
+ * hotbar swap) moves a non-armor item that cannot enter the armor slot -
+ * e.g. the sword you are holding - to the FIRST EMPTY slot anywhere in the
+ * inventory (InventoryPlayer.getFirstEmptyStack scans the hotbar first).
+ * That is exactly the "my sword jumped to another slot and I was left
+ * hanging" bug. Swapping armor <-> empty hotbar slot is a pure two-way
+ * exchange: nothing else moves. When no hotbar slot is free the request is
+ * refused with a clean reason ("no empty hotbar slot") BEFORE anything is
+ * clicked - the v2.x held-item stash dance is gone for good.
  *
  * Everything the mod does is bit-for-bit what a player does:
  *   - swap  : window 0 click, mode 2 (number-key hotbar swap) via
@@ -32,13 +37,11 @@ import java.util.regex.PatternSyntaxException;
  * rolls back ONLY what was actually applied and cools down; it never
  * escalates to click types that could relocate items.
  *
- * v2.1.0 adds /armorrepair test (alias /repairarmor test): ONE forced,
- * fully narrated diagnostic flow on the most-damaged equipped piece that
- * ignores the threshold, prints a PASS/FAIL verdict, never touches the
- * failure counters - and counts a server PERMISSION denial
- * ("command.notPermitted", "you do not have permission", ...) as a PASS:
- * it proves the whole chain (swap -> hold -> command) works, the account
- * just lacks the repair permission (e.g. testing on an alt account).
+ * v4.0.0 spam protection: presses are drained by the keybind wrapper, a
+ * short cooldown (cooldownTicks) runs after every flow, and requests while
+ * a flow is running are dropped silently ("busy"). /armorrepair test keeps
+ * the v2.1.0 semantics: ONE narrated diagnostic flow, PASS/FAIL verdict,
+ * and a server PERMISSION denial counts as a PASS.
  *
  * Success is confirmed by the server's chat reply (configurable pattern;
  * the default matches "SKYPVP » Your item in hand has been repaired."),
@@ -56,7 +59,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "2.2.0";
+    public static final String VERSION = "4.0.0";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -208,8 +211,6 @@ public final class RepairBrain {
     /** Immutable flow settings. */
     public static final class Settings {
         public final boolean enabled;
-        /** Repair a piece when its remaining durability is <= this percent. */
-        public final int thresholdPercent;
         /** Repair command sent to the server. */
         public final String command;
         /** Regex matched (case-insensitively, find()) against every server reply. */
@@ -218,10 +219,8 @@ public final class RepairBrain {
         public final String[] failurePatterns;
         /** How long to wait for the server's reply, in ticks. */
         public final int repairTimeoutTicks;
-        /** Cooldown before retrying the same armor slot after a failure. */
-        public final int retryCooldownTicks;
-        /** Ticks between scans of the armor slots. */
-        public final int checkIntervalTicks;
+        /** v4.0.0: cooldown after every flow before the next manual repair. */
+        public final int cooldownTicks;
         /** Ticks to wait after each click before trusting the synced view. */
         public final int verifyDelayTicks;
         /** Small pause between flow steps (looks human, lets syncs land). */
@@ -230,16 +229,6 @@ public final class RepairBrain {
         public final int settleTicks;
         /** Add +-2 ticks of jitter to every wait (human-like). */
         public final boolean humanize;
-        /** Abort auto-repair after this many consecutive failed flows (0 = never). */
-        public final int maxConsecutiveFailures;
-        /** Auto-resume after this many ticks of pause (0 = stay off until toggled). */
-        public final int autoResumeTicks;
-        /**
-         * After a chat-confirmed repair whose durability never synced down
-         * (server cores like SkyPVP repair without syncing), leave the piece
-         * alone for this many ticks instead of re-repairing it forever.
-         */
-        public final int assumedRepairedTicks;
         /**
          * Open the real inventory screen (exactly like pressing E) while the
          * swap clicks run, and close it afterwards - the packet-for-packet
@@ -265,53 +254,21 @@ public final class RepairBrain {
          */
         public final boolean preferHealPotion;
 
-        public Settings() {
-            this(true, 30, "/repair hand",
-                    "(?i)(your item in hand has been repaired|has been repaired|repaired your)",
-                    new String[]{
-                            "do not have permission", "don't have permission",
-                            "no permission", "not permitted", "command.notpermitted",
-                            "permission denied", "insufficient permission",
-                            "unknown command", "invalid command", "unknown or incomplete command",
-                            "must be holding", "must hold", "nothing to repair",
-                            "cannot repair", "can't repair", "cannot afford", "not enough"},
-                    160, 200, 10, 4, 1, 1, true, 3, 6000, 6000, true, true, true);
-        }
-
-        /** v2.x-compatible constructor: packet mode, heal-potion preference on. */
-        public Settings(boolean enabled, int thresholdPercent, String command,
-                        String successPattern, String[] failurePatterns, int repairTimeoutTicks,
-                        int retryCooldownTicks, int checkIntervalTicks, int verifyDelayTicks,
-                        int stepDelayTicks, int settleTicks, boolean humanize,
-                        int maxConsecutiveFailures, int autoResumeTicks, int assumedRepairedTicks,
-                        boolean guiAssist) {
-            this(enabled, thresholdPercent, command, successPattern, failurePatterns,
-                    repairTimeoutTicks, retryCooldownTicks, checkIntervalTicks, verifyDelayTicks,
-                    stepDelayTicks, settleTicks, humanize, maxConsecutiveFailures, autoResumeTicks,
-                    assumedRepairedTicks, guiAssist, false, true);
-        }
-
-        public Settings(boolean enabled, int thresholdPercent, String command,
-                        String successPattern, String[] failurePatterns, int repairTimeoutTicks,
-                        int retryCooldownTicks, int checkIntervalTicks, int verifyDelayTicks,
-                        int stepDelayTicks, int settleTicks, boolean humanize,
-                        int maxConsecutiveFailures, int autoResumeTicks, int assumedRepairedTicks,
-                        boolean guiAssist, boolean exeMode, boolean preferHealPotion) {
+        public Settings(boolean enabled, String command, String successPattern,
+                        String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
+                        int verifyDelayTicks, int stepDelayTicks, int settleTicks,
+                        boolean humanize, boolean guiAssist, boolean exeMode,
+                        boolean preferHealPotion) {
             this.enabled = enabled;
-            this.thresholdPercent = Math.max(1, Math.min(99, thresholdPercent));
             this.command = command;
             this.successPattern = successPattern == null ? "" : successPattern;
             this.failurePatterns = failurePatterns == null ? new String[0] : failurePatterns;
             this.repairTimeoutTicks = Math.max(20, repairTimeoutTicks);
-            this.retryCooldownTicks = Math.max(0, retryCooldownTicks);
-            this.checkIntervalTicks = Math.max(1, checkIntervalTicks);
+            this.cooldownTicks = Math.max(0, cooldownTicks);
             this.verifyDelayTicks = Math.max(1, verifyDelayTicks);
             this.stepDelayTicks = Math.max(0, stepDelayTicks);
             this.settleTicks = Math.max(0, settleTicks);
             this.humanize = humanize;
-            this.maxConsecutiveFailures = maxConsecutiveFailures;
-            this.autoResumeTicks = autoResumeTicks;
-            this.assumedRepairedTicks = Math.max(0, assumedRepairedTicks);
             this.guiAssist = guiAssist;
             this.exeMode = exeMode;
             this.preferHealPotion = preferHealPotion;
@@ -334,13 +291,18 @@ public final class RepairBrain {
     private long flowTicks = 0;
 
     private boolean runtimeEnabled;
-    private boolean autoPaused;
-    private long autoPausedAt = -1;
-    private boolean forcePassPending;
+
+    // ---- v4.0.0 manual trigger queue ---------------------------------------
+    /** A manual request waits for the screen to close (exe mode, chat open). */
+    private boolean pendingManual;
+    /** The queued request is a /armorrepair test. */
+    private boolean pendingTest;
+    /** Drop the queued request after this tick. */
+    private long pendingDeadline;
+    /** Earliest tick at which the next manual repair may start. */
+    private long cooldownUntil;
 
     // ---- /armorrepair test (v2.1.0) --------------------------------------
-    /** beginTest() was called; the forced diagnostic flow starts on the next idle tick. */
-    private boolean testPending;
     /** The currently running flow is a test flow (one piece, no counters). */
     private boolean testActive;
     /** The server denied the command for permission reasons -> the test still PASSES. */
@@ -364,21 +326,12 @@ public final class RepairBrain {
     /** gui assist: reopen attempts this flow (the player keeps pressing Esc). */
     private int screenOpenTries;
 
-    private long nextScanTick = 0;
-    private final long[] slotCooldownUntil = new long[4];
-    /** assumed-repaired guard per piece (server did not sync the durability). */
-    private final long[] slotGuardUntil = new long[4];
-    private int consecutiveFailures = 0;
-
     // The active flow
     private int armorSlot = -1;          // container slot 5..8
     private int armorIndex = -1;         // 0=helmet..3=boots
     private ItemView armorSnapshot;
     private int hotbarE = -1;            // hotbar index the armor is moved to
-    private int stashSlot = -1;          // container slot 9..35, or -1
-    private ItemView stashSnapshot;      // item that was in hotbarE before stashing
     private int originalHeld = -1;
-    private boolean stashApplied;
     private boolean armorMoved;
     private boolean heldChanged;
     private boolean repairConfirmed;
@@ -459,52 +412,152 @@ public final class RepairBrain {
 
     public void setRuntimeEnabled(boolean v) {
         runtimeEnabled = v;
-        if (v) {
-            autoPaused = false;
-            consecutiveFailures = 0;
-        }
     }
 
-    public boolean isAutoPaused() {
-        return autoPaused;
-    }
-
-    public int getConsecutiveFailures() {
-        return consecutiveFailures;
-    }
-
-    /** Queue a forced repair pass: any damaged armor piece is repaired once. */
-    public void forceRepairPass() {
-        forcePassPending = true;
-        testPending = false;
-        nextScanTick = 0;
+    /** Ticks left before the next manual repair may start (0 = ready). */
+    public int getCooldownRemaining() {
+        long left = cooldownUntil - ticks;
+        return left > 0 ? (int) left : 0;
     }
 
     /** True while a /armorrepair test flow is queued or running. */
     public boolean isTestRunning() {
-        return testPending || testActive;
+        return (pendingManual && pendingTest) || testActive;
+    }
+
+    /**
+     * v4.0.0 manual trigger: start ONE repair flow on the most damaged
+     * equipped piece (the keybind and /armorrepair repair both come through
+     * here). Pieces at 100% durability are never touched; the piece with
+     * the LOWEST remaining durability in percent is repaired first, ties
+     * fall back to the largest absolute damage.
+     *
+     * @param test true for a /armorrepair test flow (narrated, verdict)
+     * @return null when the flow started or was queued behind an open
+     *         screen; otherwise a short lowercase reason code - map it with
+     *         {@link #reasonMessage} / {@link #reasonKind}. "busy" and
+     *         "cooldown" are spam-protection drops and stay silent.
+     */
+    public String requestManualRepair(Snapshot s, Output out, boolean test) {
+        if (isBusy()) return "busy";
+        if (!test) {
+            if (!runtimeEnabled) return "disabled";
+            if (ticks < cooldownUntil) return "cooldown";
+        }
+        if (!s.playerActive) return "not in game";
+        if (!s.canClick) return "container open";
+        if (cfg.exeMode && s.nativeAvailable && !s.screenClear) {
+            // the exe presses real keys and must not type into an open
+            // screen. Chat (and the own inventory) usually close within a
+            // few ticks of the command being sent - queue the request
+            // briefly instead of failing it.
+            pendingManual = true;
+            pendingTest = test;
+            pendingDeadline = ticks + 60; // 3 s
+            return null;
+        }
+        return startManualFlow(s, out, test);
+    }
+
+    /**
+     * Shared piece/slot selection for the manual trigger. Kept separate
+     * from requestManualRepair so the queued path (a screen was open and
+     * has now closed) reuses the exact same logic on a fresh snapshot.
+     */
+    private String startManualFlow(Snapshot s, Output out, boolean test) {
+        // most damaged piece: lowest remaining durability in percent;
+        // pieces at 100% (damage == 0) are never repaired
+        int piece = -1;
+        int bestPct = 101;
+        int bestLost = -1;
+        for (int i = 0; i < 4; i++) {
+            ItemView v = s.armor[3 - i];
+            if (!v.isPresent() || v.maxDamage <= 0 || v.damage <= 0) continue;
+            int pctLeft = (v.maxDamage - v.damage) * 100 / v.maxDamage;
+            if (pctLeft < bestPct || (pctLeft == bestPct && v.damage > bestLost)) {
+                bestPct = pctLeft;
+                bestLost = v.damage;
+                piece = i;
+            }
+        }
+        if (piece < 0) {
+            return test ? "no damaged piece" : "nothing to repair";
+        }
+        // an EMPTY hotbar slot is required - v4 refuses cleanly instead of
+        // stashing items around (the v2.x stash dance is gone for good)
+        int e = -1;
+        boolean mouseBound = false;
+        for (int i = 0; i < 9; i++) {
+            if (!s.hotbar[i].isPresent()) {
+                if (cfg.exeMode && s.nativeAvailable && !hotbarKeyUsable(s, i)) {
+                    mouseBound = true; // empty, but the helper cannot press it
+                    continue;
+                }
+                e = i;
+                break;
+            }
+        }
+        if (e < 0) {
+            return mouseBound ? "mouse bound slot" : "no empty hotbar slot";
+        }
+        if (test) {
+            testActive = true;
+            testPermissionPass = false;
+            testDenyLine = null;
+            testLastReply = null;
+            out.testLine("info", "TEST: repairing the " + PIECE_NAMES[piece] + " ("
+                    + s.armor[3 - piece].damage + "/" + s.armor[3 - piece].maxDamage
+                    + " durability used, " + bestPct + "% left) - the [AR-TEST] verdict "
+                    + "follows in a few seconds.");
+        }
+        startFlow(piece, e, s, out);
+        if (state == S_IDLE) {
+            // startFlow refused (defensive - both paths should always start)
+            testActive = false;
+            return "busy";
+        }
+        return null;
+    }
+
+    /** Human one-liner for a requestManualRepair reason, null = stay silent. */
+    public static String reasonMessage(String reason) {
+        if ("busy".equals(reason) || "cooldown".equals(reason)) return null;
+        if ("disabled".equals(reason)) return "disabled - /armorrepair on to enable";
+        if ("container open".equals(reason)) return "close the open container first";
+        if ("not in game".equals(reason)) return "join a server first";
+        if ("nothing to repair".equals(reason))
+            return "your armor is already fully repaired";
+        if ("no damaged piece".equals(reason))
+            return "you are not wearing any damaged armor piece - the test needs one";
+        if ("no empty hotbar slot".equals(reason))
+            return "no empty hotbar slot - free one slot to repair";
+        if ("mouse bound slot".equals(reason))
+            return "the empty hotbar slot has no keyboard key - rebind it in Options > Controls";
+        return reason;
+    }
+
+    /** Chat color kind for a reason ("fail" red, "info" gray, "warn" yellow). */
+    public static String reasonKind(String reason) {
+        if ("nothing to repair".equals(reason) || "no damaged piece".equals(reason)) {
+            return "info";
+        }
+        if ("no empty hotbar slot".equals(reason) || "mouse bound slot".equals(reason)) {
+            return "fail";
+        }
+        return "warn";
     }
 
     /**
      * Queue ONE /armorrepair test flow: a forced, fully narrated repair
-     * cycle on the most-damaged equipped piece that ignores the threshold
-     * and ends with a PASS/FAIL verdict. Test flows never touch the failure
-     * counters, cooldowns or the auto-pause. A server permission denial
-     * counts as a PASS (the chain works; the account just lacks the repair
-     * permission - e.g. testing on an alt).
+     * cycle on the most-damaged equipped piece that ends with a PASS/FAIL
+     * verdict. A server permission denial counts as a PASS (the chain
+     * works; the account just lacks the repair permission - e.g. testing
+     * on an alt).
      *
-     * @return null when the test was queued, or the reason why it was not.
+     * @return null when the test was queued/started, or the reason code.
      */
-    public String beginTest() {
-        if (testPending) return null; // already queued
-        if (isBusy()) {
-            return "a repair flow is already running (" + stateName()
-                    + ") - wait for it to finish, then run the test again";
-        }
-        testPending = true;
-        forcePassPending = false;
-        nextScanTick = 0;
-        return null;
+    public String beginTest(Snapshot s, Output out) {
+        return requestManualRepair(s, out, true);
     }
 
     /**
@@ -554,7 +607,7 @@ public final class RepairBrain {
     public void abort() {
         state = S_IDLE;
         step = 0;
-        nextScanTick = ticks + cfg.checkIntervalTicks;
+        pendingManual = false;
     }
 
     // ---------------------------------------------------------------- engine
@@ -625,141 +678,36 @@ public final class RepairBrain {
     // ------------------------------------------------------------------ idle
 
     private void tickIdle(Snapshot s, Output out) {
-        if (!s.playerActive) return;
-
-        // ---- /armorrepair test: manual, bypasses the auto-pause and the
-        // enabled switch (you want to diagnose exactly those states) ----
-        if (testPending) {
-            if (!s.canClick) {
-                return; // a chest/GUI is open; the test waits for it to close
-            }
-            testPending = false;
-            nextScanTick = ticks + cfg.checkIntervalTicks;
-            if (autoPaused) {
-                autoPaused = false;
-                autoPausedAt = -1;
-                out.log("info", "test requested - leaving the failure auto-pause");
-            }
-            int worst = -1;
-            int worstPct = 101;
-            for (int i = 0; i < 4; i++) {
-                ItemView v = s.armor[3 - i];
-                if (!v.isPresent() || v.maxDamage <= 0 || v.damage <= 0) continue;
-                int left = (v.maxDamage - v.damage) * 100 / v.maxDamage;
-                if (left < worstPct) {
-                    worstPct = left;
-                    worst = i;
-                }
-            }
-            if (worst < 0) {
-                out.testLine("fail", "TEST SKIPPED: you are not wearing any DAMAGED armor "
-                        + "piece, so there is nothing to test with. Wear armor that has lost "
-                        + "at least a little durability, then run /armorrepair test again.");
-                return;
-            }
-            ItemView v = s.armor[3 - worst];
-            testActive = true;
-            testPermissionPass = false;
-            testDenyLine = null;
-            testLastReply = null;
-            out.testLine("info", "TEST: forcing ONE repair flow on your " + PIECE_NAMES[worst]
-                    + " (" + v.damage + "/" + v.maxDamage + " durability used, " + worstPct
-                    + "% left) - the " + cfg.thresholdPercent + "% threshold is ignored for "
-                    + "this one flow and nothing is counted as a failure. The [AR-TEST] "
-                    + "verdict follows in a few seconds. "
-                    + (cfg.guiAssist
-                        ? "GUI assist is ON: your inventory screen opens for the swaps, "
-                          + "exactly like pressing E."
-                        : "GUI assist is OFF: clicks fly without any screen (set guiAssist=true "
-                          + "in config/armorrepair.cfg if this server ignores them)."));
-            startFlow(worst, s, out);
-            if (state == S_IDLE) {
-                // startFlow refused: no safe empty slot anywhere
-                slotCooldownUntil[worst] = 0;
-                testActive = false;
-                out.testLine("fail", "TEST FAILED: every hotbar slot AND every inventory "
-                        + "slot is full - there was nowhere to safely move the "
-                        + PIECE_NAMES[worst] + ". Free one slot and run the test again.");
-            }
+        if (!s.playerActive) {
+            pendingManual = false;
             return;
         }
-
-        if (autoPaused) {
-            if (cfg.autoResumeTicks > 0 && autoPausedAt >= 0
-                    && ticks - autoPausedAt > cfg.autoResumeTicks) {
-                autoPaused = false;
-                consecutiveFailures = 0;
-                out.log("info", "auto-pause over, resuming armor repair");
-            } else {
-                return;
-            }
-        }
-        if (!runtimeEnabled) return;
-        if (ticks < nextScanTick) return;
-        nextScanTick = ticks + cfg.checkIntervalTicks;
-
-        if (!s.canClick) return; // chest open: nothing to do
-
-        int found = -1;
-        for (int i = 0; i < 4; i++) {
-            // piece index i: 0=helmet..3=boots; the snapshot armor array is
-            // armor[0]=boots..armor[3]=helmet, so piece i lives at armor[3-i].
-            ItemView v = s.armor[3 - i];
-            if (!v.isPresent() || v.maxDamage <= 0 || v.damage <= 0) continue;
-            boolean needed = forcePassPending
-                    || (v.maxDamage - v.damage) * 100 <= cfg.thresholdPercent * v.maxDamage;
-            if (!needed) {
-                if (forcePassPending || dbg()) {
-                    out.log("debug", "scan: " + PIECE_NAMES[i] + " " + v.damage + "/" + v.maxDamage
-                            + " (" + pct(v) + "% left) above threshold " + cfg.thresholdPercent
-                            + "% - ok");
-                }
-                continue;
-            }
-            if (ticks < slotCooldownUntil[i]) {
-                if (dbg()) {
-                    out.log("debug", "scan: " + PIECE_NAMES[i] + " needs repair but slot is in the "
-                            + "failure cooldown until tick " + slotCooldownUntil[i]);
-                }
-                continue;
-            }
-            if (ticks < slotGuardUntil[i]) {
-                if (dbg()) {
-                    out.log("debug", "scan: " + PIECE_NAMES[i] + " still shows " + v.damage + "/"
-                            + v.maxDamage + " but the server confirmed its repair and never "
-                            + "synced the durability - guarded until tick " + slotGuardUntil[i]);
-                }
-                continue;
-            }
-            found = i;
-            break;
-        }
-        if (found < 0) {
-            if (forcePassPending) {
-                forcePassPending = false;
-                out.log("info", "forced repair pass: no damaged armor piece found");
-            }
+        if (!pendingManual) return;
+        if (isBusy()) return; // a flow started another way - drop the queue
+        if (ticks > pendingDeadline) {
+            pendingManual = false;
             return;
         }
-        startFlow(found, s, out);
-    }
-
-    private boolean dbg() {
-        return true; // total debug: scan details at debug level
+        if (!s.canClick) return;          // foreign container: keep waiting
+        if (!s.screenClear) return;       // screen still open: keep waiting
+        pendingManual = false;
+        String err = startManualFlow(s, out, pendingTest);
+        if (err != null) {
+            String msg = reasonMessage(err);
+            if (msg != null) out.chatLine(reasonKind(err), msg);
+        }
     }
 
     private static String pct(ItemView v) {
         return String.valueOf(Math.max(0, (v.maxDamage - v.damage) * 100 / Math.max(1, v.maxDamage)));
     }
 
-    private void startFlow(int armorIndex, Snapshot s, Output out) {
+    private void startFlow(int armorIndex, int emptySlot, Snapshot s, Output out) {
         this.armorIndex = armorIndex;
         this.armorSlot = ARMOR_SLOTS[armorIndex];
         this.armorSnapshot = s.armor[3 - armorIndex];
         this.originalHeld = s.selectedHotbar;
-        this.stashSlot = -1;
-        this.stashSnapshot = null;
-        this.stashApplied = false;
+        this.hotbarE = emptySlot;
         this.armorMoved = false;
         this.heldChanged = false;
         this.repairConfirmed = false;
@@ -776,39 +724,16 @@ public final class RepairBrain {
         this.flowStartedAt = ticks;
 
         if (testActive) {
-            out.log("info", "=== TEST MODE: threshold ignored, exactly one piece, "
-                    + "failure counters untouched ===");
+            out.log("info", "=== TEST MODE: exactly one piece, cooldown untouched ===");
         }
 
         // ---- v3.0.0: external-exe mode ----------------------------------
         if (cfg.exeMode && s.nativeAvailable) {
-            if (!s.screenClear) {
-                // a screen (chat/inventory/foreign gui) is open - pressing E
-                // would type into it; wait for the next scan instead
-                out.log("debug", "exe flow deferred: a screen is open right now");
-                return;
-            }
-            int nativeSlot = -1;
-            for (int i = 0; i < 9; i++) {
-                if (!s.hotbar[i].isPresent() && hotbarKeyUsable(s, i)) {
-                    nativeSlot = i;
-                    break;
-                }
-            }
-            if (nativeSlot < 0) {
-                out.log("warn", "cannot run the exe flow: no EMPTY hotbar slot with a "
-                        + "keyboard keybind (the helper cannot press mouse-bound slots and "
-                        + "exe mode never stashes items like packet mode does). Free a hotbar "
-                        + "slot (or bind its key on the keyboard) and it retries.");
-                slotCooldownUntil[armorIndex] = ticks + cfg.retryCooldownTicks;
-                return;
-            }
             out.log("info", "=== repair flow start (EXE mode): " + PIECE_NAMES[armorIndex]
                     + " " + armorSnapshot.damage + "/" + armorSnapshot.maxDamage + " ("
-                    + pct(armorSnapshot) + "% left, threshold " + cfg.thresholdPercent
-                    + "%): the external helper posts real keys, the vanilla client sends "
-                    + "the packets ===");
-            if (out.startNativeFlow(armorIndex, nativeSlot, s)) {
+                    + pct(armorSnapshot) + "% left): the external helper posts real keys, "
+                    + "the vanilla client sends the packets ===");
+            if (out.startNativeFlow(armorIndex, hotbarE, s)) {
                 nativeStartedAt = ticks;
                 state = S_NATIVE;
                 return;
@@ -820,45 +745,15 @@ public final class RepairBrain {
 
         out.log("info", "=== repair flow start: " + PIECE_NAMES[armorIndex] + " "
                 + armorSnapshot.damage + "/" + armorSnapshot.maxDamage + " (" + pct(armorSnapshot)
-                + "% left, threshold " + cfg.thresholdPercent + "%) ["
+                + "% left) ["
                 + (cfg.guiAssist
                     ? "guiAssist on: the inventory screen opens for the swaps, like a player"
                     : "guiAssist OFF: headless clicks, no inventory screen") + "] ===");
         dumpInventory(s, out);
 
-        // Choose the hotbar target: FIRST EMPTY hotbar slot (never a filled one!)
-        int e = -1;
-        for (int i = 0; i < 9; i++) {
-            if (!s.hotbar[i].isPresent()) { e = i; break; }
-        }
-        if (e >= 0) {
-            this.hotbarE = e;
-            out.log("info", "plan: swap " + PIECE_NAMES[armorIndex] + " (container slot "
-                    + armorSlot + ") with EMPTY hotbar slot " + e + "; held slot " + originalHeld
-                    + " stays untouched; no stash needed");
-        } else {
-            // Hotbar full: temporarily stash the HELD item into the first empty
-            // main-inventory slot (a clean slot<->slot swap, no relocations),
-            // which frees the held slot for the armor.
-            int m = -1;
-            for (int i = 0; i < 27; i++) {
-                if (!s.main[i].isPresent()) { m = i + 9; break; }
-            }
-            if (m < 0) {
-                out.log("error", "cannot repair: every hotbar slot AND every inventory slot is "
-                        + "full - nowhere to put the " + PIECE_NAMES[armorIndex] + " safely. "
-                        + "Free one slot and it will retry.");
-                slotCooldownUntil[armorIndex] = ticks + cfg.retryCooldownTicks;
-                return;
-            }
-            this.hotbarE = originalHeld;
-            this.stashSlot = m;
-            this.stashSnapshot = s.hotbar[originalHeld];
-            out.log("info", "plan: hotbar is full - stash the held " + stashSnapshot
-                    + " (hotbar " + originalHeld + ") into empty container slot " + m
-                    + ", put the " + PIECE_NAMES[armorIndex] + " into the freed hotbar slot "
-                    + originalHeld + ", then swap both back afterwards");
-        }
+        out.log("info", "plan: swap " + PIECE_NAMES[armorIndex] + " (container slot "
+                + armorSlot + ") with EMPTY hotbar slot " + hotbarE + "; held slot "
+                + originalHeld + " stays untouched");
         state = S_MOVE;
         step = 0;
         waitUntil = flowTicks;
@@ -887,54 +782,19 @@ public final class RepairBrain {
 
     private void stepMove(Snapshot s, Output out) {
         if (flowTicks < waitUntil) return;
-        switch (step) {
-            case 0:
-                if (!ensureScreen(s, out)) return;
-                if (stashSlot >= 0) {
-                    out.log("info", "click: swap container " + stashSlot + " (empty) with hotbar "
-                            + hotbarE + " -> stashing the held item out of the way [player-style "
-                            + "number-key swap]");
-                    out.clickSwap(stashSlot, hotbarE);
-                    step = 1;
-                    waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
-                    return;
-                }
-                step = 2;
-                return;
-            case 1: // verify stash applied
-                if (s.slotView(36 + hotbarE).isPresent() || !s.slotView(stashSlot).sameStack(stashSnapshot)) {
-                    if (retriesLeft-- > 0) {
-                        out.log("debug", "stash swap not visible yet (sync lag?), waiting longer");
-                        waitUntil = flowTicks + delay(cfg.verifyDelayTicks);
-                        return;
-                    }
-                    fail(out, "the stash swap never appeared in the synced inventory - the server "
-                            + "rejected or ignored the click" + lastRejectHint + swapFailHint());
-                    return;
-                }
-                stashApplied = true;
-                out.log("info", "stash ok: held item now in container slot " + stashSlot
-                        + ", hotbar " + hotbarE + " is free");
-                retriesLeft = 2; // fresh retry budget for the armor swap verify
-                step = 2;
-                return;
-            case 2: // armor -> hotbar E
-                if (!ensureScreen(s, out)) return;
-                out.log("info", "click: swap " + PIECE_NAMES[armorIndex] + " (container slot "
-                        + armorSlot + ") with hotbar " + hotbarE + " [player-style number-key "
-                        + "swap; the server sees the armor enter the hotbar]");
-                out.clickSwap(armorSlot, hotbarE);
-                state = S_VERIFY_MOVE;
-                step = 3;
-                waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
-                return;
-            default:
-                reset("move step overflow", out);
-        }
+        // armor -> hotbar E (the only move: no stash dance in v4)
+        if (!ensureScreen(s, out)) return;
+        out.log("info", "click: swap " + PIECE_NAMES[armorIndex] + " (container slot "
+                + armorSlot + ") with hotbar " + hotbarE + " [player-style number-key "
+                + "swap; the server sees the armor enter the hotbar]");
+        out.clickSwap(armorSlot, hotbarE);
+        state = S_VERIFY_MOVE;
+        step = 1;
+        waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
     }
 
     private void stepVerifyMove(Snapshot s, Output out) {
-        if (step == 3) {
+        if (step == 1) {
             if (flowTicks < waitUntil) return;
             ItemView inArmorSlot = s.slotView(armorSlot);
             ItemView inE = s.slotView(36 + hotbarE);
@@ -1102,7 +962,7 @@ public final class RepairBrain {
         if (flowTicks < waitUntil) return;
         switch (step) {
             case 0: // armor back into its armor slot
-                if (!armorMoved) { step = 3; return; }
+                if (!armorMoved) { step = 2; return; }
                 if (!ensureScreen(s, out)) return;
                 out.log("info", "click: swap " + (rollback ? "(rollback) " : "") + "hotbar "
                         + hotbarE + " back into armor slot " + armorSlot
@@ -1120,8 +980,8 @@ public final class RepairBrain {
                             + ", damage " + inArmor.damage + "/" + inArmor.maxDamage
                             + (inArmor.damage < armorSnapshot.damage
                                 ? " (repaired by the server)" : ""));
-                    if (!stashApplied) closeOurScreen(s, out); // last click of the flow done
-                    step = 3;
+                    closeOurScreen(s, out); // last click of the flow done
+                    step = 2;
                     return;
                 }
                 if (retriesLeft-- > 0) {
@@ -1134,37 +994,10 @@ public final class RepairBrain {
                         + " BACK - it should still be in hotbar slot " + hotbarE
                         + ". Move it back by hand (open your inventory and press its hotbar key "
                         + "over the armor slot).");
-                step = 3;
+                step = 2;
                 return;
             }
-            case 3: // unstash
-                if (!stashApplied) { step = 5; return; }
-                if (!ensureScreen(s, out)) return;
-                out.log("info", "click: swap container " + stashSlot + " back with hotbar "
-                        + hotbarE + " -> returning your held item [player-style number-key swap]");
-                out.clickSwap(stashSlot, hotbarE);
-                step = 4;
-                waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
-                return;
-            case 4: {
-                if (s.slotView(36 + hotbarE).sameStack(stashSnapshot)) {
-                    out.log("info", "held item back in hotbar " + hotbarE);
-                    closeOurScreen(s, out); // last click of the flow done
-                    step = 5;
-                    return;
-                }
-                if (retriesLeft-- > 0) {
-                    out.log("warn", "held item not back yet - re-sending the unstash swap once");
-                    out.clickSwap(stashSlot, hotbarE);
-                    waitUntil = flowTicks + delay(cfg.verifyDelayTicks);
-                    return;
-                }
-                out.log("error", "HELD ITEM NOT RESTORED - it should be in container slot "
-                        + stashSlot + ". Move it back by hand.");
-                step = 5;
-                return;
-            }
-            case 5: // final held slot: splash healing potion (hotbar only) or previous
+            case 2: // final held slot: splash healing potion (hotbar only) or previous
                 int target = originalHeld;
                 if (!rollback && cfg.preferHealPotion && s.healPotionSlot >= 0
                         && s.healPotionSlot != hotbarE) {
@@ -1201,63 +1034,39 @@ public final class RepairBrain {
         retriesLeft = 1;
         waitUntil = flowTicks;
         out.log("warn", "rolling back - only the steps that actually applied get undone: "
-                + "armorMoved=" + armorMoved + " stashApplied=" + stashApplied
-                + " heldChanged=" + heldChanged);
+                + "armorMoved=" + armorMoved + " heldChanged=" + heldChanged);
     }
 
     private void finish(Output out, Snapshot s) {
         closeOurScreen(s, out); // never leave the player's inventory screen open
         long dur = ticks - flowStartedAt;
+        cooldownUntil = ticks + cfg.cooldownTicks;
         if (testActive) {
             finishTest(out, dur);
             return;
         }
         if (rollback) {
-            consecutiveFailures++;
-            slotCooldownUntil[armorIndex] = ticks + cfg.retryCooldownTicks;
             out.chatLine("fail", "Repair failed (" + PIECE_NAMES[armorIndex] + "): "
-                    + failReason + " - inventory restored, retry in "
-                    + (cfg.retryCooldownTicks / 20) + "s");
+                    + failReason + " - inventory restored");
             out.log("warn", "=== repair FAILED for the " + PIECE_NAMES[armorIndex] + " after "
-                    + dur + " ticks: " + failReason + " - inventory restored, retrying this "
-                    + "piece in " + cfg.retryCooldownTicks + " ticks ===");
-            if (cfg.maxConsecutiveFailures > 0 && consecutiveFailures >= cfg.maxConsecutiveFailures) {
-                autoPaused = true;
-                autoPausedAt = ticks;
-                out.chatLine("fail", "Auto-repair paused after " + consecutiveFailures
-                        + " failures - /armorrepair on to re-enable");
-                out.log("error", "auto-repair paused after " + consecutiveFailures
-                        + " consecutive failures (server keeps refusing). "
-                        + (cfg.autoResumeTicks > 0
-                            ? "It resumes in " + (cfg.autoResumeTicks / 20) + "s, or use "
-                            : "Use ")
-                        + "/armorrepair on to re-enable immediately.");
-            }
+                    + dur + " ticks: " + failReason + " - inventory restored ===");
         } else {
-            consecutiveFailures = 0;
-            if (!sawDurabilityDrop && cfg.assumedRepairedTicks > 0) {
-                slotGuardUntil[armorIndex] = ticks + cfg.assumedRepairedTicks;
-                out.log("info", "the server never synced the repaired durability - assuming the "
-                        + PIECE_NAMES[armorIndex] + " IS repaired and leaving it alone for "
-                        + cfg.assumedRepairedTicks + " ticks (" + (cfg.assumedRepairedTicks / 20)
-                        + "s) so it is not repaired again every few seconds");
-            }
             out.chatLine("success", "Repaired " + PIECE_NAMES[armorIndex] + " ("
                     + String.format("%.1f", dur / 20.0) + "s)"
                     + (cfg.preferHealPotion && s.healPotionSlot >= 0
                         ? " - heal potion selected" : ""));
             out.log("info", "=== repair DONE: " + PIECE_NAMES[armorIndex] + " repaired and "
                     + "re-equipped in " + dur + " ticks ("
-                    + String.format("%.1f", dur / 20.0) + "s); every other slot untouched ===");
+                    + String.format("%.1f", dur / 20.0)
+                    + "s); every other slot untouched ===");
         }
         state = S_IDLE;
-        nextScanTick = ticks + cfg.checkIntervalTicks;
     }
 
     /**
      * End of a /armorrepair test flow: print the verdict. Test flows are
-     * completely neutral to the production accounting - no failure counter,
-     * no cooldown, no auto-pause (a diagnostic must never pause the mod).
+     * completely neutral - no cooldown, no accounting (a diagnostic must
+     * never change the mod's behaviour).
      */
     private void finishTest(Output out, long dur) {
         boolean wasPermission = testPermissionPass;
@@ -1270,12 +1079,6 @@ public final class RepairBrain {
 
         if (!rollback) {
             // the server actually repaired the piece
-            if (!sawDurabilityDrop && cfg.assumedRepairedTicks > 0) {
-                slotGuardUntil[piece] = ticks + cfg.assumedRepairedTicks;
-                out.log("info", "test: the server never synced the repaired durability - "
-                        + "guarding the " + PIECE_NAMES[piece] + " for "
-                        + cfg.assumedRepairedTicks + " ticks like a normal repair");
-            }
             out.testLine("pass", "TEST PASS - the whole chain works: the " + PIECE_NAMES[piece]
                     + " was swapped into the hotbar, held, \"" + cfg.command
                     + "\" was accepted and the server repaired it"
@@ -1290,8 +1093,7 @@ public final class RepairBrain {
                     + "ACCOUNT lacks the repair permission (" + (denyLine == null ? "permission"
                             : "\"" + denyLine + "\"") + "). On an account WITH the permission "
                     + "(e.g. your owner account) the piece would have been repaired. "
-                    + "Nothing was repaired and nothing was counted as a failure; the "
-                    + "armor was put back on.");
+                    + "Nothing was repaired; the armor was put back on.");
             out.log("info", "=== TEST PASS (permission denial - the chain works) after "
                     + dur + " ticks ===");
         } else {
@@ -1306,14 +1108,13 @@ public final class RepairBrain {
             out.log("warn", "=== TEST FAILED after " + dur + " ticks: " + failReason + " ===");
         }
         state = S_IDLE;
-        nextScanTick = ticks + cfg.checkIntervalTicks;
     }
 
     /**
      * v3.0.0: apply the outcome of an external-exe flow. Called by the host
      * on the CLIENT thread (the native flow finished on its executor).
-     * Mirrors finish()/finishTest() accounting: failure counters, per-slot
-     * cooldowns, the assumed-repaired guard and the test verdicts.
+     * Mirrors finish()/finishTest(): the cooldown, the chat one-liners and
+     * the test verdicts.
      */
     public void applyNativeResult(NativeResult r, Snapshot s, Output out) {
         if (state != S_NATIVE || r == null) {
@@ -1322,13 +1123,11 @@ public final class RepairBrain {
         long dur = ticks - flowStartedAt;
         failReason = r.failReason;
         sawDurabilityDrop = r.sawDurabilityDrop;
+        cooldownUntil = ticks + cfg.cooldownTicks;
 
         if (testActive) {
             boolean pass = r.success || r.permissionPass;
             if (pass) {
-                if (r.success && !r.sawDurabilityDrop && cfg.assumedRepairedTicks > 0) {
-                    slotGuardUntil[armorIndex] = ticks + cfg.assumedRepairedTicks;
-                }
                 out.testLine("pass", "TEST PASS (exe mode) - the helper clicked and typed "
                         + "like a real player: the " + PIECE_NAMES[armorIndex]
                         + " was swapped into the hotbar, held, and \"" + cfg.command
@@ -1355,13 +1154,10 @@ public final class RepairBrain {
                     + (r.success ? "repaired" : r.failReason) + " ===");
             testActive = false;
             state = S_IDLE;
-            nextScanTick = ticks + cfg.checkIntervalTicks;
             return;
         }
 
         if (!r.success) {
-            consecutiveFailures++;
-            slotCooldownUntil[armorIndex] = ticks + cfg.retryCooldownTicks;
             out.chatLine("fail", "Repair failed (" + PIECE_NAMES[armorIndex] + "): "
                     + (r.failReason != null ? r.failReason : "unknown reason"));
             if (r.note != null && r.note.startsWith("MANUAL")) {
@@ -1370,22 +1166,7 @@ public final class RepairBrain {
             out.log("warn", "=== exe repair FAILED for the " + PIECE_NAMES[armorIndex]
                     + " after " + dur + " ticks: " + r.failReason
                     + (r.note != null ? " | " + r.note : "") + " ===");
-            if (cfg.maxConsecutiveFailures > 0 && consecutiveFailures >= cfg.maxConsecutiveFailures) {
-                autoPaused = true;
-                autoPausedAt = ticks;
-                out.chatLine("fail", "Auto-repair paused after " + consecutiveFailures
-                        + " failures - /armorrepair on to re-enable");
-                out.log("error", "auto-repair paused after " + consecutiveFailures
-                        + " consecutive exe-flow failures.");
-            }
         } else {
-            consecutiveFailures = 0;
-            if (!r.sawDurabilityDrop && cfg.assumedRepairedTicks > 0) {
-                slotGuardUntil[armorIndex] = ticks + cfg.assumedRepairedTicks;
-                out.log("info", "the server confirmed the repair but never synced the "
-                        + "durability - guarding the " + PIECE_NAMES[armorIndex] + " for "
-                        + cfg.assumedRepairedTicks + " ticks");
-            }
             out.chatLine("success", "Repaired " + PIECE_NAMES[armorIndex] + " ("
                     + String.format("%.1f", dur / 20.0) + "s)"
                     + (r.note != null && r.note.contains("healing potion")
@@ -1394,7 +1175,6 @@ public final class RepairBrain {
                     + " ticks) ===");
         }
         state = S_IDLE;
-        nextScanTick = ticks + cfg.checkIntervalTicks;
     }
 
     private void emergencyAbort(Output out, Snapshot s) {
@@ -1414,11 +1194,9 @@ public final class RepairBrain {
             out.log("error", "gave up waiting for the container to close - the "
                     + PIECE_NAMES[armorIndex] + " is still in hotbar slot " + hotbarE
                     + ". Close the chest/GUI and it stays yours; move it back by hand.");
-            slotCooldownUntil[armorIndex] = ticks + cfg.retryCooldownTicks;
-            consecutiveFailures++;
         }
+        cooldownUntil = ticks + cfg.cooldownTicks;
         state = S_IDLE;
-        nextScanTick = ticks + cfg.checkIntervalTicks;
     }
 
     private void reset(String reason, Output out) {
@@ -1431,7 +1209,6 @@ public final class RepairBrain {
         }
         closeOurScreen(null, out); // adapter no-ops unless a GuiInventory is open
         state = S_IDLE;
-        nextScanTick = ticks + cfg.checkIntervalTicks;
     }
 
     // ------------------------------------------------------------ gui assist

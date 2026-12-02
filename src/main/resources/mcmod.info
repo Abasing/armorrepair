@@ -2,7 +2,7 @@
   {
     "modid": "armorrepair",
     "name": "ArmorRepair",
-    "description": "Client-side auto armor repair. v3: an external helper exe (owned and auto-killed by the mod) performs the real key presses and typing - Abaser style - and after each repair the splash healing potion is selected. Minimal chat, full console debug.",
+    "description": "Client-side armor repair keybind. Press the key (default R) to repair exactly ONE piece - the most damaged - via the server's repair command. An external helper exe (owned and auto-killed by the mod) performs the real key presses and typing - Abaser style - and the splash healing potion is selected afterwards. Minimal chat, quiet console with /armorrepair debug on|off.",
     "version": "${version}",
     "mcversion": "${mcversion}",
     "authorList": ["Abasing"],

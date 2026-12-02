@@ -27,7 +27,12 @@ import net.zaminmc.armorrepair.helper.WinKeys;
 /**
  * Client-side Forge adapter for {@link RepairBrain}.
  *
- * v3.0.0 runs in two modes (config "inputMode"):
+ * v4.0.0: repairs are MANUAL. This handler polls the repair keybind once
+ * per client tick and hands each press to {@link RepairBrain#requestManualRepair}
+ * - exactly one piece per press, most damaged first. The automatic
+ * durability scan is gone.
+ *
+ * It still runs the two input modes (config "inputMode"):
  *
  *   exe    (default) the brain hands each repair flow to {@link NativeFlow},
  *          which drives the game through the EXTERNAL ArmorRepairHelper exe:
@@ -38,13 +43,12 @@ import net.zaminmc.armorrepair.helper.WinKeys;
  *   packet (legacy)  the v2.x path, kept as an emergency fallback: the mod
  *          itself performs PlayerControllerMP.windowClick swaps, C09 held
  *          changes, sendChatMessage, and the C16/C0D inventory screen
- *          session (guiAssist). Still fully functional, now with tighter
- *          default timings.
+ *          session (guiAssist).
  *
- * Chat policy (v3.0.0): the mod keeps the in-game chat CLEAN - by default
+ * Chat policy (v3.0.0+): the mod keeps the in-game chat CLEAN - by default
  * only short colored one-liners (success / failure / helper problems) plus
  * /armorrepair command replies appear; the full debug narrative goes to the
- * console/log via the mod logger.
+ * console/log via the mod logger when /armorrepair debug is on.
  */
 public class ArmorRepairHandler {
 
@@ -72,6 +76,40 @@ public class ArmorRepairHandler {
 
     public RepairBrain getBrain() {
         return brain;
+    }
+
+    /**
+     * v4.0.0 manual trigger (the keybind and /armorrepair repair both come
+     * through here): pick the most damaged piece, start ONE flow, and turn
+     * the pure reason codes of {@link RepairBrain#requestManualRepair} into
+     * the minimal colored chat lines. "busy" and "cooldown" stay silent -
+     * a hammered keybind must never flood the chat.
+     *
+     * @return the reason code (null = started or queued), for the command
+     */
+    public String triggerRepair(Minecraft mc, EntityPlayerSP player, boolean test) {
+        RepairBrain.Snapshot s = buildSnapshot(mc, player);
+        RepairBrain.Output out = new OutputAdapter(mc, player);
+        String reason = brain.requestManualRepair(s, out, test);
+        if (reason != null) {
+            String msg = RepairBrain.reasonMessage(reason);
+            if (msg != null) {
+                chatOnClient(mc, RepairBrain.reasonKind(reason), msg);
+            }
+        }
+        return reason;
+    }
+
+    /**
+     * /armorrepair test: one narrated diagnostic flow on the most damaged
+     * piece with a PASS/FAIL verdict.
+     *
+     * @return the reason code (null = started or queued)
+     */
+    public String beginTest(Minecraft mc, EntityPlayerSP player) {
+        RepairBrain.Snapshot s = buildSnapshot(mc, player);
+        RepairBrain.Output out = new OutputAdapter(mc, player);
+        return brain.beginTest(s, out);
     }
 
     /** Re-read the config file (used by /armorrepair reload). */
@@ -108,6 +146,14 @@ public class ArmorRepairHandler {
             synchronized (pendingReplies) {
                 pendingReplies.clear();
             }
+        }
+
+        // ---- v4.0.0: the repair keybind ---------------------------------
+        // consumePress() drains every queued press (spam protection), so a
+        // hammered key triggers at most one flow - and presses that arrive
+        // while a flow runs are dropped, never queued.
+        if (RepairKeybind.consumePress()) {
+            triggerRepair(mc, player, false);
         }
 
         // apply a finished native (exe) flow result on the client thread
@@ -270,6 +316,7 @@ public class ArmorRepairHandler {
     static void chatOnClient(final Minecraft mc, final String kind, final String message) {
         final String color = "success".equals(kind) ? EnumChatFormatting.GREEN.toString()
                 : "fail".equals(kind) ? EnumChatFormatting.RED.toString()
+                : "info".equals(kind) ? EnumChatFormatting.GRAY.toString()
                 : EnumChatFormatting.YELLOW.toString();
         Runnable send = new Runnable() {
             public void run() {
