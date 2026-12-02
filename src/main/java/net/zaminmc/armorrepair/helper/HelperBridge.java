@@ -30,9 +30,12 @@ import net.zaminmc.armorrepair.ArmorRepair;
  *   3. the helper also watches the JVM pid handle directly.
  *
  * Protocol safety: commands are strictly sequential (one line in, one line
- * out). If a response ever times out the bridge declares the helper dead,
- * kills it and the next use starts a fresh process - a desynchronized pipe
- * must never be reused.
+ * out) and every command+response pair is serialized under the protocol
+ * lock - the heartbeat PING and a repair flow's commands share one pipe, so
+ * an unserialized PING could consume the flow's response (and vice versa).
+ * If a response ever times out the bridge declares the helper dead, kills it
+ * and the next use starts a fresh process - a desynchronized pipe must never
+ * be reused.
  */
 public final class HelperBridge {
 
@@ -59,6 +62,8 @@ public final class HelperBridge {
     private static long lastRestartAttempt;
     private static long startedAt;
     private static final Object START_LOCK = new Object();
+    /** Serializes one command+response over the shared pipe (see header). */
+    private static final Object PROTOCOL_LOCK = new Object();
 
     private HelperBridge() {
     }
@@ -106,7 +111,9 @@ public final class HelperBridge {
                 process = pb.start();
                 stdin = process.getOutputStream();
                 startedAt = System.currentTimeMillis();
-                responses.clear();
+                synchronized (PROTOCOL_LOCK) {
+                    responses.clear();
+                }
                 pump = new Thread(new ResponsePump(), "ArmorRepair-HelperPump");
                 pump.setDaemon(true);
                 pump.start();
@@ -116,10 +123,13 @@ public final class HelperBridge {
                     shutdownProcess();
                     return "helper handshake failed: " + detail;
                 }
+                // HELLO ran under the protocol lock already (rawCommand), so
+                // the fresh process cannot have stale responses queued
                 version = hello.length() > 3 ? hello.substring(3).trim() : "?";
                 alive = true;
                 ArmorRepair.LOGGER.info("[helper] started " + exe.getFileName()
-                        + " (version " + version + ", pid " + getPidOf(process) + ")");
+                        + " (version " + version + ", " + getPidOf(process)
+                        + ", jvm pid " + getJvmPid() + ")");
                 if (heartbeat == null) {
                     heartbeat = new Thread(new Heartbeat(), "ArmorRepair-HelperPing");
                     heartbeat.setDaemon(true);
@@ -223,9 +233,14 @@ public final class HelperBridge {
         }
     }
 
+    /**
+     * Java 8 exposes no portable pid for a Process object - the hash code is
+     * logged for correlation only, NOT as an OS pid (the real JVM pid is
+     * passed to the helper as argv[1] and logged at start).
+     */
     private static String getPidOf(Process p) {
         try {
-            return String.valueOf(p.hashCode());
+            return "handle#" + String.valueOf(p.hashCode());
         } catch (Throwable t) {
             return "?";
         }
@@ -233,22 +248,30 @@ public final class HelperBridge {
 
     // -------------------------------------------------------------- protocol
 
+    /**
+     * Send one line and wait for THE response to that line. Serialized under
+     * the protocol lock: the heartbeat thread and the repair flow both use
+     * this pipe, and without the lock a concurrent PING could consume the
+     * flow's response (or the flow could consume the PONG) - both sides
+     * would then see a protocol violation that never happened.
+     */
     private static String rawCommand(String line, long timeoutMs) {
-        OutputStream out = stdin;
-        Process p = process;
-        if (out == null || p == null || !p.isAlive()) return null;
-        try {
-            out.write((line + "\n").getBytes("US-ASCII"));
-            out.flush();
-        } catch (IOException e) {
-            return null;
-        }
-        try {
-            String r = responses.poll(timeoutMs, TimeUnit.MILLISECONDS);
-            return r;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
+        synchronized (PROTOCOL_LOCK) {
+            OutputStream out = stdin;
+            Process p = process;
+            if (out == null || p == null || !p.isAlive()) return null;
+            try {
+                out.write((line + "\n").getBytes("US-ASCII"));
+                out.flush();
+            } catch (IOException e) {
+                return null;
+            }
+            try {
+                return responses.poll(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
         }
     }
 
