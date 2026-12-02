@@ -1,0 +1,65 @@
+name: build
+
+# Validation build for everything that is NOT a develop push (the release
+# pipeline covers those): pull requests and direct pushes to main. Same
+# container/toolchain as the release pipeline, same checks:
+#
+#   1. the helper protocol regression test (mock build on Linux),
+#   2. the helper exe compiles from source (mingw cross build),
+#   3. the mod jar builds with Gradle 2.14.1 on Java 8.
+#
+# The jar is uploaded as a workflow artifact for inspection.
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Gradle 2.14.1 + ForgeGradle 2.1 need Java 8; the pinned container is
+    # the only reliable way to get one on current runners.
+    container: eclipse-temurin:8-jdk
+    timeout-minutes: 60
+    steps:
+      - name: Install container tools (git, zip, mingw for the helper check)
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git zip unzip curl ca-certificates gcc-mingw-w64-x86-64
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Helper checks (protocol regression + exe compiles from source)
+        run: |
+          set -euo pipefail
+          bash native/protocol_test.sh
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -static \
+              -o /tmp/ArmorRepairHelper-check.exe native/ArmorRepairHelper.c -luser32
+          ls -la /tmp/ArmorRepairHelper-check.exe
+
+      - name: Build the mod jar (Gradle 2.14.1 on Java 8)
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon build
+          ls -la build/libs/
+
+      - name: Upload the jar artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArmorRepair-jars
+          path: build/libs/*.jar
+          if-no-files-found: error
