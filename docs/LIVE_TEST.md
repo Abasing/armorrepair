@@ -1,0 +1,153 @@
+# Windows live validation - the `/armorrepair test` runbook
+
+The headless suite (208 checks, `headless/run.sh`) proves the flow logic
+against a 1:1 model of every layer - the OS message queue, the LWJGL
+`PeekMessage`/`TranslateMessage` pump, the WindowsKeyboard retained-event
+merge, the vanilla 1.8.9 routing (see
+[ENGINEERING_LOG.md](ENGINEERING_LOG.md) "LWJGL 2.9.4 input internals").
+What a model cannot prove is the **live Windows delivery layer**: the real
+helper exe process, `PostMessageW` reaching the real LWJGL window,
+`SendInput` hover coordinates under the real desktop DPI. One successful
+run of `/armorrepair test` on a real Windows client closes the remaining
+"explicitly unverified" items in
+[AUDIT_2026-12.md](AUDIT_2026-12.md) ("Not confirmed bugs"):
+
+| Audit item (unverified) | Closed by live evidence of |
+| --- | --- |
+| PostMessageW key delivery | the inventory opening on its own (E), the chat opening (T), the command typing itself, Enter sending |
+| SendInput cursor move | the armor piece swapping out and back (the hover verification only passes over the correct slot) |
+| Uniform-DPI coordinates | a PASS at your display scaling (record it) |
+| Mixed-DPI multi-monitor | a PASS with the second monitor attached (record per-monitor scaling) |
+| Focus behavior | the flow completing with the window foregrounded |
+
+Budget: **~10 minutes** including setup.
+
+## 1. What you need
+
+- A Windows 10/11 PC with a Minecraft **1.8.9 + Forge 11.15.1.2318-1.8.9**
+  instance (Java 8 for the game).
+- The mod jar from the latest release -
+  <https://github.com/Abasing/armorrepair/releases/download/armorrepair-1.8.9-7/ArmorRepair-4.1.0-7.jar>
+  (sha256 `46a5dcdfd6eb77f459911b340b7564c7521fa3d094325316f1256201e23f12e4`) -
+  dropped into the instance's `mods\` folder. The helper exe is bundled in
+  the jar and unpacks itself on first launch into
+  `config\armorrepair\ArmorRepairHelper.exe`.
+- A 1.8.9 server where your account can run the repair command (default
+  `/repair hand`, e.g. Essentials). A **permission denial also counts as
+  a PASS** - it proves the whole chain; only the final repair step needs
+  the permission.
+- Note: a singleplayer world is **not** a valid substitute - the
+  integrated server answers "Unknown command", which is a *failure*
+  pattern: the flow still exercises everything and rolls back, but the
+  verdict line will read TEST FAILED.
+
+## 2. Pre-flight (in game, one minute)
+
+1. `/armorrepair status` - you want to see
+   `input mode: exe - helper 4.0.0 running` and `debug: off`.
+   - If it says the helper is NOT running: check whether your antivirus
+     quarantined the unsigned
+     `config\armorrepair\ArmorRepairHelper.exe` (Windows Defender
+     sometimes does). Restore it, add an exclusion, then
+     `/armorrepair restart`.
+2. `/armorrepair debug on` (recommended): every chat line the client
+   receives is then logged too - the server's reply to the repair command
+   lands in `logs\latest.log` verbatim. (The flow's own trace is written
+   to the log automatically, no switch needed - see step 5.)
+3. Equip armor with damage on at least one piece (the test targets the
+   most damaged one). Any armor; the flow repairs one piece.
+4. Make sure **at least one hotbar slot is EMPTY** - it is the staging
+   slot; the flow cleanly refuses without one ("no empty hotbar slot").
+5. Stand somewhere safe; keep the Minecraft window foregrounded and
+   visible for the whole flow (~2-5 s). Do not alt-tab mid-flow.
+
+## 3. Run it
+
+```
+/armorrepair test
+```
+
+You should see, in order - each step is real OS-level input from the exe,
+not mod-side calls:
+
+1. the inventory opens by itself (the real E key), the cursor moves to
+   the armor piece, the piece swaps into the empty hotbar slot, the
+   inventory closes (C0D);
+2. the hotbar selection jumps to the piece (the real digit key, C09);
+3. the chat opens (the real T key), `/repair hand` types itself letter
+   by letter, Enter sends it (C01);
+4. the server repairs the piece (or answers with a denial);
+5. the piece is swapped back onto your body and the previously held
+   hotbar slot is re-selected.
+
+The verdict arrives in chat, prefixed `[AR-TEST]` (green PASS / red
+FAIL / aqua info).
+
+## 4. PASS criteria (all of them)
+
+- The verdict line reads **TEST PASS** (server repaired) or
+  **TEST PASS (exe mode)** - or, without the repair permission,
+  **TEST PASS ... only because this account lacks the repair
+  permission** (chain proven, armor rolled back).
+- The tested piece is back **on your body** - repaired (durability full)
+  when the server repaired it, or with its original damage after a
+  permission-denial pass.
+- Your inventory is otherwise **exactly** as before: same items in the
+  same slots, held slot unchanged (compare with the "before" screenshot).
+- No screen is left open.
+
+## 5. Evidence to capture
+
+The simulator cannot produce any of this - that is the point.
+
+1. **Screenshots**: before (damaged armor, empty hotbar slot), during
+   (chat typing itself, if you catch it), after (piece repaired and back
+   on, inventory open and intact), and the full `[AR-TEST]` verdict.
+2. **The log**: after the session, run in PowerShell (Start > PowerShell):
+
+   ```powershell
+   Select-String -Path "$env:APPDATA\.minecraft\logs\latest.log" `
+     -Pattern "ArmorRepair|AR-TEST|TEST PASS|TEST FAILED|EXE flow|\[chat\]" |
+     ForEach-Object { $_.Line } |
+     Out-File "$env:USERPROFILE\Desktop\armorrepair-live-test.log" -Encoding utf8
+   ```
+
+   (multi-instance launchers: replace the path with the instance's
+   `logs\latest.log`). The exe flow runs on the `ArmorRepair-Native`
+   thread, so its lines are identifiable in `latest.log` as
+   `[ArmorRepair-Native/...]`; the trace contains the helper exe start,
+   the flow start (which piece, which staging slot), the server's reply
+   confirmation, and the `=== TEST PASS / TEST FAILED ... ===` verdict
+   marker. With debug on, every received chat line is there too
+   (`[chat] type=...`).
+3. **The environment** (one line each): Windows version, display scaling
+   (Settings > System > Display, e.g. 125%), number of monitors and
+   their individual scaling if different, windowed or fullscreen, server
+   + repair plugin, whether the account has the repair permission,
+   `/armorrepair status` output.
+4. File it: attach the log + screenshots to the release page or open an
+   issue titled `live validation <version>` so the result lands in the
+   repository record.
+
+## 6. Failure triage
+
+| Verdict / symptom | Meaning | What to do |
+| --- | --- | --- |
+| TEST FAILED - helper unavailable: ... | the helper exe could not be started (missing, blocked) | check `config\armorrepair\ArmorRepairHelper.exe`, antivirus quarantine, `/armorrepair restart` |
+| TEST FAILED - helper exe is unavailable ... re-equip it manually | the helper died mid-flow AND the rollback restart failed (rare) | the chat note says where the armor is - this is the documented manual-action path |
+| TEST FAILED - ... could not aim | the hover verification refused the position (window moved, scaling mismatch, mixed-DPI multi-monitor) | retest with the window at its launch position; if it persists, record the monitor/scaling setup - that is exactly the mixed-DPI data point the audit flags |
+| TEST FAILED - ... did not land in the chat field | the typed command did not read back exactly | retest once; if persistent, attach the debug log - the WM_CHAR chain is now source-verified and modeled, so a live failure here is new information |
+| TEST FAILED - no server reply | the server's reply line matched neither the success nor the failure patterns | copy the server's exact reply line into `successPattern` (or `failurePatterns`) in `config\armorrepair.cfg`, `/armorrepair reload`, retest |
+| TEST FAILED - the staging slot is no longer empty / MANUAL ACTION NEEDED | something changed the inventory mid-flow (a real pickup) - the safety net refused to press | the chat note says where the armor is; this is the designed containment, not a defect - retest standing still |
+| "Unknown command" answer (e.g. singleplayer) | the chain worked but there is no repair command to confirm | use a server that has the repair command |
+
+## 7. What a PASS proves, end to end
+
+Every gameplay packet of the flow is produced by unmodified vanilla code
+triggered by real OS input: C16/C0D by the E key through runTick and the
+GUI close path, the mode-2 C0E swap by the digit key over the
+hover-verified slot, C09 by the digit key, C01 by Enter in the chat -
+the exact chain the headless suite models (`WinPump` + `SimGame`), now
+executed by the real `lwjgl64.dll` pump, the real message queue and the
+real helper exe on a real desktop. Record the version line from
+`/armorrepair status` with the evidence.

@@ -13,8 +13,9 @@ deliberate keypress.
 **v4.1.0:** the mod is a pure coordinator now - the external helper exe
 performs EVERY game-visible action at the OS level, including opening the
 inventory and the chat with the real E/T keys; a headless end-to-end test
-(139 checks) runs the real flow engine against a faithful simulator of the
-vanilla mechanics on every push. **v4.0.0** removed the automatic durability
+(208 checks) runs the real flow engine against a two-layer simulator of
+the OS/LWJGL input layer and the vanilla mechanics on every push.
+**v4.0.0** removed the automatic durability
 scan (manual repairs only). The [CHANGELOG](CHANGELOG.md) has the full
 history.
 
@@ -142,9 +143,12 @@ Rebuild it from `native/ArmorRepairHelper.c` when the protocol changes:
 x86_64-w64-mingw32-clang -O2 -Wall -Wextra -static \
     -o ArmorRepairHelper.exe native/ArmorRepairHelper.c -luser32
 bash native/protocol_test.sh        # protocol regression test (mock build)
-bash headless/run.sh                # headless END-TO-END test (139 checks:
+bash headless/run.sh                # headless END-TO-END test (208 checks:
                                     #   the real flow engine vs the simulator)
 ```
+
+Validation on a real Windows client (`/armorrepair test`) has its own
+runbook: [docs/LIVE_TEST.md](docs/LIVE_TEST.md).
 
 Full toolchain reconstruction (including JDK 8 / Gradle / mingw downloads)
 is documented in [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
