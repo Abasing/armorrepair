@@ -1,0 +1,27 @@
+# Gradle
+.gradle/
+build/
+classes/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+bin/
+eclipse/
+out/
+
+# ForgeGradle run directory
+run/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# test rig output
+testrig/**/logs/

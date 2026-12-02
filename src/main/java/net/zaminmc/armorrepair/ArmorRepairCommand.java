@@ -1,0 +1,153 @@
+package net.zaminmc.armorrepair;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.command.CommandBase;
+import net.minecraft.command.CommandException;
+import net.minecraft.command.ICommandSender;
+import net.minecraft.command.WrongUsageException;
+import net.minecraft.util.BlockPos;
+import net.minecraft.util.ChatComponentText;
+import net.minecraft.util.EnumChatFormatting;
+import net.zaminmc.armorrepair.helper.HelperBridge;
+
+/**
+ * /armorrepair [status|on|off|now|test|reload|restart] - client-side control
+ * command. ("/repairarmor ..." is registered as an alias and works exactly
+ * the same.)
+ *
+ *   status  (default) show state, input mode, helper exe, config, counters
+ *   on/off  enable or disable the automatic repair
+ *   now     force one repair pass for every damaged armor piece
+ *   test    run ONE narrated repair flow NOW (threshold ignored) on the
+ *           most-damaged equipped piece and print a PASS/FAIL verdict.
+ *           A server PERMISSION denial counts as a PASS: it proves the whole
+ *           chain works - the account just lacks the repair permission.
+ *           Test flows never touch the failure counters.
+ *   reload  re-read config/armorrepair.cfg
+ *   restart (v3.0.0) restart the ArmorRepairHelper exe
+ */
+public class ArmorRepairCommand extends CommandBase {
+
+    private final ArmorRepair mod;
+
+    public ArmorRepairCommand(ArmorRepair mod) {
+        this.mod = mod;
+    }
+
+    @Override
+    public String getCommandName() {
+        return "armorrepair";
+    }
+
+    @Override
+    public List<String> getCommandAliases() {
+        List<String> aliases = new ArrayList<String>();
+        aliases.add("repairarmor"); // convenience alias
+        return aliases;
+    }
+
+    @Override
+    public String getCommandUsage(ICommandSender sender) {
+        return "/armorrepair [status|on|off|now|test|reload|restart]";
+    }
+
+    @Override
+    public int getRequiredPermissionLevel() {
+        return 0;
+    }
+
+    @Override
+    public boolean canCommandSenderUseCommand(ICommandSender sender) {
+        return true; // client command
+    }
+
+    @Override
+    public void processCommand(ICommandSender sender, String[] args) throws CommandException {
+        String sub = args.length == 0 ? "status" : args[0].toLowerCase();
+        RepairBrain brain = mod.getHandler().getBrain();
+        if ("status".equals(sub)) {
+            say(sender, EnumChatFormatting.GRAY + "ArmorRepair " + RepairBrain.VERSION
+                    + EnumChatFormatting.WHITE + " state: " + brain.stateName()
+                    + (brain.isAutoPaused()
+                        ? EnumChatFormatting.RED + " (AUTO-PAUSED after failures)" : "")
+                    + (brain.isRuntimeEnabled() ? "" : EnumChatFormatting.RED + " [disabled]"));
+            String helper;
+            if (!ArmorRepairConfig.exeMode()) {
+                helper = EnumChatFormatting.GRAY + "input mode: packet (legacy)";
+            } else if (HelperBridge.isAlive()) {
+                helper = EnumChatFormatting.GREEN + "input mode: exe - helper "
+                        + EnumChatFormatting.WHITE + HelperBridge.getVersion()
+                        + EnumChatFormatting.GREEN + " running";
+            } else if (HelperBridge.isWindows()) {
+                helper = EnumChatFormatting.YELLOW + "input mode: exe - helper NOT running "
+                        + "(starts with the next repair; /armorrepair restart to try now)";
+            } else {
+                helper = EnumChatFormatting.YELLOW + "input mode: exe - NOT WINDOWS, packet "
+                        + "fallback will be used";
+            }
+            say(sender, helper);
+            say(sender, EnumChatFormatting.GRAY + "config: " + ArmorRepairConfig.summary());
+            say(sender, EnumChatFormatting.GRAY + "consecutive failures: "
+                    + brain.getConsecutiveFailures());
+        } else if ("on".equals(sub) || "off".equals(sub)) {
+            boolean v = "on".equals(sub);
+            brain.setRuntimeEnabled(v);
+            say(sender, "ArmorRepair " + (v ? "enabled" : "disabled") + ".");
+        } else if ("now".equals(sub)) {
+            brain.forceRepairPass();
+            say(sender, "Forced repair pass queued: every damaged armor piece will be "
+                    + "repaired once.");
+        } else if ("test".equals(sub)) {
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc == null || mc.thePlayer == null) {
+                say(sender, EnumChatFormatting.RED + "TEST not started: join a server / "
+                        + "world first.");
+                return;
+            }
+            String err = brain.beginTest();
+            if (err != null) {
+                say(sender, EnumChatFormatting.RED + "TEST not started: " + err);
+            } else {
+                say(sender, "TEST queued: ONE forced repair flow on your most-damaged "
+                        + "armor piece starts now (the " + ArmorRepairConfig.thresholdPercent
+                        + "% threshold is ignored). Watch chat for the [AR-TEST] verdict.");
+            }
+        } else if ("reload".equals(sub)) {
+            mod.getHandler().reloadConfig();
+            say(sender, "ArmorRepair config reloaded: " + ArmorRepairConfig.summary());
+        } else if ("restart".equals(sub)) {
+            HelperBridge.stop();
+            String err = HelperBridge.ensureAlive();
+            if (err == null) {
+                say(sender, EnumChatFormatting.GREEN + "Helper exe restarted (version "
+                        + HelperBridge.getVersion() + ").");
+            } else {
+                say(sender, EnumChatFormatting.RED + "Helper exe failed to start: " + err);
+            }
+        } else {
+            throw new WrongUsageException(getCommandUsage(sender));
+        }
+    }
+
+    @Override
+    public List<String> addTabCompletionOptions(ICommandSender sender, String[] args,
+                                                BlockPos pos) {
+        if (args.length == 1) {
+            List<String> out = new ArrayList<String>();
+            for (String s : new String[]{"status", "on", "off", "now", "test", "reload",
+                    "restart"}) {
+                if (s.startsWith(args[0].toLowerCase())) out.add(s);
+            }
+            return out;
+        }
+        return null;
+    }
+
+    private static void say(ICommandSender sender, String text) {
+        sender.addChatMessage(new ChatComponentText(
+                EnumChatFormatting.AQUA + "[AR] " + EnumChatFormatting.WHITE + text));
+    }
+}

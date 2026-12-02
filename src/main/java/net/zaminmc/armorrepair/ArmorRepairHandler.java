@@ -1,0 +1,429 @@
+package net.zaminmc.armorrepair;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.gui.inventory.GuiInventory;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.ItemPotion;
+import net.minecraft.network.play.client.C09PacketHeldItemChange;
+import net.minecraft.network.play.client.C16PacketClientStatus;
+import net.minecraft.util.ChatComponentText;
+import net.minecraft.util.EnumChatFormatting;
+import net.minecraftforge.client.event.ClientChatReceivedEvent;
+import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+import net.minecraftforge.fml.common.gameevent.TickEvent;
+import net.zaminmc.armorrepair.helper.HelperBridge;
+import net.zaminmc.armorrepair.helper.NativeFlow;
+import net.zaminmc.armorrepair.helper.WinKeys;
+
+/**
+ * Client-side Forge adapter for {@link RepairBrain}.
+ *
+ * v3.0.0 runs in two modes (config "inputMode"):
+ *
+ *   exe    (default) the brain hands each repair flow to {@link NativeFlow},
+ *          which drives the game through the EXTERNAL ArmorRepairHelper exe:
+ *          real window input (E key, hotbar digits, chat typing, hover)
+ *          posted into the MC window; the vanilla client builds every packet.
+ *          The mod only READS state to verify the steps.
+ *
+ *   packet (legacy)  the v2.x path, kept as an emergency fallback: the mod
+ *          itself performs PlayerControllerMP.windowClick swaps, C09 held
+ *          changes, sendChatMessage, and the C16/C0D inventory screen
+ *          session (guiAssist). Still fully functional, now with tighter
+ *          default timings.
+ *
+ * Chat policy (v3.0.0): the mod keeps the in-game chat CLEAN - by default
+ * only short colored one-liners (success / failure / helper problems) plus
+ * /armorrepair command replies appear; the full debug narrative goes to the
+ * console/log via the mod logger.
+ */
+public class ArmorRepairHandler {
+
+    private RepairBrain brain;
+    private EntityPlayerSP lastPlayer;
+    /** Chat lines captured since the previous tick, handed to the brain. */
+    private final List<String> pendingReplies = new ArrayList<String>();
+
+    /** Single background executor for the external-exe flows. */
+    private final ExecutorService nativeExecutor =
+            Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "ArmorRepair-Native");
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+    private final AtomicReference<NativeFlow> activeFlow = new AtomicReference<NativeFlow>();
+    /** Finished native result, applied on the next client tick. */
+    private volatile RepairBrain.NativeResult pendingNativeResult;
+
+    public ArmorRepairHandler() {
+        this.brain = new RepairBrain(ArmorRepairConfig.buildSettings());
+    }
+
+    public RepairBrain getBrain() {
+        return brain;
+    }
+
+    /** Re-read the config file (used by /armorrepair reload). */
+    public void reloadConfig() {
+        RepairBrain old = brain;
+        ArmorRepairConfig.load();
+        this.brain = new RepairBrain(ArmorRepairConfig.buildSettings());
+        if (old.isRuntimeEnabled() != old.getSettings().enabled) {
+            this.brain.setRuntimeEnabled(old.isRuntimeEnabled());
+        }
+        log("info", "config reloaded: " + ArmorRepairConfig.summary());
+    }
+
+    @SubscribeEvent
+    public void onClientTick(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) return;
+
+        Minecraft mc = Minecraft.getMinecraft();
+        EntityPlayerSP player = mc.thePlayer;
+
+        if (player == null || mc.theWorld == null) {
+            return; // between worlds; the brain keeps its state
+        }
+
+        if (lastPlayer != player) {
+            if (brain.isBusy()) {
+                log("warn", "world/player changed during a repair flow; the flow was reset - "
+                        + "if an armor piece is in your hotbar, re-equip it manually");
+            }
+            cancelNativeFlow();
+            pendingNativeResult = null;
+            brain.abort();
+            lastPlayer = player;
+            synchronized (pendingReplies) {
+                pendingReplies.clear();
+            }
+        }
+
+        // apply a finished native (exe) flow result on the client thread
+        RepairBrain.NativeResult nativeResult = pendingNativeResult;
+        if (nativeResult != null) {
+            pendingNativeResult = null;
+            activeFlow.set(null);
+        }
+
+        RepairBrain.Snapshot snapshot = buildSnapshot(mc, player);
+        OutputAdapter adapter = new OutputAdapter(mc, player);
+        if (nativeResult != null) {
+            brain.applyNativeResult(nativeResult, snapshot, adapter);
+        }
+        brain.tick(snapshot, adapter);
+    }
+
+    /**
+     * Capture chat lines for the brain AND the native flow. Total logging of
+     * every server line goes to the console (debugChat).
+     */
+    @SubscribeEvent
+    public void onChatReceived(ClientChatReceivedEvent event) {
+        if (event.type != 0 && event.type != 1) return; // chat + system messages only
+        net.minecraft.util.IChatComponent msg = event.message;
+        if (msg == null) return;
+        String text = msg.getUnformattedText();
+        if (text == null) return;
+        text = text.trim();
+        if (text.isEmpty()) return;
+        if (ArmorRepairConfig.debugChat) {
+            ArmorRepair.LOGGER.info("[chat] type=" + event.type + " \"" + text + "\"");
+        }
+        // The chat event may fire on a network thread depending on the channel
+        // setup, so the shared list is guarded.
+        synchronized (pendingReplies) {
+            if (pendingReplies.size() < 8) {
+                pendingReplies.add(text);
+            }
+        }
+        if (NativeFlow.REPLY_QUEUE.size() < 16) {
+            NativeFlow.REPLY_QUEUE.add(text);
+        }
+    }
+
+    private RepairBrain.Snapshot buildSnapshot(Minecraft mc, EntityPlayerSP player) {
+        RepairBrain.ItemView[] hotbar = new RepairBrain.ItemView[9];
+        RepairBrain.ItemView[] main = new RepairBrain.ItemView[27];
+        RepairBrain.ItemView[] armor = new RepairBrain.ItemView[4];
+
+        for (int i = 0; i < 9; i++) {
+            hotbar[i] = view(player.inventory.mainInventory[i]);
+        }
+        for (int i = 0; i < 27; i++) {
+            main[i] = view(player.inventory.mainInventory[9 + i]);
+        }
+        for (int i = 0; i < 4; i++) {
+            // Read through the container so the data source is exactly the
+            // slots the brain clicks: container slot 8 - i == armorInventory[i]
+            // (slot 5 helmet .. slot 8 boots).
+            armor[i] = view(player.inventoryContainer.getSlot(8 - i).getStack());
+        }
+
+        boolean playerActive = !player.isDead && !player.isSpectator();
+        // Window 0 is only clickable when it is the OPEN container (no chest or
+        // other GUI container) and the current screen does not swallow input.
+        // Our own inventory screen is fine - that is the vanilla click surface.
+        boolean canClick = player.openContainer == player.inventoryContainer
+                && screenAllowsClicks(mc.currentScreen);
+
+        String[] replies;
+        synchronized (pendingReplies) {
+            replies = pendingReplies.isEmpty()
+                    ? new String[0]
+                    : pendingReplies.toArray(new String[pendingReplies.size()]);
+            pendingReplies.clear();
+        }
+
+        boolean invScreenOpen = mc.currentScreen instanceof GuiInventory;
+
+        // ---- v3.0.0 extras ------------------------------------------------
+        boolean screenClear = mc.currentScreen == null;
+        boolean nativeAvailable = ArmorRepairConfig.exeMode() && HelperBridge.isWindows();
+        boolean[] keyUsable = new boolean[9];
+        for (int i = 0; i < 9; i++) {
+            keyUsable[i] = WinKeys.isUsable(
+                    mc.gameSettings.keyBindsHotbar[i].getKeyCode());
+        }
+        int healPotionSlot = scanHealPotionSlot(player);
+
+        return new RepairBrain.Snapshot(playerActive, canClick, invScreenOpen,
+                player.inventory.currentItem, hotbar, main, armor, replies,
+                screenClear, nativeAvailable, keyUsable, healPotionSlot);
+    }
+
+    /** First hotbar slot with a splash potion of healing (-1 = none). */
+    private static int scanHealPotionSlot(EntityPlayerSP player) {
+        try {
+            for (int i = 0; i < 9; i++) {
+                ItemStack s = player.inventory.mainInventory[i];
+                if (s == null || !(s.getItem() instanceof ItemPotion)) continue;
+                ItemPotion potion = (ItemPotion) s.getItem();
+                if (!potion.isSplash(s.getMetadata())) continue;
+                for (Object o : potion.getEffects(s)) {
+                    net.minecraft.potion.PotionEffect e =
+                            (net.minecraft.potion.PotionEffect) o;
+                    if (e.getPotionID() == net.minecraft.potion.Potion.heal.id) return i;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static boolean screenAllowsClicks(GuiScreen screen) {
+        // null (in game), the own inventory screen and the chat box: in all
+        // three the player container is the open container and clicking it is
+        // indistinguishable from a player action. Any other screen (chest,
+        // crafting table, book, ...) either has another open container (caught
+        // by the canClick container check) or swallows keyboard input.
+        return screen == null
+                || screen instanceof GuiInventory
+                || screen instanceof net.minecraft.client.gui.GuiChat;
+    }
+
+    private static RepairBrain.ItemView view(ItemStack stack) {
+        if (stack == null) return new RepairBrain.ItemView(-1, 0, 0, 0);
+        return new RepairBrain.ItemView(
+                Item.getIdFromItem(stack.getItem()),
+                stack.stackSize,
+                stack.getItemDamage(),
+                stack.getMaxDamage());
+    }
+
+    // ------------------------------------------------------------ native flow
+
+    private void cancelNativeFlow() {
+        NativeFlow flow = activeFlow.getAndSet(null);
+        if (flow != null) flow.cancel();
+    }
+
+    static void log(String level, String message) {
+        if ("warn".equals(level)) {
+            ArmorRepair.LOGGER.warn(message);
+        } else if ("error".equals(level)) {
+            ArmorRepair.LOGGER.error(message);
+        } else if ("debug".equals(level)) {
+            ArmorRepair.LOGGER.debug(message);
+        } else {
+            ArmorRepair.LOGGER.info(message);
+        }
+    }
+
+    /** True when running on the Minecraft client thread. */
+    private static boolean isClientThread() {
+        return "Client thread".equals(Thread.currentThread().getName());
+    }
+
+    /** Sends a minimal colored chat line on the client thread. */
+    static void chatOnClient(final Minecraft mc, final String kind, final String message) {
+        final String color = "success".equals(kind) ? EnumChatFormatting.GREEN.toString()
+                : "fail".equals(kind) ? EnumChatFormatting.RED.toString()
+                : EnumChatFormatting.YELLOW.toString();
+        Runnable send = new Runnable() {
+            public void run() {
+                if (mc.thePlayer != null) {
+                    mc.thePlayer.addChatMessage(new ChatComponentText(
+                            color + "[AR] " + EnumChatFormatting.WHITE + message));
+                }
+            }
+        };
+        if (isClientThread()) {
+            send.run();
+        } else {
+            mc.addScheduledTask(send);
+        }
+    }
+
+    private final class OutputAdapter implements RepairBrain.Output {
+        private final Minecraft mc;
+        private final EntityPlayerSP player;
+
+        OutputAdapter(Minecraft mc, EntityPlayerSP player) {
+            this.mc = mc;
+            this.player = player;
+        }
+
+        @Override
+        public boolean startNativeFlow(final int armorIndex, final int hotbarE,
+                                       RepairBrain.Snapshot snapshotAtStart) {
+            if (!HelperBridge.isWindows()) return false;
+            if (activeFlow.get() != null) return false;
+            final RepairBrain.ItemView armorView =
+                    snapshotAtStart.armor[3 - armorIndex];
+            final int originalHeld = snapshotAtStart.selectedHotbar;
+            NativeFlow flow = new NativeFlow(brain, armorIndex, hotbarE, originalHeld,
+                    armorView, new NativeFlow.Listener() {
+                        public void onNativeFinished(RepairBrain.NativeResult result) {
+                            pendingNativeResult = result;
+                        }
+                    });
+            if (!activeFlow.compareAndSet(null, flow)) return false;
+            NativeFlow.REPLY_QUEUE.clear();
+            nativeExecutor.execute(flow);
+            return true;
+        }
+
+        @Override
+        public void cancelNativeFlow() {
+            ArmorRepairHandler.this.cancelNativeFlow();
+        }
+
+        @Override
+        public void chatLine(String kind, String message) {
+            if (!ArmorRepairConfig.chatNotifications) return;
+            chatOnClient(mc, kind, message);
+        }
+
+        @Override
+        public void clickSwap(int containerSlot, int hotbarIndex) {
+            // window 0 = player inventory container, mode 2 = swap with the
+            // hotbar slot given as the button. This is EXACTLY the call the
+            // vanilla inventory screen makes for the 1..9 keys, including the
+            // local prediction and the transaction id.
+            ItemStack prediction = mc.playerController.windowClick(
+                    0, containerSlot, hotbarIndex, 2, player);
+            if (ArmorRepairConfig.debug) {
+                ArmorRepair.LOGGER.info("[click] C0EPacketClickWindow(window=0, slot="
+                        + containerSlot + ", button=" + hotbarIndex + ", mode=2 SWAP) -> "
+                        + "local prediction: " + (prediction == null
+                                ? "null (normal for mode 2)" : prediction.toString()));
+            }
+        }
+
+        @Override
+        public void setHeld(int hotbarIndex) {
+            // Identical to the vanilla PlayerControllerMP.syncCurrentPlayItem
+            // path: select the slot locally and tell the server with C09.
+            player.inventory.currentItem = hotbarIndex;
+            player.sendQueue.addToSendQueue(new C09PacketHeldItemChange(hotbarIndex));
+            if (ArmorRepairConfig.debug) {
+                ArmorRepair.LOGGER.info("[held] C09PacketHeldItemChange(" + hotbarIndex
+                        + ") - now holding hotbar slot " + hotbarIndex);
+            }
+        }
+
+        @Override
+        public void sendChat(String message) {
+            if (ArmorRepairConfig.debug) {
+                ArmorRepair.LOGGER.info("[chat->] C01PacketChatMessage \"" + message + "\"");
+            }
+            player.sendChatMessage(message);
+        }
+
+        @Override
+        public void openInventory() {
+            // EXACTLY the vanilla Minecraft.runTick E-key path: the C16 status
+            // packet goes out first, then the screen opens. SkyPVP-style cores
+            // gate window clicks on this.
+            if (!(mc.currentScreen instanceof GuiInventory)) {
+                player.sendQueue.addToSendQueue(new C16PacketClientStatus(
+                        C16PacketClientStatus.EnumState.OPEN_INVENTORY_ACHIEVEMENT));
+                mc.displayGuiScreen(new GuiInventory(player));
+            }
+            if (ArmorRepairConfig.debug) {
+                ArmorRepair.LOGGER.info("[gui] C16 OPEN_INVENTORY_ACHIEVEMENT + GuiInventory "
+                        + "- the inventory screen is open like pressing E");
+            }
+        }
+
+        @Override
+        public void closeInventory() {
+            // EXACTLY the vanilla GuiContainer.keyTyped(E/Esc) path:
+            // EntityPlayerSP.closeScreen() sends C0D CloseWindow(0), runs
+            // onContainerClosed and drops the screen. Only ever closes the
+            // player's OWN inventory screen, nothing else.
+            if (mc.currentScreen instanceof GuiInventory) {
+                player.closeScreen();
+                if (ArmorRepairConfig.debug) {
+                    ArmorRepair.LOGGER.info("[gui] C0D CloseWindow(0) - the inventory screen "
+                            + "is closed like pressing E");
+                }
+            }
+        }
+
+        @Override
+        public void log(String level, String message) {
+            ArmorRepairHandler.log(level, message);
+            if (ArmorRepairConfig.echoToChat && player != null
+                    && ("warn".equals(level) || "error".equals(level) || "info".equals(level))) {
+                chatOnClient(mc, "error".equals(level) ? "fail" : "warn", message);
+            }
+        }
+
+        @Override
+        public void testLine(String kind, String message) {
+            // The /armorrepair test report ALWAYS goes to the chat - it is the
+            // direct answer to the command - and always into the log file.
+            final String color = "pass".equals(kind) ? EnumChatFormatting.GREEN.toString()
+                    : "fail".equals(kind) ? EnumChatFormatting.RED.toString()
+                    : EnumChatFormatting.AQUA.toString();
+            final String text = message;
+            Runnable send = new Runnable() {
+                public void run() {
+                    if (player != null) {
+                        player.addChatMessage(new ChatComponentText(
+                                color + "[AR-TEST] " + EnumChatFormatting.WHITE + text));
+                    }
+                }
+            };
+            if (isClientThread()) {
+                send.run();
+            } else {
+                mc.addScheduledTask(send);
+            }
+            ArmorRepairHandler.log("info", "[test/" + kind + "] " + message);
+        }
+    }
+}

@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+*.c   text diff=cpp
+*.java text
+*.lang text
+*.md  text
+*.gradle text
+
+*.bat  text eol=crlf
+*.exe  binary
+*.jar  binary
+*.png  binary
