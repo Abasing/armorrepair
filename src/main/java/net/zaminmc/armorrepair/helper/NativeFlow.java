@@ -13,40 +13,58 @@ import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.inventory.GuiContainer;
 import net.minecraft.client.gui.inventory.GuiInventory;
-import net.minecraft.client.gui.ScaledResolution;
+import net.minecraft.inventory.Slot;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.ItemPotion;
+import net.minecraft.network.play.client.C16PacketClientStatus;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
+
+import org.lwjgl.input.Keyboard;
+
 import net.zaminmc.armorrepair.ArmorRepair;
+import net.zaminmc.armorrepair.ArmorRepairConfig;
 import net.zaminmc.armorrepair.RepairBrain;
 import net.minecraftforge.fml.relauncher.ReflectionHelper;
 
 /**
- * v3.0.0 EXE-mode repair flow. Runs on the background "ArmorRepair-Native"
+ * v4.0.0 EXE-mode repair flow. Runs on the background "ArmorRepair-Native"
  * executor while the {@link RepairBrain} waits in its NATIVE state.
  *
- * Every game-visible action is a REAL input event posted into the Minecraft
- * window by the external ArmorRepairHelper exe (PostMessage):
+ * Every game-visible action is REAL input delivered by the external
+ * ArmorRepairHelper exe:
  *
- *   1. E key        -> vanilla runTick sends C16 OPEN_INVENTORY + GuiInventory
- *   2. mouse hover  -> WM_MOUSEMOVE over the armor slot (cursor never moves)
- *   3. digit key    -> vanilla GuiContainer.checkHotbarKeys sends the mode-2
- *                      number-key swap packet with a valid transaction id
- *   4. E key        -> vanilla GuiInventory closes + C0D CloseWindow
- *   5. digit key    -> vanilla hotbar select + C09 HeldItemChange
- *   6. T key        -> vanilla opens GuiChat
- *   7. WM_CHAR text -> vanilla GuiChat types the repair command
- *   8. Enter        -> vanilla sends C01 ChatMessage
+ *   1. C16 OPEN_INVENTORY + inventory screen (the packet-path vanilla runTick
+ *      uses for the E key, opened by the mod so it can be a guarded screen)
+ *   2. cursor move   -> SendInput absolute move onto the armor slot (a REAL
+ *                      input event; v3's posted WM_MOUSEMOVE never moved the
+ *                      GUI cursor - see the helper source header)
+ *   3. hover VERIFY  -> GuiContainer.theSlot must equal the armor slot
+ *                      BEFORE any key is pressed; an unverified hover is a
+ *                      hard abort, never a warning (v3 "continued carefully"
+ *                      and pressed the digit anyway - that is how inventory
+ *                      items ended up in the hotbar)
+ *   4. digit key     -> vanilla GuiContainer.checkHotbarKeys swaps THE
+ *                      HOVERED (verified!) slot with the hotbar slot
+ *   5. inventory closed (C0D CloseWindow via the vanilla closeScreen path)
+ *   6. digit key     -> vanilla hotbar select + C09 HeldItemChange
+ *   7. WM_CHAR text  -> vanilla GuiChat types the repair command; the field
+ *                      is READ BACK and must match exactly before Enter
+ *   8. Enter         -> vanilla sends C01 ChatMessage
  *   9. repair confirmed by the server's chat reply or durability sync
- *  10. E, hover, digit, E -> the piece is swapped back onto the armor slot
- *  11. final digit  -> selects the splash potion of healing (if one is in the
- *                      hotbar) or the previously held slot
+ *  10. steps 1-5 again -> the piece is swapped back onto the armor slot
+ *  11. final digit   -> selects the splash potion of healing (if one is in
+ *                      the hotbar) or the previously held slot; the player's
+ *                      cursor is restored to where it was
  *
- * The mod itself never touches a packet in this mode - it only READS state
+ * Click safety (guardInput): while the flow's own screens are open, the
+ * player's clicks are dead and their keys are swallowed except the escape
+ * keys - see {@link GuardedScreens} and {@link InputGuard}.
+ *
+ * The mod itself never sends a game packet in this mode - it only READS state
  * (screens, inventory, the hovered slot) to verify each step, exactly like a
- * human watching the screen. Speed comes from state-aware polling (5 ms)
+ * player watching the screen. Speed comes from state-aware polling (5 ms)
  * instead of fixed tick delays: the whole armor-off window is typically a few
  * hundred milliseconds.
  */
@@ -59,13 +77,12 @@ public final class NativeFlow implements Runnable {
     private static Field theSlotField;
     private static boolean theSlotTried;
 
-    /** GUI-space y position of the armor slots in GuiInventory (x is always 8). */
-    private static final int[] ARMOR_SLOT_Y = {8, 26, 44, 62}; // helmet..boots
-
     private static final long SCREEN_WAIT_MS = 900;
     private static final long ACTION_WAIT_MS = 450;
-    private static final long HOVER_WAIT_MS = 500;
-    private static final long HOVER_FALLBACK_SLEEP_MS = 90;
+    /** Total budget for aiming + verifying the hover before a hard abort. */
+    private static final long HOVER_VERIFY_MS = 450;
+    /** Budget for the typed command to appear in the chat input field. */
+    private static final long TYPE_VERIFY_MS = 450;
     private static final long POLL_MS = 5;
     private static final long ROLLBACK_SCREEN_WAIT_MS = 3000;
 
@@ -82,14 +99,21 @@ public final class NativeFlow implements Runnable {
     private final Item armorItem;
     private final Listener listener;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    /** True while the flow guards its screens (config guardInput). */
+    private final boolean guard;
 
     private final long startedAt = System.nanoTime();
     private boolean armorMoved;
-    private boolean openedScreenByUs;
     private String failReason;
     private String lastReply;
     private boolean permissionDenied;
     private boolean sawDurabilityDrop;
+    /**
+     * Set when a number-key swap landed on the wrong slot (the player's
+     * cursor moved between the verified hover and the key press): the note
+     * tells the player exactly how to put the item back by hand.
+     */
+    private String misfireNote;
 
     public NativeFlow(RepairBrain brain, int armorIndex, int hotbarE, int originalHeld,
                       RepairBrain.ItemView armorView, Listener listener) {
@@ -101,6 +125,7 @@ public final class NativeFlow implements Runnable {
         this.armorItem = armorView != null && armorView.isPresent()
                 ? Item.getItemById(armorView.id) : null;
         this.listener = listener;
+        this.guard = ArmorRepairConfig.guardInput;
     }
 
     public void cancel() {
@@ -129,7 +154,38 @@ public final class NativeFlow implements Runnable {
             log("error", "native flow crashed: " + t);
             result = rollback(new Abort("internal error: " + t));
         }
+        cleanupQuietly();
         if (listener != null) listener.onNativeFinished(result);
+    }
+
+    /**
+     * Every exit path lands here: guard down, the player's cursor restored,
+     * and any screen the FLOW opened closed (never a screen the player opened
+     * themselves - those are never our guarded classes).
+     */
+    private void cleanupQuietly() {
+        InputGuard.end();
+        try {
+            HelperBridge.restoreCursor();
+        } catch (Throwable ignored) {
+            // best effort - the helper may already be gone
+        }
+        try {
+            final Minecraft mc = Minecraft.getMinecraft();
+            onClientThread(mc, new Runnable() {
+                public void run() {
+                    GuiScreen s = mc.currentScreen;
+                    if (s instanceof GuardedScreens.GuardedChat) {
+                        mc.displayGuiScreen(null);          // chat close sends nothing
+                    } else if (s instanceof GuardedScreens.GuardedInventory
+                            && mc.thePlayer != null) {
+                        mc.thePlayer.closeScreen();          // C0D CloseWindow(0)
+                    }
+                }
+            }, null);
+        } catch (Throwable ignored) {
+            // best effort
+        }
     }
 
     private RepairBrain.NativeResult execute() throws Abort, HelperBridge.HelperException {
@@ -140,30 +196,13 @@ public final class NativeFlow implements Runnable {
         String err = HelperBridge.ensureAlive();
         if (err != null) throw new Abort("helper unavailable: " + err);
 
-        // keybinds must be keyboard keys the exe can post
-        int invVk = keyOrNull(mc, "keyBindInventory");
-        int chatVk = keyOrNull(mc, "keyBindChat");
+        // the staging slot's key must be a keyboard key the exe can post
         int hotVk = hotbarKey(hotbarE);
-        if (hotVk < 0) throw new Abort("hotbar slot " + (hotbarE + 1)
+        int hotLwjgl = hotbarKeyLwjgl(hotbarE);
+        if (hotVk < 0 || hotLwjgl < 0) throw new Abort("hotbar slot " + (hotbarE + 1)
                 + " is bound to a mouse button - cannot select it with the helper");
 
         int beforeDamage = currentDamage(mc);
-
-        // geometry: MC window client rect + GUI scale -> armor slot center
-        int[] rect = HelperBridge.winRect();
-        if (rect[4] == 1) throw new Abort("the Minecraft window is minimized - deferring");
-        final ScaledResolution sr = onClientThread(mc, new Callable<ScaledResolution>() {
-            public ScaledResolution call() {
-                return new ScaledResolution(Minecraft.getMinecraft());
-            }
-        }, null);
-        if (sr == null) throw new Abort("could not read the GUI scale");
-        int guiLeft = (sr.getScaledWidth() - 176) / 2;
-        int guiTop = (sr.getScaledHeight() - 166) / 2;
-        float px = rect[2] / (float) sr.getScaledWidth();
-        float py = rect[3] / (float) sr.getScaledHeight();
-        final int hoverX = rect[0] + Math.round((guiLeft + 8 + 8) * px);
-        final int hoverY = rect[1] + Math.round((guiTop + ARMOR_SLOT_Y[armorIndex] + 8) * py);
 
         // wait until the player has no screen open (they may just have closed chat)
         waitFor("no screen open", SCREEN_WAIT_MS, new Condition() {
@@ -172,74 +211,30 @@ public final class NativeFlow implements Runnable {
             }
         });
 
-        log("info", "EXE flow: " + pieceName() + " -> hotbar " + hotbarE + " (hover target "
-                + hoverX + "," + hoverY + ", window " + rect[2] + "x" + rect[3] + ")");
+        if (guard) InputGuard.begin();
+        HelperBridge.saveCursor(); // the player's cursor is put back at the end
 
-        // ---- phase A: armor -> hotbar (E, hover armor slot, digit) --------
-        openInventory(mc, invVk);
-        waitFor("inventory screen", SCREEN_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return mc().currentScreen instanceof GuiInventory;
-            }
-        });
-        hoverArmorSlot(hoverX, hoverY);
-        tapKey(hotVk, "hotbar digit " + (hotbarE + 1));
-        waitFor("armor in hotbar " + hotbarE, ACTION_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return armorInStage(mc()) && !armorSlotOccupied(mc());
-            }
-        });
-        armorMoved = true;
-        closeInventory(mc, invVk);
-        waitFor("inventory closed", SCREEN_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return mc().currentScreen == null;
-            }
-        });
+        log("info", "EXE flow: " + pieceName() + " -> hotbar " + hotbarE
+                + " (verified hover + digit swap, cursor is restored afterwards)");
+
+        // ---- phase A: armor -> hotbar (inventory, verified hover, digit) --
+        swapWithArmorSlot(mc, false, hotVk, hotLwjgl);
 
         // ---- phase B: select the piece, open chat, type, send -------------
         if (heldNow(mc) != hotbarE) {
-            tapKey(hotVk, "select hotbar " + hotbarE);
+            HelperBridge.key(hotVk); // no screen open: vanilla hotbar select + C09
+            final int expect = hotbarE;
             waitFor("armor held", ACTION_WAIT_MS, new Condition() {
                 public boolean holds() {
-                    return heldNow(mc()) == hotbarE;
+                    return heldNow(mc()) == expect;
                 }
             });
         }
-        openChat(mc, chatVk);
-        waitFor("chat screen", SCREEN_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return mc().currentScreen instanceof GuiChat;
-            }
-        });
-        HelperBridge.type(cfg.command);
-        HelperBridge.pressEnter();
-        long enterAt = System.currentTimeMillis();
-        // soft wait first, then one Enter retry before the hard wait aborts
-        long softDeadline = System.currentTimeMillis() + 400;
-        while (mc.currentScreen != null && System.currentTimeMillis() < softDeadline) {
-            checkCancelled();
-            requirePlayer(mc);
-            try {
-                Thread.sleep(POLL_MS);
-            } catch (InterruptedException e) {
-                throw new Abort("interrupted waiting for the chat to close");
-            }
-        }
-        if (mc.currentScreen instanceof GuiChat) {
-            log("debug", "the first Enter did not close the chat - sending it again");
-            HelperBridge.pressEnter();
-        }
-        waitFor("chat closed", SCREEN_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return mc().currentScreen == null;
-            }
-        });
-        log("debug", "command sent (" + (System.currentTimeMillis() - enterAt)
-                + "ms): " + cfg.command);
+        typeRepairCommand(mc);
 
         // ---- phase C: wait for the server to confirm the repair -----------
         long timeoutMs = Math.max(20, cfg.repairTimeoutTicks) * 50L;
+        long enterAt = System.currentTimeMillis();
         while (true) {
             checkCancelled();
             requirePlayer(mc);
@@ -260,7 +255,7 @@ public final class NativeFlow implements Runnable {
         if (afterDamage < beforeDamage) sawDurabilityDrop = true;
 
         // ---- phase D: armor back onto the body ----------------------------
-        swapBack(mc, invVk, hotVk, hoverX, hoverY);
+        swapWithArmorSlot(mc, true, hotVk, hotLwjgl);
 
         // ---- phase E: select the splash healing potion (or previous slot) -
         int target = finalSlot(mc);
@@ -268,7 +263,7 @@ public final class NativeFlow implements Runnable {
         if (target >= 0 && heldNow(mc) != target) {
             int vk = hotbarKey(target);
             if (vk >= 0) {
-                tapKey(vk, "final slot select");
+                HelperBridge.key(vk); // no screen open: vanilla hotbar select
                 final int t = target;
                 waitFor("final slot " + t + " selected", ACTION_WAIT_MS, new Condition() {
                     public boolean holds() {
@@ -292,29 +287,338 @@ public final class NativeFlow implements Runnable {
         return result(true, false, null, note);
     }
 
-    /** Phase D as a method so the rollback reuses the exact same clicks. */
-    private void swapBack(Minecraft mc, int invVk, int hotVk, int hoverX, int hoverY)
+    // ------------------------------------------------------- verified swap
+
+    /**
+     * One verified swap between the armor slot and the staging hotbar slot:
+     * open our (guarded) inventory, aim the cursor at the armor slot, VERIFY
+     * the hover, press the digit, wait for the swap to land (with a precise
+     * diagnosis - and a misfire note - when it does not), close the screen.
+     *
+     * @param restore true for the armor-back phase (hotbar -> armor slot)
+     */
+    private void swapWithArmorSlot(Minecraft mc, boolean restore, int hotVk, int hotLwjgl)
             throws Abort, HelperBridge.HelperException {
-        openInventory(mc, invVk);
-        waitFor("inventory screen (restore)", SCREEN_WAIT_MS, new Condition() {
+        final String tag = restore ? " (restore)" : "";
+        openOwnInventory(mc);
+        waitFor("inventory screen" + tag, SCREEN_WAIT_MS, new Condition() {
             public boolean holds() {
                 return mc().currentScreen instanceof GuiInventory;
             }
         });
-        hoverArmorSlot(hoverX, hoverY);
-        tapKey(hotVk, "hotbar digit " + (hotbarE + 1) + " (restore)");
-        waitFor("armor back in its slot", ACTION_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return armorSlotOccupied(mc()) && !armorInStage(mc());
+
+        // the slot content must still be what the flow expects before aiming
+        if (restore) {
+            if (!armorInStage(mc)) {
+                throw new Abort("the " + pieceName() + " left hotbar " + (hotbarE + 1)
+                        + " before the restore - move it back by hand");
             }
-        });
-        armorMoved = false;
-        closeInventory(mc, invVk);
-        waitFor("inventory closed (restore)", SCREEN_WAIT_MS, new Condition() {
+        } else {
+            if (!armorSlotOccupied(mc)) {
+                throw new Abort("the " + pieceName() + " is no longer equipped");
+            }
+        }
+
+        int containerSlot = 5 + armorIndex;
+        pressVerifiedDigit(mc, containerSlot, hotVk, hotLwjgl, restore);
+
+        if (!restore) {
+            waitArmorMovedToStage(mc);
+            armorMoved = true;
+        } else {
+            waitArmorBackOnBody(mc, containerSlot, hotVk, hotLwjgl);
+            armorMoved = false;
+        }
+
+        closeOwnInventory(mc);
+        waitFor("inventory closed" + tag, SCREEN_WAIT_MS, new Condition() {
             public boolean holds() {
                 return mc().currentScreen == null;
             }
         });
+    }
+
+    /**
+     * THE click-safety-critical method: aim the cursor at the armor slot and
+     * press the staging slot's digit key - but ONLY after the vanilla
+     * GuiContainer itself confirms the armor slot as the hovered one
+     * ({@code theSlot}). The digit swaps THE HOVERED SLOT; an unverified
+     * hover is a hard abort with nothing pressed (the 3.0.0 postmortem: the
+     * old "continuing carefully" fallback is what dumped inventory items into
+     * the hotbar).
+     */
+    private void pressVerifiedDigit(Minecraft mc, int containerSlot, int hotVk, int hotLwjgl,
+                                    boolean restore) throws Abort, HelperBridge.HelperException {
+        Field field = hoveredSlotField();
+        if (field == null) {
+            throw new Abort("cannot verify the hover on this client (GuiContainer.theSlot "
+                    + "not accessible) - refusing to press any key");
+        }
+        long deadline = System.currentTimeMillis() + HOVER_VERIFY_MS;
+        while (true) {
+            // fresh geometry on every attempt: the window may move or be
+            // resized between attempts (the live 3.0.0 log showed exactly
+            // that, one slot-sized drift per attempt)
+            int[] target = hoverTarget(mc, containerSlot);
+            HelperBridge.hover(target[0], target[1]);
+            log("debug", "hover target screen " + target[0] + "," + target[1]
+                    + " (armor slot " + containerSlot + ")");
+            try {
+                long attemptDeadline = System.currentTimeMillis() + 200;
+                while (System.currentTimeMillis() < attemptDeadline) {
+                    checkCancelled();
+                    GuiScreen s = mc().currentScreen;
+                    Object hovered = s instanceof GuiContainer ? field.get(s) : null;
+                    if (hovered instanceof Slot
+                            && ((Slot) hovered).slotNumber == containerSlot) {
+                        // verified - announce the key to the guard and post it
+                        if (guard) InputGuard.expectKey(hotLwjgl);
+                        HelperBridge.key(hotVk);
+                        log("debug", "hover verified, digit " + (hotbarE + 1)
+                                + (restore ? " pressed (restore)" : " pressed"));
+                        return;
+                    }
+                    Thread.sleep(POLL_MS);
+                }
+            } catch (InterruptedException e) {
+                throw new Abort("interrupted while verifying the hover");
+            } catch (IllegalAccessException e) {
+                throw new Abort("could not read the hovered slot - refusing to press any key");
+            }
+            if (System.currentTimeMillis() > deadline) {
+                GuiScreen s = mc().currentScreen;
+                Object hovered = null;
+                try {
+                    hovered = s instanceof GuiContainer ? field.get(s) : null;
+                } catch (IllegalAccessException ignored) {
+                }
+                throw new Abort("could not aim the cursor at the " + pieceName()
+                        + " slot (the game shows " + (hovered instanceof Slot
+                                ? "slot " + ((Slot) hovered).slotNumber : "no slot")
+                        + " as hovered) - nothing was pressed, nothing was moved");
+            }
+        }
+    }
+
+    /**
+     * Screen-space target for a container slot, anchored to the LIVE slot
+     * position of the open inventory (never to a hardcoded layout): GUI
+     * coordinates from {@code Slot.xDisplayPosition} + the exact
+     * {@code guiLeft = (width - 176) / 2} arithmetic GuiContainer.initGui
+     * uses, converted to SCREEN pixels with the window rect from the helper
+     * ({@code MHOVER} takes screen coordinates for its SendInput move).
+     */
+    private int[] hoverTarget(Minecraft mc, final int containerSlot)
+            throws Abort, HelperBridge.HelperException {
+        int[] rect = HelperBridge.winRect();
+        if (rect[4] == 1) throw new Abort("the Minecraft window is minimized - deferring");
+        int[] guiPoint = onClientThread(mc, new Callable<int[]>() {
+            public int[] call() {
+                GuiScreen s = mc().currentScreen;
+                if (!(s instanceof GuiContainer)) return null;
+                Slot slot = ((GuiContainer) s).inventorySlots.getSlot(containerSlot);
+                int guiLeft = (s.width - 176) / 2;  // GuiContainer.initGui arithmetic
+                int guiTop = (s.height - 166) / 2;  // for the 176x166 GuiInventory
+                return new int[]{
+                        guiLeft + slot.xDisplayPosition + 8,   // slot center (16x16 art)
+                        guiTop + slot.yDisplayPosition + 8,
+                        s.width, s.height};
+            }
+        }, null);
+        if (guiPoint == null) throw new Abort("the inventory screen closed before the hover");
+        float px = rect[2] / (float) guiPoint[2];  // real client pixels per GUI pixel
+        float py = rect[3] / (float) guiPoint[3];
+        return new int[]{
+                rect[0] + Math.round(guiPoint[0] * px),
+                rect[1] + Math.round(guiPoint[1] * py)};
+    }
+
+    /**
+     * Wait for the armor to land in the staging slot after the digit press -
+     * and on timeout DIAGNOSE the state instead of reporting a bare timeout:
+     * a foreign item in the staging slot means the swap hit the slot under
+     * the player's cursor (they moved mid-press); a still-equipped piece
+     * means the server refused the swap. Both are safe, both get a precise
+     * message.
+     */
+    private void waitArmorMovedToStage(Minecraft mc) throws Abort {
+        long deadline = System.currentTimeMillis() + ACTION_WAIT_MS;
+        while (true) {
+            checkCancelled();
+            requirePlayer(mc);
+            if (armorInStage(mc)) return;
+            if (System.currentTimeMillis() > deadline) break;
+            sleep(POLL_MS);
+        }
+        ItemStack stage = mc.thePlayer == null ? null
+                : mc.thePlayer.inventory.mainInventory[hotbarE];
+        if (stage != null) {
+            misfireNote = "MANUAL: the swap hit the slot under your cursor - hotbar "
+                    + (hotbarE + 1) + " now holds " + stage.getDisplayName() + ". Open the "
+                    + "inventory, hover the empty slot the item came from and press "
+                    + (hotbarE + 1) + " to put it back (the " + pieceName()
+                    + " is still equipped).";
+            throw new Abort("the number-key swap hit a different slot");
+        }
+        if (armorSlotOccupied(mc)) {
+            throw new Abort("the server did not apply the swap (the " + pieceName()
+                    + " is still equipped and hotbar " + (hotbarE + 1) + " is empty)");
+        }
+        throw new Abort("the " + pieceName() + " is neither equipped nor in hotbar "
+                + (hotbarE + 1) + " - the server moved it somewhere else?");
+    }
+
+    /**
+     * Wait for the armor to be back on the body; the digit is re-aimed and
+     * re-pressed once when it went missing in action before the flow gives up.
+     */
+    private void waitArmorBackOnBody(Minecraft mc, int containerSlot, int hotVk, int hotLwjgl)
+            throws Abort, HelperBridge.HelperException {
+        long deadline = System.currentTimeMillis() + ACTION_WAIT_MS;
+        while (true) {
+            checkCancelled();
+            requirePlayer(mc);
+            if (armorSlotOccupied(mc) && !armorInStage(mc)) return;
+            if (System.currentTimeMillis() > deadline) break;
+            sleep(POLL_MS);
+        }
+        if (armorInStage(mc) && !armorSlotOccupied(mc)
+                && mc.currentScreen instanceof GuiInventory) {
+            log("warn", "the restore digit did not land - aiming and pressing it once more");
+            pressVerifiedDigit(mc, containerSlot, hotVk, hotLwjgl, true);
+            waitFor("armor back in its slot (retry)", ACTION_WAIT_MS, new Condition() {
+                public boolean holds() {
+                    return armorSlotOccupied(mc()) && !armorInStage(mc());
+                }
+            });
+            return;
+        }
+        throw new Abort("the " + pieceName() + " did not return to its armor slot");
+    }
+
+    // ------------------------------------------------------ screens + chat
+
+    /**
+     * Open the player's own inventory exactly like the vanilla E key path
+     * (C16 OPEN_INVENTORY_ACHIEVEMENT + GuiInventory), but as OUR guarded
+     * screen so the flow's clicks/keys are safe (see GuardedScreens).
+     */
+    private void openOwnInventory(Minecraft mc) {
+        onClientThread(mc, new Runnable() {
+            public void run() {
+                Minecraft m = Minecraft.getMinecraft();
+                EntityPlayerSP p = m.thePlayer;
+                if (p != null && !(m.currentScreen instanceof GuiInventory)) {
+                    p.sendQueue.addToSendQueue(new C16PacketClientStatus(
+                            C16PacketClientStatus.EnumState.OPEN_INVENTORY_ACHIEVEMENT));
+                    m.displayGuiScreen(new GuardedScreens.GuardedInventory(p));
+                }
+            }
+        }, null);
+    }
+
+    /** Close it exactly like E/Esc: C0D CloseWindow(0) + screen down. */
+    private void closeOwnInventory(Minecraft mc) {
+        onClientThread(mc, new Runnable() {
+            public void run() {
+                Minecraft m = Minecraft.getMinecraft();
+                if (m.thePlayer != null && m.currentScreen instanceof GuiInventory) {
+                    m.thePlayer.closeScreen();
+                }
+            }
+        }, null);
+    }
+
+    /** Close any screen this flow opened (guarded classes only). */
+    private void closeOurScreens(Minecraft mc) {
+        onClientThread(mc, new Runnable() {
+            public void run() {
+                Minecraft m = Minecraft.getMinecraft();
+                GuiScreen s = m.currentScreen;
+                if (s instanceof GuardedScreens.GuardedChat) {
+                    m.displayGuiScreen(null);
+                } else if (s instanceof GuardedScreens.GuardedInventory && m.thePlayer != null) {
+                    m.thePlayer.closeScreen();
+                }
+            }
+        }, null);
+    }
+
+    /**
+     * Open the chat, type the command with REAL WM_CHAR input, verify the
+     * input field holds EXACTLY the command, then press a real Enter. The
+     * field read-back is the typing check: if the characters never landed
+     * (or the player's typing corrupted them) nothing is sent and the flow
+     * aborts cleanly instead of leaking a garbage command to the server.
+     */
+    private void typeRepairCommand(Minecraft mc) throws Abort, HelperBridge.HelperException {
+        openOwnChat(mc);
+        waitFor("chat screen", SCREEN_WAIT_MS, new Condition() {
+            public boolean holds() {
+                return mc().currentScreen instanceof GuiChat;
+            }
+        });
+
+        if (guard) InputGuard.expectText(cfg.command);
+        HelperBridge.type(cfg.command);
+
+        // the input field must hold EXACTLY the command before Enter goes
+        // out - this is the typing check (and the packet-level safety net:
+        // a corrupted line is never sent)
+        final String command = cfg.command;
+        long deadline = System.currentTimeMillis() + TYPE_VERIFY_MS;
+        while (true) {
+            checkCancelled();
+            requirePlayer(mc);
+            String field = chatText(mc);
+            if (command.equals(field)) break;
+            if (System.currentTimeMillis() > deadline) {
+                throw new Abort("the typed command did not land in the chat field"
+                        + (field == null ? " (field unreadable)" : " (field: \"" + field
+                                + "\", expected \"" + command + "\")") + " - nothing was sent");
+            }
+            sleep(POLL_MS);
+        }
+
+        if (guard) InputGuard.expectKey(Keyboard.KEY_RETURN);
+        HelperBridge.pressEnter();
+        long softDeadline = System.currentTimeMillis() + 400;
+        while (mc.currentScreen != null && System.currentTimeMillis() < softDeadline) {
+            checkCancelled();
+            requirePlayer(mc);
+            sleep(POLL_MS);
+        }
+        if (mc.currentScreen instanceof GuiChat) {
+            log("debug", "the first Enter did not close the chat - sending it again");
+            if (guard) InputGuard.expectKey(Keyboard.KEY_RETURN);
+            HelperBridge.pressEnter();
+        }
+        waitFor("chat closed", SCREEN_WAIT_MS, new Condition() {
+            public boolean holds() {
+                return mc().currentScreen == null;
+            }
+        });
+        InputGuard.noteSentCommand(cfg.command);
+        log("debug", "command sent and chat closed: " + cfg.command);
+    }
+
+    /** The live text of the flow's chat screen (client thread read). */
+    private static String chatText(Minecraft mc) {
+        if (mc.currentScreen instanceof GuardedScreens.GuardedChat) {
+            return ((GuardedScreens.GuardedChat) mc.currentScreen).inputText();
+        }
+        return null;
+    }
+
+    private void openOwnChat(Minecraft mc) {
+        onClientThread(mc, new Runnable() {
+            public void run() {
+                Minecraft m = Minecraft.getMinecraft();
+                if (m.currentScreen == null) {
+                    m.displayGuiScreen(new GuardedScreens.GuardedChat());
+                }
+            }
+        }, null);
     }
 
     // -------------------------------------------------------------- rollback
@@ -330,11 +634,10 @@ public final class NativeFlow implements Runnable {
             }
             if (!armorMoved && !armorInStage(mc) && armorSlotOccupied(mc)) {
                 // nothing (or only the server) moved the piece: just close our screen
-                if (openedScreenByUs && mc.currentScreen instanceof GuiInventory) {
-                    try {
-                        closeInventory(mc, keyOrNull(mc, "keyBindInventory"));
-                    } catch (Throwable ignored) {
-                    }
+                closeOurScreens(mc);
+                if (misfireNote != null) {
+                    log("warn", "EXE flow failed before the armor moved: " + a.getMessage());
+                    return result(false, permissionDenied, a.getMessage(), misfireNote);
                 }
                 log("warn", "EXE flow failed before the swap (" + a.getMessage() + ") - nothing to undo");
                 return result(false, permissionDenied, a.getMessage(), "nothing was moved");
@@ -345,17 +648,23 @@ public final class NativeFlow implements Runnable {
                         + "; check your inventory");
             }
 
-            // give the player a moment to close whatever GUI they opened
-            long deadline = System.currentTimeMillis() + ROLLBACK_SCREEN_WAIT_MS;
-            while (mc.currentScreen != null
-                    && System.currentTimeMillis() < deadline) {
-                Thread.sleep(50);
-                checkCancelled();
-            }
-            if (mc.currentScreen != null) {
-                return catastrophic(a.getMessage() + " - a GUI stayed open, so the rollback "
-                        + "could not run; press E and move the " + pieceName()
-                        + " from hotbar slot " + (hotbarE + 1) + " back onto your body");
+            // our own screen closes immediately; a screen the PLAYER opened
+            // gets a moment to be closed by them
+            if (mc.currentScreen instanceof GuardedScreens.GuardedInventory
+                    || mc.currentScreen instanceof GuardedScreens.GuardedChat) {
+                closeOurScreens(mc);
+            } else {
+                long deadline = System.currentTimeMillis() + ROLLBACK_SCREEN_WAIT_MS;
+                while (mc.currentScreen != null
+                        && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(50);
+                    checkCancelled();
+                }
+                if (mc.currentScreen != null) {
+                    return catastrophic(a.getMessage() + " - a GUI stayed open, so the rollback "
+                            + "could not run; press E and move the " + pieceName()
+                            + " from hotbar slot " + (hotbarE + 1) + " back onto your body");
+                }
             }
 
             String err = HelperBridge.ensureAlive();
@@ -364,10 +673,14 @@ public final class NativeFlow implements Runnable {
                         + "); press E and move the " + pieceName() + " from hotbar slot "
                         + (hotbarE + 1) + " back onto your body");
             }
-            int invVk = keyOrNull(mc, "keyBindInventory");
             int hotVk = hotbarKey(hotbarE);
-            swapBack(mc, invVk, hotVk,
-                    lastHoverX, lastHoverY);
+            int hotLwjgl = hotbarKeyLwjgl(hotbarE);
+            if (hotVk < 0 || hotLwjgl < 0) {
+                return catastrophic("the hotbar keybinding changed mid-flow; press E and move "
+                        + "the " + pieceName() + " from hotbar slot " + (hotbarE + 1)
+                        + " back onto your body");
+            }
+            swapWithArmorSlot(mc, true, hotVk, hotLwjgl);
             // restore the previously held slot
             if (originalHeld >= 0 && originalHeld != hotbarE && heldNow(mc) != originalHeld) {
                 int vk = hotbarKey(originalHeld);
@@ -423,110 +736,6 @@ public final class NativeFlow implements Runnable {
         }
     }
 
-    private void openInventory(Minecraft mc, int invVk)
-            throws Abort, HelperBridge.HelperException {
-        openedScreenByUs = true;
-        if (invVk > 0) {
-            HelperBridge.key(invVk); // vanilla runTick: C16 + GuiInventory
-        } else {
-            // fallback for a mouse-bound inventory key: open it like the mod's
-            // packet mode does (the swap clicks themselves still come from the exe)
-            onClientThread(mc, new Runnable() {
-                public void run() {
-                    Minecraft m = Minecraft.getMinecraft();
-                    EntityPlayerSP p = m.thePlayer;
-                    if (p != null && !(m.currentScreen instanceof GuiInventory)) {
-                        p.sendQueue.addToSendQueue(new net.minecraft.network.play.client.C16PacketClientStatus(
-                                net.minecraft.network.play.client.C16PacketClientStatus.EnumState.OPEN_INVENTORY_ACHIEVEMENT));
-                        m.displayGuiScreen(new GuiInventory(p));
-                    }
-                }
-            }, null);
-        }
-    }
-
-    private void closeInventory(Minecraft mc, int invVk)
-            throws Abort, HelperBridge.HelperException {
-        if (invVk > 0) {
-            HelperBridge.key(invVk); // vanilla GuiInventory: close + C0D
-        } else {
-            onClientThread(mc, new Runnable() {
-                public void run() {
-                    EntityPlayerSP p = Minecraft.getMinecraft().thePlayer;
-                    if (p != null && Minecraft.getMinecraft().currentScreen
-                            instanceof GuiInventory) {
-                        p.closeScreen();
-                    }
-                }
-            }, null);
-        }
-    }
-
-    private void openChat(Minecraft mc, int chatVk) throws HelperBridge.HelperException {
-        if (chatVk > 0) {
-            HelperBridge.key(chatVk);
-        } else {
-            onClientThread(mc, new Runnable() {
-                public void run() {
-                    if (Minecraft.getMinecraft().currentScreen == null) {
-                        Minecraft.getMinecraft().displayGuiScreen(new GuiChat());
-                    }
-                }
-            }, null);
-        }
-    }
-
-    private int lastHoverX = -1;
-    private int lastHoverY = -1;
-
-    /**
-     * Hover the armor slot and wait until the vanilla GuiContainer actually
-     * shows it as hovered ({@code theSlot}) - the digit key swaps THE HOVERED
-     * slot, so this is the one click-safety-critical wait. Falls back to a
-     * short sleep when the field cannot be read (obfuscation change).
-     */
-    private void hoverArmorSlot(int x, int y) throws Abort, HelperBridge.HelperException {
-        lastHoverX = x;
-        lastHoverY = y;
-        HelperBridge.hover(x, y);
-        Field f = hoveredSlotField();
-        if (f == null) {
-            sleep(HOVER_FALLBACK_SLEEP_MS);
-            return;
-        }
-        final int containerSlot = 5 + armorIndex;
-        long deadline = System.currentTimeMillis() + HOVER_WAIT_MS;
-        try {
-            while (true) {
-                checkCancelled();
-                GuiScreen s = mc().currentScreen;
-                Object hovered = (s instanceof GuiContainer) ? f.get(s) : null;
-                if (hovered instanceof net.minecraft.inventory.Slot
-                        && ((net.minecraft.inventory.Slot) hovered).slotNumber == containerSlot) {
-                    return;
-                }
-                if (System.currentTimeMillis() > deadline) {
-                    // keep going anyway - the hover most likely landed, the
-                    // verify below catches the rare miss and rolls back
-                    log("warn", "could not confirm the hover (theSlot="
-                            + hovered + ") - continuing carefully");
-                    return;
-                }
-                Thread.sleep(POLL_MS);
-            }
-        } catch (InterruptedException e) {
-            throw new Abort("interrupted while hovering");
-        } catch (IllegalAccessException e) {
-            log("warn", "could not read the hovered slot - using timed fallback");
-            sleep(HOVER_FALLBACK_SLEEP_MS);
-        }
-    }
-
-    private void tapKey(int vk, String what) throws HelperBridge.HelperException {
-        HelperBridge.key(vk);
-        log("debug", "helper key 0x" + Integer.toHexString(vk) + " (" + what + ")");
-    }
-
     private static Field hoveredSlotField() {
         if (!theSlotTried) {
             theSlotTried = true;
@@ -536,7 +745,7 @@ public final class NativeFlow implements Runnable {
                 theSlotField.setAccessible(true);
             } catch (Throwable t) {
                 ArmorRepair.LOGGER.warn("[helper] GuiContainer.theSlot not accessible ("
-                        + t + ") - using timed hover fallback");
+                        + t + ") - exe flows cannot verify hovers and will refuse to run");
                 theSlotField = null;
             }
         }
@@ -639,26 +848,26 @@ public final class NativeFlow implements Runnable {
     // ---------------------------------------------------------------- helpers
 
     /**
-     * Windows VK of a keybind, or -1 when it is mouse-bound/unmappable.
-     * Uses direct field access (NOT reflection): the compiled references are
-     * reobfuscated to SRG names by ForgeGradle, reflection would break in
-     * a production client.
+     * Windows VK of a hotbar slot's keybind, or -1 when it is
+     * mouse-bound/unmappable. Uses direct field access (NOT reflection): the
+     * compiled references are reobfuscated to SRG names by ForgeGradle,
+     * reflection would break in a production client.
      */
-    private static int keyOrNull(Minecraft mc, String which) {
+    private static int hotbarKey(int slot) {
         try {
-            net.minecraft.client.settings.KeyBinding kb =
-                    "chat".equals(which) ? mc.gameSettings.keyBindChat
-                    : mc.gameSettings.keyBindInventory;
-            return kb == null ? -1 : WinKeys.map(kb.getKeyCode());
+            Minecraft mc = Minecraft.getMinecraft();
+            return WinKeys.map(mc.gameSettings.keyBindsHotbar[slot].getKeyCode());
         } catch (Throwable t) {
             return -1;
         }
     }
 
-    private static int hotbarKey(int slot) {
+    /** The LWJGL keycode of a hotbar slot's keybind (for guard announcements). */
+    private static int hotbarKeyLwjgl(int slot) {
         try {
             Minecraft mc = Minecraft.getMinecraft();
-            return WinKeys.map(mc.gameSettings.keyBindsHotbar[slot].getKeyCode());
+            int code = mc.gameSettings.keyBindsHotbar[slot].getKeyCode();
+            return code > 0 ? code : -1;
         } catch (Throwable t) {
             return -1;
         }

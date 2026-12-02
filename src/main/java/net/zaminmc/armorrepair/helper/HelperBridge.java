@@ -241,8 +241,27 @@ public final class HelperBridge {
         }
     }
 
-    public static void hover(int clientX, int clientY) throws HelperException {
-        command("MHOVER " + clientX + " " + clientY);
+    /**
+     * Move the cursor onto a slot with a REAL input event (helper protocol
+     * v4: SendInput absolute move). The coordinates are SCREEN coordinates -
+     * the caller computes them from the window rect (client origin + GUI
+     * point scaled by client-pixels-per-GUI-pixel).
+     */
+    public static void hover(int screenX, int screenY) throws HelperException {
+        command("MHOVER " + screenX + " " + screenY);
+    }
+
+    /** Save the player's cursor position (once per repair flow). */
+    public static void saveCursor() throws HelperException {
+        command("MSAVE");
+    }
+
+    /**
+     * Restore the cursor position saved by {@link #saveCursor()}. No-op
+     * failure (nothing saved / helper gone) - callers use best effort.
+     */
+    public static void restoreCursor() throws HelperException {
+        command("MREST");
     }
 
     /** Tap a Windows virtual key (down, holdMs, up). */
