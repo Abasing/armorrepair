@@ -782,6 +782,15 @@ public final class RepairBrain {
 
     private void stepMove(Snapshot s, Output out) {
         if (flowTicks < waitUntil) return;
+        // the one inviolable rule, re-checked at click time: a pickup can
+        // fill the staging slot between selection and this click, and a
+        // mode-2 swap with a non-empty slot relocates the displaced item
+        // (the v1.x sword jump)
+        if (s.hotbar[hotbarE].isPresent()) {
+            fail(out, "hotbar slot " + (hotbarE + 1) + " is no longer empty (picked "
+                    + "something up?) - nothing was clicked, nothing was moved");
+            return;
+        }
         // armor -> hotbar E (the only move: no stash dance in v4)
         if (!ensureScreen(s, out)) return;
         out.log("info", "click: swap " + PIECE_NAMES[armorIndex] + " (container slot "
@@ -963,6 +972,16 @@ public final class RepairBrain {
         switch (step) {
             case 0: // armor back into its armor slot
                 if (!armorMoved) { step = 2; return; }
+                // same rule for the restore click: the armor slot must still
+                // be empty (or already hold the piece), or the click would
+                // displace whatever is there now
+                if (s.slotView(armorSlot).isPresent()
+                        && !s.slotView(armorSlot).sameType(armorSnapshot)) {
+                    fail(out, "the armor slot " + armorSlot + " is occupied again - nothing "
+                            + "was clicked; the " + PIECE_NAMES[armorIndex] + " is still in "
+                            + "hotbar slot " + (hotbarE + 1));
+                    return;
+                }
                 if (!ensureScreen(s, out)) return;
                 out.log("info", "click: swap " + (rollback ? "(rollback) " : "") + "hotbar "
                         + hotbarE + " back into armor slot " + armorSlot

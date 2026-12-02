@@ -156,6 +156,13 @@ public final class NativeFlow implements Runnable {
             log("warn", "helper died mid-flow: " + he.getMessage()
                     + " - restarting it for the rollback");
             String err = link.ensureAlive();
+            if (err != null && err.contains("throttled")) {
+                // the 3 s restart throttle can block the rollback restart
+                // when the flow itself just started the helper - wait out the
+                // window and retry once instead of demanding manual action
+                sleepQuiet(3200);
+                err = link.ensureAlive();
+            }
             if (err != null) {
                 result = catastrophic("helper exe is unavailable (" + err + ") and the "
                         + pieceName() + " is still off - re-equip it manually");
@@ -342,10 +349,11 @@ public final class NativeFlow implements Runnable {
     /**
      * THE click-safety-critical method: aim the cursor at the armor slot and
      * press the staging slot's digit key - but ONLY after the game itself
-     * confirms the armor slot as the hovered one. The digit swaps THE HOVERED
-     * SLOT; an unverified hover is a hard abort with nothing pressed (the
-     * 3.0.0 postmortem: the old "continuing carefully" fallback is what
-     * dumped inventory items into the hotbar).
+     * confirms the armor slot as the hovered one AND the exchange is still a
+     * pure two-way swap. The digit swaps THE HOVERED SLOT; an unverified
+     * hover is a hard abort with nothing pressed (the 3.0.0 postmortem: the
+     * old "continuing carefully" fallback is what dumped inventory items
+     * into the hotbar).
      */
     private void pressVerifiedDigit(int containerSlot, int hotVk, int hotLwjgl, boolean restore)
             throws Abort, HelperLink.Failure {
@@ -364,6 +372,25 @@ public final class NativeFlow implements Runnable {
                     checkCancelled();
                     int hovered = port.hoveredContainerSlot();
                     if (hovered == containerSlot) {
+                        // THE INVARIABLE RULE, re-checked at press time: the
+                        // world can change between the flow's snapshot and
+                        // this key press (walking over a drop fills an
+                        // inventory slot instantly). Vanilla mode-2 with a
+                        // non-empty staging slot relocates the displaced item
+                        // through getFirstEmptyStack (the "sword jump"), and
+                        // a filled armor slot would be displaced the same way
+                        // - so the digit is pressed ONLY when both sides of
+                        // the exchange are exactly as planned. The abort
+                        // leaves everything untouched.
+                        if (!restore && port.hotbarView(hotbarE).isPresent()) {
+                            throw new Abort("hotbar slot " + (hotbarE + 1)
+                                    + " is no longer empty (picked something up?) - nothing "
+                                    + "was pressed, nothing was moved");
+                        }
+                        if (restore && port.armorView(armorIndex).isPresent()) {
+                            throw new Abort("the " + pieceName() + "'s armor slot is "
+                                    + "occupied again - nothing was pressed, nothing was moved");
+                        }
                         // verified - announce the key to the guard and post it
                         if (guard) InputGuard.expectKey(hotLwjgl);
                         link.key(hotVk);
@@ -558,6 +585,15 @@ public final class NativeFlow implements Runnable {
         }
 
         if (guard) InputGuard.expectKey(KEY_RETURN);
+        // The reply queue may hold lines that arrived while the flow was
+        // still swapping (teammates, broadcasts) - a success-looking line
+        // that predates the command must never confirm a repair. Clear right
+        // before Enter: every line that lands afterwards is a plausible
+        // reply to THIS command. (The residual window - an unrelated
+        // matching line arriving between Enter and the real reply - is
+        // inherent to chat-based confirmation and mitigated by the synced
+        // durability check; see the successPattern config comment.)
+        REPLY_QUEUE.clear();
         link.pressEnter();
         long softDeadline = System.currentTimeMillis() + 400;
         while (port.screenKind() != GamePort.SCREEN_NONE

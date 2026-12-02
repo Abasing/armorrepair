@@ -22,6 +22,16 @@ import net.zaminmc.armorrepair.RepairBrain;
  *   8. helper dies mid-flow  - restart + rollback through the exe
  *   9. player dies mid-flow  - catastrophic path with a manual-action note
  *  10. brain-level gating    - piece selection, no-empty-hotbar refusal
+ *  11. STAGING OCCUPIED      - a pickup fills the staging slot before the
+ *                              unequip digit: hard abort, NOTHING pressed,
+ *                              the foreign item never displaced
+ *  12. RESTORE SLOT OCCUPIED - the armor slot is filled again before the
+ *                              restore digit: no press, no displacement,
+ *                              manual-action note
+ *  13. UNRELATED SUCCESS LINE- a success-looking chat line that arrives
+ *                              before the command was sent must NOT confirm
+ *                              anything (the reply queue is cleared right
+ *                              before Enter)
  *
  * The click-safety invariant is asserted after EVERY scenario: a digit key
  * may only ever be pressed while the game itself reports the TARGET armor
@@ -50,6 +60,9 @@ public final class HeadlessTest {
         scenarioCorruptedTyping();
         scenarioHelperDiesMidFlow();
         scenarioPlayerDiesMidFlow();
+        scenarioStagingOccupiedAtPress();
+        scenarioRestoreSlotOccupied();
+        scenarioUnrelatedSuccessLine();
         scenarioBrainGating();
 
         System.out.println();
@@ -319,6 +332,132 @@ public final class HeadlessTest {
         check("player death: the armor is still in the staging hotbar slot "
                 + "(documented behavior - a dead player cannot swap)",
                 game.slots[44] != null && game.slots[44].id == SimGame.HELMET);
+        game.shutdown();
+    }
+
+    /**
+     * THE INVARIABLE RULE, at press time: a pickup can fill the staging slot
+     * between the flow's snapshot and the digit press (the player is walking
+     * over drops while the flow runs). Vanilla mode-2 with a non-empty
+     * staging slot relocates the displaced item - the sword jump. The flow
+     * must hard-abort with NOTHING pressed and NOTHING displaced.
+     */
+    private static void scenarioStagingOccupiedAtPress() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        // a pickup lands in the staging slot while the inventory opens for
+        // the unequip - before any digit was pressed
+        final int[] opens = {0};
+        game.onInventoryOpen = new Runnable() {
+            public void run() {
+                if (++opens[0] == 1) game.slots[44] = new SimGame.Stack(777, 1, 0, 0);
+            }
+        };
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("staging occupied: flow failed", r != null && !r.success);
+        check("staging occupied: the abort names the filled staging slot",
+                r != null && r.failReason != null && r.failReason.contains("no longer empty"));
+        check("staging occupied: NOTHING was pressed",
+                game.digitPressesInInventory.isEmpty());
+        check("staging occupied: the foreign pickup was NOT displaced",
+                game.slots[44] != null && game.slots[44].id == 777);
+        check("staging occupied: armor never left the body",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("staging occupied: no command was sent", game.serverReceived.isEmpty());
+        check("staging occupied: no item was ever relocated",
+                !hasEvent(game, "relocated"));
+        check("staging occupied: the failed flow still closed its screen",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        checkUntouched(game, "staging occupied");
+        game.shutdown();
+    }
+
+    /**
+     * Same rule for the restore direction: the armor slot must still be
+     * EMPTY when the restore digit is pressed, or the press would displace
+     * whatever appeared there. The flow must not press, must not displace
+     * the foreign item, and must end with an explicit manual-action note
+     * (the armor stays in the staging slot - the safe place it already is).
+     */
+    private static void scenarioRestoreSlotOccupied() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        // the armor slot is filled again right before the restore opens its
+        // inventory (and stays filled for the rollback attempt as well)
+        final int[] opens = {0};
+        game.onInventoryOpen = new Runnable() {
+            public void run() {
+                if (++opens[0] >= 2) game.slots[5] = new SimGame.Stack(777, 1, 0, 0);
+            }
+        };
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("restore occupied: flow failed", r != null && !r.success);
+        check("restore occupied: MANUAL ACTION NEEDED note",
+                r != null && r.note != null && r.note.startsWith("MANUAL ACTION NEEDED"));
+        check("restore occupied: exactly ONE digit pressed (the unequip only)",
+                game.digitPressesInInventory.size() == 1);
+        check("restore occupied: the foreign item was NOT displaced",
+                game.slots[5] != null && game.slots[5].id == 777);
+        check("restore occupied: the armor stayed in the staging slot",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET);
+        check("restore occupied: no item was ever relocated",
+                !hasEvent(game, "relocated"));
+        check("restore occupied: the repair itself reached the server",
+                game.serverReceived.contains("/repair hand"));
+        game.shutdown();
+    }
+
+    /**
+     * The reply queue can carry lines that arrived while the flow was still
+     * swapping (teammates, broadcasts). A success-looking line that arrives
+     * BEFORE the command was sent must never confirm a repair: the queue is
+     * cleared right before Enter. Proven against a SILENT server - the flow
+     * must time out and roll back, not report a success that never happened.
+     */
+    private static void scenarioUnrelatedSuccessLine() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.serverMode = SimGame.ServerMode.SILENT;
+        SimLink link = new SimLink(game);
+        // a teammate's success-looking line lands in the queue while the
+        // flow is still swapping (long before the command exists)
+        final int[] opens = {0};
+        game.onInventoryOpen = new Runnable() {
+            public void run() {
+                if (++opens[0] == 1) NativeFlow.REPLY_QUEUE.add(
+                        "Your item in hand has been repaired.");
+            }
+        };
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(20), game, link, 0, 8, 0,   // 1 s timeout
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("unrelated line: flow FAILED (no false success)", r != null && !r.success);
+        check("unrelated line: the failure is the timeout, not the success path",
+                r != null && r.failReason != null && r.failReason.contains("no server reply"));
+        check("unrelated line: the armor rolled back damaged",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("unrelated line: staging slot empty again", game.slots[44] == null);
+        check("unrelated line: the command was sent exactly ONCE (no duplicate retries)",
+                game.serverReceived.size() == 1 && "/repair hand".equals(game.serverReceived.get(0)));
+        checkSafety(game, 5, "unrelated line");
+        checkUntouched(game, "unrelated line");
         game.shutdown();
     }
 

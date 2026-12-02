@@ -118,6 +118,8 @@ final class SimGame implements GamePort {
 
     volatile ServerMode serverMode = ServerMode.REPAIR_HELD;
     volatile long serverDelayMs = 40;
+    /** Test-only fault hook: runs when a key press opens the inventory. */
+    Runnable onInventoryOpen;
 
     /** Command lines that actually reached the server (C01 payloads). */
     final List<String> serverReceived = new ArrayList<String>();
@@ -153,6 +155,7 @@ final class SimGame implements GamePort {
             if (lwjgl == inventoryKey) {
                 screen = SCREEN_INVENTORY;
                 events.add("C16 OPEN_INVENTORY + GuiInventory");
+                if (onInventoryOpen != null) onInventoryOpen.run();
             } else if (lwjgl == chatKey) {
                 screen = SCREEN_CHAT;
                 chatField = "";
@@ -254,28 +257,33 @@ final class SimGame implements GamePort {
     // ---------------------------------------------- vanilla container logic
 
     /**
-     * Container.slotClick mode 2, transcribed from the decompiled 1.8.9
-     * source: the clicked stack goes to the hotbar slot; a displaced hotbar
-     * item that cannot enter the clicked slot is relocated through
-     * getFirstEmptyStack (hotbar scanned first) - the "sword jump".
+     * Container.slotClick mode 2, transcribed 1:1 from the decompiled 1.8.9
+     * source: the clicked stack is COPIED to the hotbar slot first; the
+     * displaced hotbar item goes INTO the clicked slot only when
+     * `slot.inventory == inventoryplayer && slot.isItemValid(item)` (the
+     * decompiled `flag`) - and SlotArmor's inventory is the armorInventory
+     * ARRAY, not the InventoryPlayer, so for armor slots (5-8) the shortcut
+     * NEVER applies: ANY non-null hotbar item is relocated through
+     * getFirstEmptyStack (hotbar scanned first) - the "sword jump". A swap
+     * with an empty hotbar slot is a pure two-way exchange.
      */
     private void swapMode2(int slotId, int hotbarIdx) {
-        Stack hotbar = slots[36 + hotbarIdx];      // getStackInSlot(button) == hotbar
-        Stack clicked = slots[slotId];
-        boolean hotbarValidForSlot = isValidForSlot(slotId, hotbar);
-        if (clicked != null) {
-            boolean ok = hotbar == null || hotbarValidForSlot;
-            int firstEmptyMain = -1;              // mainInventory index, 0-8 = hotbar
-            if (!ok) {
-                firstEmptyMain = firstEmptyStack();
-                ok = firstEmptyMain > -1;
-            }
-            if (!ok) {
-                events.add("  swap REFUSED (displaced item cannot enter slot, no empty slot)");
-                return;
-            }
-            slots[36 + hotbarIdx] = clicked;      // clicked stack -> hotbar
-            if (hotbar != null && !hotbarValidForSlot) {
+        Stack hotbar = slots[36 + hotbarIdx];      // itemstack7 = hotbar item
+        Stack clicked = slots[slotId];             // itemstack11 = slot content
+        // vanilla flag: hotbar == null || (slot.inventory == inventoryplayer
+        // && slot.isItemValid(hotbar)) - armor slots are array-backed, so the
+        // isItemValid shortcut only applies to the player's own non-armor slots
+        boolean slotPlayerOwned = slotId < 5 || slotId > 8;
+        boolean hotbarValidForSlot = slotPlayerOwned && isValidForSlot(slotId, hotbar);
+        boolean flag = hotbar == null || hotbarValidForSlot;
+        int firstEmptyMain = -1;              // mainInventory index, 0-8 = hotbar
+        if (!flag) {
+            firstEmptyMain = firstEmptyStack();
+            flag |= firstEmptyMain > -1;
+        }
+        if (clicked != null && flag) {
+            slots[36 + hotbarIdx] = clicked;      // clicked stack -> hotbar (vanilla copies)
+            if (!(hotbarValidForSlot || hotbar == null)) {
                 if (firstEmptyMain > -1) {
                     slots[toContainerSlot(firstEmptyMain)] = hotbar;   // relocated
                     slots[slotId] = null;
@@ -285,9 +293,11 @@ final class SimGame implements GamePort {
             } else {
                 slots[slotId] = hotbar;           // plain two-way exchange
             }
-        } else if (hotbar != null && hotbarValidForSlot) {
+        } else if (clicked == null && hotbar != null && isValidForSlot(slotId, hotbar)) {
             slots[slotId] = hotbar;               // hotbar -> empty slot (the re-equip)
             slots[36 + hotbarIdx] = null;
+        } else if (clicked != null && !flag) {
+            events.add("  swap REFUSED (displaced item cannot enter slot, no empty slot)");
         }
     }
 
