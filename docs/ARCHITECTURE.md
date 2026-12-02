@@ -28,7 +28,7 @@ net.zaminmc.armorrepair
 headless/                        (NOT in the jar - the end-to-end test rig)
  ├─ SimGame                faithful vanilla-1.8.9-mechanics simulator (implements GamePort)
  ├─ SimLink                the fake exe (implements HelperLink) + fault injection
- ├─ HeadlessTest           10 scenarios / 139 checks driving the REAL NativeFlow
+ ├─ HeadlessTest           13 scenarios / 178 checks driving the REAL NativeFlow
  └─ run.sh                 compile + run (also runs in CI on every push)
 native/
  ├─ ArmorRepairHelper.c    the helper exe source (protocol v4)

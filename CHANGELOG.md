@@ -15,8 +15,8 @@ flow is now verified end to end by a headless live test.
   within half a second before a flow starts - a single accidental press
   mid-fight does nothing but draw one gray hint line ("Press Y again to
   repair"). The default repair key moves from R to **Y**.
-- **Headless end-to-end test** (`headless/`, 139 checks, runs in CI on
-  every push): the flow engine was split behind two seams (`GamePort` for
+- **Headless end-to-end test** (`headless/`, 178 checks in 13 scenarios, runs in
+  CI on every push): the flow engine was split behind two seams (`GamePort` for
   every state read, `HelperLink` for every exe command), making `NativeFlow`
   itself Minecraft-free - so the test drives the REAL engine, the exact
   class that ships in the jar, against `SimGame`, a faithful simulator of
@@ -28,7 +28,10 @@ flow is now verified end to end by a headless live test.
   hover-drift bug as a permanent regression (wrong coordinates now PROVEN to
   mean a hard abort with nothing pressed), corrupted typing caught by the
   read-back, a mid-flow helper death recovered through the exe, the
-  dead-player catastrophic path, and the brain's gating. Every scenario
+  dead-player catastrophic path, the brain's gating, and three audit
+  regressions: a staging slot that fills mid-flow (pickup), an armor slot
+  that fills again before the restore, and a success-looking chat line
+  that arrives before the command was sent. Every scenario
   asserts the click-safety invariant: no digit is ever pressed while any
   slot other than the target armor slot is hovered, and nothing outside the
   armor slot and the staging slot ever moves.
@@ -54,6 +57,31 @@ flow is now verified end to end by a headless live test.
 - `McPort` initially read the armor slots with an inverted index convention
   (helmet verified against the boots slot) - caught by the new headless
   test before it ever shipped.
+- **Engineering audit (2026-12)**, every fix regression-tested:
+  - the heartbeat PING and a running flow shared the helper pipe without
+    synchronization - a PING landing mid-flow could consume the flow's
+    response (or vice versa) and fail a healthy flow; every
+    command+response pair is now serialized under a protocol lock;
+  - the "armor only ever swaps with an EMPTY staging slot" invariant was
+    checked only at planning time - a pickup between planning and the
+    digit press made vanilla relocate the displaced item (the sword jump,
+    resurrected by timing). Both sides of the exchange are now re-verified
+    at press time (exe mode) / click time (packet mode), aborting with
+    nothing pressed and nothing displaced;
+  - a success-looking chat line that arrived before the command was sent
+    could confirm a repair the server never performed; the reply queue is
+    cleared right before Enter;
+  - a mid-flow helper death could hit the 3 s restart throttle and demand
+    manual action although a retry 3 s later would succeed; the flow now
+    waits out the throttle and retries once;
+  - the stale protocol-v3 copy of the helper source (`src/main/c/`) is
+    removed - `native/ArmorRepairHelper.c` is the single authoritative
+    source (CI, docs and the build already used only that one);
+  - documentation: the LWJGL keycode-mapping mechanism is corrected in the
+    helper source header, WinKeys, HELPER_PROTOCOL.md and this log's
+    engineering facts (the keycode comes from the virtual key, not the
+    lParam scancode - verified against the shipped LWJGL 2.9.4 sources);
+    the release notes template said the default key was R.
 
 ## [4.0.0] - unreleased
 

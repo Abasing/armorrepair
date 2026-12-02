@@ -64,11 +64,15 @@ first hover and restored (`MREST`) on every exit path.
 
 ## Key message details that matter
 
-- The `WM_KEYDOWN`/`WM_KEYUP` lParam must carry the key's **scancode**
-  (bits 16-23) and extended flag (bit 24) - LWJGL2 maps the posted virtual
-  key back to an LWJGL keycode through the scancode; without it the key
-  arrives as keycode 0. The helper derives it with
-  `MapVirtualKey(vk, MAPVK_VK_TO_VSC_EX)`.
+- The `WM_KEYDOWN`/`WM_KEYUP` lParam carries the key's **scancode**
+  (bits 16-23) and extended flag (bit 24), derived with
+  `MapVirtualKey(vk, MAPVK_VK_TO_VSC_EX)`. LWJGL2 maps the posted key back
+  to an LWJGL keycode from the VIRTUAL KEY (wParam) -
+  `WindowsKeycodes.mapVirtualKeyToLWJGLCode` (verified against the shipped
+  sources) - while the scancode feeds the L/R disambiguation and keeps the
+  message identical to physical input. The lParam state bits (30/31) must
+  be correct or LWJGL's per-VK down/up dedup filter eats the event; the
+  helper sets them properly (down: 0/0, up: 1/1).
 - Posted keys work WITHOUT the Minecraft window having focus (PostMessage
   delivers to the window queue); the `SendInput` cursor move lands inside
   the Minecraft window because the mod computes the target from the window

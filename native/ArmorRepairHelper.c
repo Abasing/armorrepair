@@ -310,10 +310,13 @@ static BOOL restoreCursor(long x, long y) {
 #define LINEBUF 8192
 
 /**
- * lParam for a key message with a proper scancode. LWJGL2's window procedure
- * reads the scancode (bits 16-23) plus the extended flag (bit 24) to map the
- * virtual key to the LWJGL keycode - without a valid scancode the posted key
- * would arrive with keycode 0.
+ * lParam for a key message with a proper scancode. LWJGL2 maps the posted
+ * VIRTUAL KEY (wParam) to the LWJGL keycode through
+ * WindowsKeycodes.mapVirtualKeyToLWJGLCode - the scancode itself is only
+ * used to disambiguate L/R shift and the extended flag (WindowsKeyboard.
+ * translateExtended). A correct scancode still matters so the posted key
+ * is indistinguishable from physical input at every level, and for the
+ * down/up dedup filter the lParam state bits (30/31) are what count.
  */
 static LPARAM keyLParam(unsigned long vk, int up) {
     unsigned long scan = vkToScan(vk);

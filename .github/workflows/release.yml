@@ -300,7 +300,7 @@ jobs:
             echo "- \`ArmorRepair-$V.jar\` - the mod jar for Forge 1.8.9 clients (drop into \`.minecraft/mods\`, Java 8+)."
             echo "- \`ArmorRepair-$V-sources.jar\` - the sources jar."
             echo
-            echo "The ArmorRepairHelper exe is bundled inside the jar and unpacked at runtime - no separate download. Press the repair keybind (default R) to repair the most damaged armor piece; \`/armorrepair status\` shows the state, \`/armorrepair test\` runs a narrated self-test."
+            echo "The ArmorRepairHelper exe is bundled inside the jar and unpacked at runtime - no separate download. Press the repair keybind (default Y, twice - double-press safety) to repair the most damaged armor piece; \`/armorrepair status\` shows the state, \`/armorrepair test\` runs a narrated self-test."
           } > notes.md
           echo "--- notes.md (first 40 lines):"
           head -40 notes.md

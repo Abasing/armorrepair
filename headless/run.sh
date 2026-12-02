@@ -29,6 +29,15 @@ if [ ! -f "$CLASSES/net/zaminmc/armorrepair/helper/NativeFlow.class" ]; then
     exit 2
 fi
 
+# staleness guard: run.sh does NOT rebuild the engine, so fail loudly when a
+# source file is newer than the compiled classes (otherwise the test would
+# silently verify stale code)
+NEWEST_SRC=$(find src/main/java -name '*.java' -newer "$CLASSES/net/zaminmc/armorrepair/helper/NativeFlow.class" -print -quit 2>/dev/null || true)
+if [ -n "$NEWEST_SRC" ]; then
+    echo "build/classes/main is STALE: $NEWEST_SRC is newer - run 'gradle build' first" >&2
+    exit 2
+fi
+
 OUT=build/headless-classes
 rm -rf "$OUT"
 mkdir -p "$OUT/stubs"

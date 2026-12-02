@@ -9,12 +9,14 @@ import org.lwjgl.input.Keyboard;
  * {@code KeyBinding.getKeyCode()} returns in 1.8.9) to the Windows virtual
  * key codes the ArmorRepairHelper exe posts.
  *
- * The helper posts WM_KEYDOWN with the scancode derived via
- * {@code MapVirtualKey(vk)}; LWJGL2's window procedure then translates the
- * scancode back to the LWJGL keycode, so a mapped key survives the round
- * trip and reaches the vanilla client as if the physical key had been
- * pressed (verified against the shipped LWJGL 2.9.4 WindowsDisplay /
- * WindowsKeycodes sources).
+ * LWJGL2 maps a posted WM_KEYDOWN back to an LWJGL keycode from the VIRTUAL
+ * KEY (wParam) - WindowsKeycodes.mapVirtualKeyToLWJGLCode is a pure VK->KEY
+ * switch (verified against the shipped LWJGL 2.9.4 WindowsDisplay /
+ * WindowsKeycodes / WindowsKeyboard sources); the lParam scancode the helper
+ * derives with MapVirtualKeyW only feeds the L/R disambiguation and keeps
+ * the message identical to physical input. A mapped key therefore survives
+ * the round trip and reaches the vanilla client as if the physical key had
+ * been pressed.
  *
  * Mouse-bound keybinds have a negative keyCode ({@code -100 - button}) and
  * cannot be mapped - {@link #map(int)} returns -1 for them.

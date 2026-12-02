@@ -82,11 +82,29 @@ regions are 18x18 (`isPointInRegion` allows x/y in `[pos-1, pos+17]`).
 ## LWJGL 2.9.4 input internals (verified against the shipped sources)
 
 - Posted `WM_KEYDOWN`/`WM_KEYUP`/`WM_CHAR` messages DO arrive as normal
-  Keyboard events: `WindowsDisplay.doHandleMessage` handles them and
-  forwards to the Keyboard queue. **The lParam must carry the scancode**
-  (bits 16-23) and extended flag (bit 24) - LWJGL maps the key back to an
-  LWJGL keycode through `MapVirtualKey`'s scancode. Without it the key
-  arrives with keycode 0.
+  Keyboard events: the native `lwjglWindowProc` forwards every message to
+  `WindowsDisplay.doHandleMessage`, which routes `WM_KEYDOWN`/`WM_KEYUP`
+  through `WindowsKeyboard.handleKey` and `WM_CHAR` through
+  `WindowsKeyboard.handleChar`.
+- **The LWJGL keycode comes from the VIRTUAL KEY (wParam), not the
+  scancode**: `handleKey` calls `WindowsKeycodes.mapVirtualKeyToLWJGLCode(virt_key)`,
+  a pure VK->KEY switch (verified in the shipped WindowsKeycodes source).
+  The lParam scancode is used ONLY by `translateExtended` to disambiguate
+  L/R shift (scan 0x36) and the extended flag for L/R ctrl/alt - and the
+  helper derives correct scancodes anyway (`MapVirtualKeyW(vk,
+  MAPVK_VK_TO_VSC_EX)`), so the posted key matches physical input on both
+  levels. (An earlier version of this log claimed the keycode was
+  scancode-derived and that a zero scancode would arrive as keycode 0 -
+  wrong, corrected after reading the actual WindowsKeyboard source.)
+- **LWJGL filters duplicate down/up events per VK**
+  (`virt_key_down_buffer`): a WM_KEYDOWN whose VK is already marked down
+  is dropped, and vice versa. The helper always posts a balanced
+  down+up pair with the proper bit30/bit31 state bits, so nothing is
+  filtered away.
+- `TranslateMessage` in LWJGL's native message loop turns a posted
+  WM_KEYDOWN into a WM_CHAR for keys that map to characters - Enter
+  arrives as ONE combined Keyboard event (keycode 28 AND char '\r'),
+  which is what GuiChat sends on.
 - **Posted `WM_MOUSEMOVE` proved NOT to move the GUI cursor in the live
   3.0.0 test** (`GuiContainer.theSlot` kept reporting the slot under the
   player's REAL cursor while the posted target sat elsewhere). Whatever
@@ -103,6 +121,57 @@ regions are 18x18 (`isPointInRegion` allows x/y in `[pos-1, pos+17]`).
   in `drawScreen` via `isMouseOverSlot` - it is the ground truth for "what
   slot would a number key swap right now". The flow polls it (reflection,
   SRG name first) and treats it as the hover verifier.
+
+## The three input layers (what each one is, verified)
+
+These are NOT interchangeable; the mod deliberately spans all three
+without ever replacing the third:
+
+1. **OS input** (`SendInput`, helper MHOVER): a real event inserted into
+   the Windows input stream - indistinguishable from hardware at the
+   OS/window-message level. Used ONLY for cursor positioning, because
+   Minecraft reads its mouse position from the real cursor state.
+2. **Window messages** (`PostMessageW`, helper MKEY/MCHAR): messages
+   delivered straight into the Minecraft window's queue - processed by
+   LWJGL2's WndProc exactly like messages Windows generates for a
+   physical key, but delivered without focus and without crossing the
+   input stream. Used ONLY for keyboard events, where LWJGL2 treats
+   posted and physical input identically (verified above).
+3. **Minecraft networking** (the vanilla client): the mod NEVER builds a
+   gameplay packet. Every C16/C0D/C09/C01 and every mode-2
+   C0EPacketClickWindow is produced by unmodified vanilla code paths
+   (`Minecraft.runTick`, `GuiContainer.checkHotbarKeys`,
+   `EntityPlayerSP.closeScreen`, `GuiChat.keyTyped`,
+   `PlayerControllerMP.windowClick`) that the helper's input merely
+   triggers - transaction ids included.
+
+The only mod-side packet-producing path left is the legacy `packet`
+fallback mode (config `inputMode=packet`), and even that goes through
+the vanilla controller calls.
+
+## DPI and the SendInput coordinate space (analyzed, not live-tested)
+
+- Minecraft 1.8.9 (javaw.exe 8, LWJGL2) does not declare DPI awareness:
+  Windows DPI-virtualizes its coordinates. The helper MATCHES that state
+  (it calls `SetProcessDPIAware()` only when the MC process reports
+  awareness), so `WINRECT` (`GetClientRect`/`ClientToScreen`) and the
+  game's `Display.getWidth()` live in the same virtualized space and the
+  GUI-scale math is consistent.
+- `GetSystemMetrics(SM_*VIRTUALSCREEN)` in a DPI-unaware helper returns
+  virtualized metrics, while `SendInput` interprets absolute coordinates
+  over the PHYSICAL desktop (input is not virtualized). For a single
+  uniform scale factor the two scalings cancel exactly
+  (`target_v * physical / virtual == target_v * scale`), so the cursor
+  lands on the right pixel; at most one pixel of rounding differs. The
+  same self-correction is why input libraries normalize against
+  physical metrics with `(w-1)` divisors.
+- **Mixed-DPI multi-monitor setups are the residual risk**: the
+  virtualization base can differ between the monitor the metrics were
+  taken for and the one the cursor lands on. The hover verification is
+  the safety net - a cursor that lands wrong never verifies, the flow
+  hard-aborts with nothing pressed (see the drift postmortem). Until
+  this is proven on real hardware, treat mixed-DPI multi-monitor as
+  UNVERIFIED, not as broken.
 
 ## Postmortem: the 3.0.0 exe-flow failure (live SkyPVP log)
 
