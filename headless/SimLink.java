@@ -83,7 +83,7 @@ final class SimLink implements HelperLink {
     }
 
     @Override
-    public void hover(int screenX, int screenY) throws Failure {
+    public int[] hover(int screenX, int screenY) throws Failure {
         gate();
         commandCount++;
         sent.add("hover " + screenX + " " + screenY + (hoverDriftX != 0 || hoverDriftY != 0
@@ -99,14 +99,26 @@ final class SimLink implements HelperLink {
         }
         game.cursorX = screenX + hoverDriftX;
         game.cursorY = screenY + hoverDriftY;
+        // the real helper answers "OK <ax> <ay> <px> <py>" (the post-move
+        // GetCursorPos/GetPhysicalCursorPos readback) and refuses the move
+        // when the cursor did not arrive (ERR MOVE); the simulator's cursor
+        // always lands exactly where it was sent, drift included
+        return new int[]{game.cursorX, game.cursorY, game.cursorX, game.cursorY};
     }
 
     @Override
     public int[] winRect() throws Failure {
         gate();
         commandCount++;
-        if (winRectOverride != null) return winRectOverride.clone();
-        return new int[]{SimGame.WIN_X, SimGame.WIN_Y, SimGame.WIN_W, SimGame.WIN_H, 0};
+        if (winRectOverride != null) {
+            // the fault injection carries 5 fields; pad the virtual-desktop
+            // fields (protocol 4.1.0) so the shape matches the real helper
+            int[] o = winRectOverride;
+            return new int[]{o[0], o[1], o[2], o[3], o[4],
+                    SimGame.DESK_X, SimGame.DESK_Y, SimGame.DESK_W, SimGame.DESK_H};
+        }
+        return new int[]{SimGame.WIN_X, SimGame.WIN_Y, SimGame.WIN_W, SimGame.WIN_H, 0,
+                SimGame.DESK_X, SimGame.DESK_Y, SimGame.DESK_W, SimGame.DESK_H};
     }
 
     @Override

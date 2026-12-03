@@ -363,9 +363,11 @@ public final class NativeFlow implements Runnable {
             // resized between attempts (the live 3.0.0 log showed exactly
             // that, one slot-sized drift per attempt)
             int[] target = hoverTarget(containerSlot);
-            link.hover(target[0], target[1]);
+            int[] arrived = link.hover(target[0], target[1]);
             log("debug", "hover target screen " + target[0] + "," + target[1]
-                    + " (armor slot " + containerSlot + ")");
+                    + " (armor slot " + containerSlot + "), cursor readback "
+                    + arrived[0] + "," + arrived[1] + " (physical "
+                    + arrived[2] + "," + arrived[3] + ")");
             try {
                 long attemptDeadline = System.currentTimeMillis() + 200;
                 while (System.currentTimeMillis() < attemptDeadline) {

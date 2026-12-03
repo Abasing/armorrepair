@@ -34,9 +34,9 @@ public final class BridgeLink implements HelperLink {
     }
 
     @Override
-    public void hover(int screenX, int screenY) throws Failure {
+    public int[] hover(int screenX, int screenY) throws Failure {
         try {
-            HelperBridge.hover(screenX, screenY);
+            return HelperBridge.hover(screenX, screenY);
         } catch (HelperBridge.HelperException e) {
             throw new Failure(e.getMessage(), e);
         }

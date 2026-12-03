@@ -42,12 +42,22 @@ public interface HelperLink {
     /**
      * Move the cursor onto a slot with a REAL input event (SendInput
      * absolute move); the coordinates are SCREEN coordinates.
+     *
+     * @return the helper's post-move cursor readback
+     *         {@code {actualX, actualY, physicalX, physicalY}} - the helper
+     *         itself verifies the arrival (v4.1.0) and answers
+     *         {@code ERR MOVE} when the physical cursor did not reach the
+     *         requested point, which surfaces as a {@link Failure}
+     * @since helper 4.1.0
      */
-    void hover(int screenX, int screenY) throws Failure;
+    int[] hover(int screenX, int screenY) throws Failure;
 
     /**
-     * @return {x, y, w, h, minimized} of the Minecraft window's client area
-     *         (x/y are its SCREEN position).
+     * @return {x, y, w, h, minimized, vx, vy, vw, vh} of the Minecraft
+     *         window's client area (x/y are its SCREEN position; vx/vy/vw/vh
+     *         are the virtual desktop metrics in the same awareness space,
+     *         all -1 when the helper predates protocol 4.1.0).
+     * @since helper 4.1.0 for the virtual-desktop fields
      */
     int[] winRect() throws Failure;
 

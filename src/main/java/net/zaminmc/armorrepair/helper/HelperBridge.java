@@ -59,6 +59,9 @@ public final class HelperBridge {
     private static volatile boolean stopRequested;
     private static String exePath;
     private static String version = "?";
+    /** Raw DPI fields from the HELLO handshake ("pA=1 hA=1 wA=0 matched=1")
+     *  or "legacy" for a pre-4.1.0 helper - verbatim for the diagnostics. */
+    private static volatile String dpiStatus = "legacy";
     private static long lastRestartAttempt;
     private static long startedAt;
     private static final Object START_LOCK = new Object();
@@ -81,6 +84,11 @@ public final class HelperBridge {
 
     public static String getVersion() {
         return version;
+    }
+
+    /** The verbatim HELLO DPI diagnostic (pA/hA/wA/matched) or "legacy". */
+    public static String getDpiStatus() {
+        return dpiStatus;
     }
 
     public static long getStartedAt() {
@@ -125,11 +133,23 @@ public final class HelperBridge {
                 }
                 // HELLO ran under the protocol lock already (rawCommand), so
                 // the fresh process cannot have stale responses queued
-                version = hello.length() > 3 ? hello.substring(3).trim() : "?";
+                String body = hello.length() > 3 ? hello.substring(3).trim() : "";
+                // v4.1.0: "4.1.0 pA=1 hA=1 wA=0 matched=1" - version is the
+                // first token, the rest is the verbatim DPI diagnostic
+                String[] tokens = body.split("\\s+");
+                version = tokens.length > 0 ? tokens[0] : "?";
+                StringBuilder dpi = new StringBuilder();
+                for (int i = 1; i < tokens.length; i++) {
+                    if (tokens[i].contains("=")) {
+                        if (dpi.length() > 0) dpi.append(' ');
+                        dpi.append(tokens[i]);
+                    }
+                }
+                dpiStatus = dpi.length() > 0 ? dpi.toString() : "legacy";
                 alive = true;
                 ArmorRepair.LOGGER.info("[helper] started " + exe.getFileName()
                         + " (version " + version + ", " + getPidOf(process)
-                        + ", jvm pid " + getJvmPid() + ")");
+                        + ", jvm pid " + getJvmPid() + ", dpi " + dpiStatus + ")");
                 if (heartbeat == null) {
                     heartbeat = new Thread(new Heartbeat(), "ArmorRepair-HelperPing");
                     heartbeat.setDaemon(true);
@@ -305,7 +325,11 @@ public final class HelperBridge {
                 && w > 0 && w <= 65535 && h > 0 && h <= 65535;
     }
 
-    /** @return {x, y, w, h, minimized} of the MC window client area. */
+    /**
+     * @return {x, y, w, h, minimized, vx, vy, vw, vh} of the MC window
+     *         client area; the virtual-desktop fields are -1 when the
+     *         helper predates protocol 4.1.0.
+     */
     public static int[] winRect() throws HelperException {
         String r = rawCommand("WINRECT", CMD_TIMEOUT_MS);
         if (r == null) {
@@ -319,7 +343,11 @@ public final class HelperBridge {
             rect = new int[]{
                     Integer.parseInt(parts[0]), Integer.parseInt(parts[1]),
                     Integer.parseInt(parts[2]), Integer.parseInt(parts[3]),
-                    Integer.parseInt(parts[4])};
+                    Integer.parseInt(parts[4]),
+                    parts.length > 5 ? Integer.parseInt(parts[5]) : -1,
+                    parts.length > 6 ? Integer.parseInt(parts[6]) : -1,
+                    parts.length > 7 ? Integer.parseInt(parts[7]) : -1,
+                    parts.length > 8 ? Integer.parseInt(parts[8]) : -1};
         } catch (Exception e) {
             throw new HelperException("bad WINRECT reply: " + r);
         }
@@ -332,12 +360,59 @@ public final class HelperBridge {
 
     /**
      * Move the cursor onto a slot with a REAL input event (helper protocol
-     * v4: SendInput absolute move). The coordinates are SCREEN coordinates -
-     * the caller computes them from the window rect (client origin + GUI
-     * point scaled by client-pixels-per-GUI-pixel).
+     * v4: SendInput absolute move; v4.1.0: the helper verifies the arrival
+     * with a GetCursorPos/GetPhysicalCursorPos readback and refuses the
+     * move when the physical cursor did not reach the requested point).
+     * The coordinates are SCREEN coordinates - the caller computes them
+     * from the window rect (client origin + GUI point scaled by
+     * client-pixels-per-GUI-pixel).
+     *
+     * @return {actualX, actualY, physicalX, physicalY} as read back
      */
-    public static void hover(int screenX, int screenY) throws HelperException {
-        command("MHOVER " + screenX + " " + screenY);
+    public static int[] hover(int screenX, int screenY) throws HelperException {
+        String r = rawCommand("MHOVER " + screenX + " " + screenY, CMD_TIMEOUT_MS);
+        if (r == null) {
+            alive = false;
+            throw new HelperException("helper did not answer MHOVER");
+        }
+        if (r.startsWith("ERR MOVE")) {
+            // "ERR MOVE <requestedX> <requestedY> <actualX> <actualY>" -
+            // Windows moved the cursor somewhere else than the requested
+            // screen point; report BOTH points so the failure layer
+            // (normalization / virtualization / desktop layout) is
+            // attributable from the log
+            int[] p = parseLineNumbers(r, 4);
+            if (p != null) {
+                throw new HelperException("the cursor did not reach the target: requested "
+                        + p[0] + "," + p[1] + ", Windows reports " + p[2] + "," + p[3]
+                        + " (delta " + (p[2] - p[0]) + "," + (p[3] - p[1]) + ")"
+                        + " - refused by the helper's post-move readback");
+            }
+            throw new HelperException("helper refused 'MHOVER " + screenX + " " + screenY
+                    + "': " + r);
+        }
+        if (!r.startsWith("OK")) {
+            throw new HelperException("helper refused 'MHOVER " + screenX + " " + screenY
+                    + "': " + r);
+        }
+        int[] p = parseLineNumbers(r, 4);
+        return p != null ? p : new int[]{-1, -1, -1, -1};
+    }
+
+    /** Parse the first {@code count} integers after the reply verb. */
+    private static int[] parseLineNumbers(String reply, int count) {
+        try {
+            int sp = reply.indexOf(' ');
+            if (sp < 0) return null;
+            String[] parts = reply.substring(sp + 1).trim().split("\\s+");
+            int[] out = new int[count];
+            for (int i = 0; i < count; i++) {
+                out[i] = i < parts.length ? Integer.parseInt(parts[i]) : -1;
+            }
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** Save the player's cursor position (once per repair flow). */
