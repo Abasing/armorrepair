@@ -90,6 +90,15 @@ typedef void *HWND;
 #define WM_KEYUP       257u
 #define WM_CHAR        258u
 
+/* the geometry types/constants the shared winRect layer needs (mirrors
+ * winuser.h so the REAL readWindowRect/rectSane code compiles unchanged) */
+typedef struct { long left, top, right, bottom; } RECT;
+typedef struct { long x, y; } POINT;
+#define SM_XVIRTUALSCREEN  76
+#define SM_YVIRTUALSCREEN  77
+#define SM_CXVIRTUALSCREEN 78
+#define SM_CYVIRTUALSCREEN 79
+
 static const char *HELPER_VERSION_S = "4.0.0-mock";
 static HWND g_hwnd = (HWND) 0x1234;
 static DWORD g_parentPid = 4242;
@@ -112,9 +121,40 @@ static BOOL postMsg(UINT msg, WPARAM wp, LPARAM lp) {
 }
 static BOOL hwndValid(void) { return g_hwnd != NULL; }
 static BOOL findWindow(DWORD pid) { (void) pid; g_hwnd = (HWND) 0x1234; return TRUE; }
-static BOOL winRect(int *x, int *y, int *w, int *h, int *mini) {
-    if (!hwndValid()) return FALSE;
-    *x = 100; *y = 50; *w = 854; *h = 480; *mini = 0; return TRUE;
+
+/* Geometry mocks so the REAL winRect/readWindowRect/rectSane code (shared
+ * section below) runs in the protocol tests: a 854x480 client rect whose
+ * origin maps to screen (100,50) - the exact numbers the old hardcoded
+ * winRect stub returned, now produced by the real conversion path.
+ * ClientToScreen additionally trips the test when it is handed anything
+ * but the freshly-read client origin: GetClientRect always reports
+ * left/top (0,0), so any other pt content reaching a Win32 call is stack
+ * garbage - exactly the uninitialized-POINT bug behind the live
+ * "WINRECT: ERR RECT -1091305472 <y> 1920 1137" failures (4.2.0-13). */
+static BOOL GetClientRect(HWND h, RECT *rc) {
+    (void) h;
+    rc->left = 0; rc->top = 0; rc->right = 854; rc->bottom = 480;
+    return TRUE;
+}
+static BOOL ClientToScreen(HWND h, POINT *pt) {
+    (void) h;
+    if (pt->x != 0 || pt->y != 0) {
+        fprintf(stderr, "CLIENTTOSCREEN uninitialized pt %ld %ld\n",
+                pt->x, pt->y);
+    }
+    pt->x += 100;
+    pt->y += 50;
+    return TRUE;
+}
+static BOOL IsIconic(HWND h) { (void) h; return FALSE; }
+static int GetSystemMetrics(int index) {
+    switch (index) {
+        case SM_XVIRTUALSCREEN:  return 0;
+        case SM_YVIRTUALSCREEN:  return 0;
+        case SM_CXVIRTUALSCREEN: return 1920;
+        case SM_CYVIRTUALSCREEN: return 1080;
+        default: return 0;
+    }
 }
 static unsigned long vkToScan(unsigned long vk) {
     return vk >= 0x25u && vk <= 0x28u ? 0xE047u + (vk - 0x25u) : /* arrows "extended" */
@@ -218,51 +258,6 @@ static BOOL findWindow(DWORD pid) {
 }
 
 /**
- * A client rect a real window can produce: the client origin sits on (or a
- * little around) the virtual desktop and the size fits inside it.
- * GetClientRect/ClientToScreen on a stale or recycled HWND - one that still
- * passes IsWindow - can report coordinates no window ever had (the live
- * 4.1.0 run showed a client origin of -1141505040 that drifted per query
- * while the same HWND still delivered keys), so the read is sanity-checked
- * before it may drive a cursor move.
- */
-static BOOL rectSane(long x, long y, long w, long h) {
-    long vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    long vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    long vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    long vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (vw <= 0 || vh <= 0) return FALSE;
-    if (w <= 0 || h <= 0 || w > vw || h > vh) return FALSE;
-    return x >= vx - 128 && y >= vy - 128
-            && x <= vx + vw && y <= vy + vh;
-}
-
-/** One GetClientRect + ClientToScreen read of the cached window. */
-static BOOL readWindowRect(int *x, int *y, int *w, int *h, int *mini) {
-    POINT pt;
-    RECT rc;
-    if (!GetClientRect(g_hwnd, &rc) || !ClientToScreen(g_hwnd, &pt)) return FALSE;
-    *x = pt.x;
-    *y = pt.y;
-    *w = rc.right - rc.left;
-    *h = rc.bottom - rc.top;
-    if (*w <= 0 || *h <= 0) return FALSE;
-    *mini = IsIconic(g_hwnd) ? 1 : 0;
-    return TRUE;
-}
-
-static BOOL winRect(int *x, int *y, int *w, int *h, int *mini) {
-    /* the cached window is tried first; an implausible rect (stale/recycled
-     * HWND or a DPI-desynced read) re-discovers the window once and retries,
-     * mirroring how postMsg retries its PostMessage */
-    if (hwndValid() && readWindowRect(x, y, w, h, mini)
-            && rectSane(*x, *y, *w, *h)) return TRUE;
-    if (!findWindow(g_parentPid)) return FALSE;
-    if (!readWindowRect(x, y, w, h, mini)) return FALSE;
-    return rectSane(*x, *y, *w, *h);
-}
-
-/**
  * Post one message into the Minecraft window's queue. If the cached window
  * died (recreated by a fullscreen toggle), it is re-discovered once and the
  * post retried.
@@ -339,6 +334,62 @@ static BOOL restoreCursor(long x, long y) {
 /* ------------------------------------------------------------ shared layer */
 
 #define LINEBUF 8192
+
+/**
+ * A client rect a real window can produce: the client origin sits on (or a
+ * little around) the virtual desktop and the size fits inside it. The live
+ * 4.1.0 and 4.2.0-13 runs showed client origins like -1141505040 /
+ * -1091305472 that drifted per query while the same HWND still delivered
+ * keys - the root cause was readWindowRect handing an uninitialized POINT
+ * to ClientToScreen (fixed below), and this check stays as the last line
+ * of defense: a stale/recycled HWND or a DPI-desynced read must never
+ * drive a cursor move.
+ */
+static BOOL rectSane(long x, long y, long w, long h) {
+    long vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    long vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    long vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    long vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) return FALSE;
+    if (w <= 0 || h <= 0 || w > vw || h > vh) return FALSE;
+    return x >= vx - 128 && y >= vy - 128
+            && x <= vx + vw && y <= vy + vh;
+}
+
+/** One GetClientRect + ClientToScreen read of the cached window. */
+static BOOL readWindowRect(int *x, int *y, int *w, int *h, int *mini) {
+    POINT pt;
+    RECT rc;
+    if (!GetClientRect(g_hwnd, &rc)) return FALSE;
+    /* ClientToScreen transforms the point SUPPLIED in pt - it does not
+     * write the client origin into it. pt is therefore initialized with
+     * the client rect's top-left (GetClientRect always reports (0,0)
+     * there) so the call converts the client origin. Feeding it
+     * uninitialized turned stack garbage into client origins like
+     * -1091305472 next to a perfectly valid 1920x1137 client size - the
+     * live 4.2.0-13 "WINRECT: ERR RECT" failures. */
+    pt.x = rc.left;
+    pt.y = rc.top;
+    if (!ClientToScreen(g_hwnd, &pt)) return FALSE;
+    *x = pt.x;
+    *y = pt.y;
+    *w = rc.right - rc.left;
+    *h = rc.bottom - rc.top;
+    if (*w <= 0 || *h <= 0) return FALSE;
+    *mini = IsIconic(g_hwnd) ? 1 : 0;
+    return TRUE;
+}
+
+static BOOL winRect(int *x, int *y, int *w, int *h, int *mini) {
+    /* the cached window is tried first; an implausible rect (stale/recycled
+     * HWND or a DPI-desynced read) re-discovers the window once and retries,
+     * mirroring how postMsg retries its PostMessage */
+    if (hwndValid() && readWindowRect(x, y, w, h, mini)
+            && rectSane(*x, *y, *w, *h)) return TRUE;
+    if (!findWindow(g_parentPid)) return FALSE;
+    if (!readWindowRect(x, y, w, h, mini)) return FALSE;
+    return rectSane(*x, *y, *w, *h);
+}
 
 /**
  * lParam for a key message with a proper scancode. LWJGL2 maps the posted

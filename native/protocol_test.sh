@@ -76,5 +76,32 @@ OUT2=$(printf 'MHOVER -5 100\nMHOVER 5000 100\nQUIT\n' | ./helper_mock 2>/dev/nu
 OUT3=$(printf 'MKEY\nQUIT\n' | ./helper_mock 2>/dev/null)
 [ "$(echo "$OUT3" | sed -n 1p)" = "ERR ARGS" ] && echo "ok   MKEY without vk" || { echo "FAIL MKEY parse"; fail=1; }
 
+# WINRECT geometry regression (the live 4.2.0-13 bug): the mock build now
+# runs the REAL winRect/readWindowRect/rectSane path against a geometry
+# mock (a 854x480 client rect mapping to screen (100,50)), so two
+# back-to-back reads must agree exactly - and the mock ClientToScreen must
+# never log an uninitialized point. GetClientRect always reports left/top
+# (0,0), so any other pt content reaching the Win32 call is stack garbage,
+# exactly what produced "WINRECT: ERR RECT -1091305472 <y> 1920 1137" on
+# live 4.2.0-13 (y drifted by 46 per attempt while the size stayed valid).
+ERRW=$(mktemp)
+OUTW=$(printf 'WINRECT\nWINRECT\nQUIT\n' | ./helper_mock 2>"$ERRW")
+for i in 1 2; do
+    if [ "$(echo "$OUTW" | sed -n "${i}p")" = "OK 100 50 854 480 0" ]; then
+        echo "ok   winrect read $i: OK 100 50 854 480 0 (real conversion path)"
+    else
+        echo "FAIL winrect read $i: expected [OK 100 50 854 480 0] got [$(echo "$OUTW" | sed -n "${i}p")]"
+        fail=1
+    fi
+done
+if grep -q "CLIENTTOSCREEN uninitialized pt" "$ERRW"; then
+    echo "FAIL winrect: ClientToScreen received an uninitialized POINT (4.2.0-13 bug reintroduced)"
+    fail=1
+else
+    echo "ok   winrect: ClientToScreen got the initialized client origin"
+fi
+rm -f "$OUTW" 2>/dev/null
+rm -f "$ERRW"
+
 rm -f "$OUT" "$ERR"
 if [ "$fail" = 0 ]; then echo "== protocol test PASSED =="; else echo "== protocol test FAILED =="; exit 1; fi

@@ -33,6 +33,16 @@ mocked Win32 call):
 
 ## Version history
 
+- fix (build 14, protocol still 4.0.0) - `readWindowRect` handed an
+  uninitialized `POINT` to `ClientToScreen`, which transforms the point it
+  is GIVEN instead of writing the client origin into it: live 4.2.0-13
+  produced "WINRECT: ERR RECT -1091305472 <y> 1920 1137" (y drifted by 46
+  per attempt, size stayed valid) and the same signature explains the
+  misattributed 4.1.0 "stale HWND" origin of -1141505040. `rectSane`
+  refused every garbage read (nothing was ever moved); the `POINT` is now
+  initialized with the client rect's top-left, and the mock build runs the
+  REAL winRect/readWindowRect/rectSane path with a geometry layer that
+  trips the test if an uninitialized point reaches ClientToScreen again.
 - 4.0.0 - MHOVER moves the cursor with SendInput (absolute, virtual desktop,
   SCREEN coordinates) instead of posting WM_MOUSEMOVE: the live 3.0.0 test
   proved posted mouse moves never reached LWJGL's mouse position, so the

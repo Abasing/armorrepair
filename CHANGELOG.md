@@ -51,6 +51,33 @@ gone - and with it the entire WM_CHAR surface the 2026-12 audit pinned.
   (caught with NOTHING reaching the server) and a mid-flow command change
   (never confirmed; the flow aborts unconfirmed and rolls back).
 
+### Fixed
+
+- **The live "WINRECT: ERR RECT -1091305472 <y> 1920 1137" repair failures**
+  (4.2.0-13, and the same signature as the misattributed 4.1.0 run): the
+  helper's `readWindowRect` handed an **uninitialized `POINT`** to
+  `ClientToScreen` - a Win32 call that *transforms the point it is given*,
+  it does not write the client origin into it. Every geometry read
+  therefore converted stack garbage into the window's client origin
+  (garbage X constant per call site, Y drifting per attempt) next to a
+  perfectly valid client size from `GetClientRect` (1920x1137). Nothing
+  was ever moved or mis-clicked: `rectSane` in the helper and
+  `rectPlausible` in the mod refused every such read, the flow aborted
+  before the swap, and the corrupted numbers went to the log verbatim -
+  the safety net did exactly what it was built for, while the source of
+  the garbage sat one line above it. The `POINT` is now initialized with
+  the client rect's top-left (always (0,0)) before the conversion; the
+  rebuilt exe ships in both `native/` and the jar resources.
+- **The protocol regression test now exercises the real geometry path.**
+  The mock build used to hardcode the `winRect` stub (100 50 854 480 0),
+  so every Linux test passed while the real `readWindowRect` was broken on
+  Windows. `rectSane`/`readWindowRect`/`winRect` moved to the shared
+  section and the mock supplies a geometry layer (an 854x480 client rect
+  mapping to screen (100,50) - the same numbers the stub returned). The
+  mock `ClientToScreen` fails the test if it is handed anything but the
+  freshly-read client origin: `GetClientRect` always reports left/top
+  (0,0), so any other `pt` content reaching a Win32 call is stack garbage.
+
 ## [4.1.0] - unreleased
 
 The mod becomes a pure coordinator, the exe does everything, and the whole
