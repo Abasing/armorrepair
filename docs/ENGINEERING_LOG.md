@@ -204,29 +204,74 @@ The only mod-side packet-producing path left is the legacy `packet`
 fallback mode (config `inputMode=packet`), and even that goes through
 the vanilla controller calls.
 
-## DPI and the SendInput coordinate space (analyzed, not live-tested)
+## DPI and the SendInput coordinate space (helper 4.1.0)
 
-- Minecraft 1.8.9 (javaw.exe 8, LWJGL2) does not declare DPI awareness:
-  Windows DPI-virtualizes its coordinates. The helper MATCHES that state
-  (it calls `SetProcessDPIAware()` only when the MC process reports
-  awareness), so `WINRECT` (`GetClientRect`/`ClientToScreen`) and the
-  game's `Display.getWidth()` live in the same virtualized space and the
-  GUI-scale math is consistent.
+- Minecraft 1.8.9 (javaw.exe 8, LWJGL2) does not declare DPI awareness
+  itself; a launcher, a mod or a manifest can. Windows then lies
+  DIFFERENTLY per awareness: unaware processes see virtualized
+  coordinates, system-aware processes see physical primary-monitor
+  coordinates, per-monitor-aware processes see physical everywhere. The
+  helper must live in EXACTLY the pixel space the Minecraft WINDOW does.
+  Helper 4.0.0 matched any non-zero parent awareness with
+  `SetProcessDPIAware()` and reported a match just because a setter ran -
+  but `SetProcessDPIAware()` only ever sets SYSTEM awareness, so a
+  per-monitor parent silently degraded. Helper 4.1.0 selects by the
+  window's EFFECTIVE awareness when queryable, applies the API that can
+  express it, verifies by READBACK (HELLO carries pA/hA/wA/matched) and
+  scopes coordinate operations in the window's own context when the
+  contexts differ (see HELPER_PROTOCOL.md).
 - `GetSystemMetrics(SM_*VIRTUALSCREEN)` in a DPI-unaware helper returns
   virtualized metrics, while `SendInput` interprets absolute coordinates
   over the PHYSICAL desktop (input is not virtualized). For a single
   uniform scale factor the two scalings cancel exactly
   (`target_v * physical / virtual == target_v * scale`), so the cursor
-  lands on the right pixel; at most one pixel of rounding differs. The
-  same self-correction is why input libraries normalize against
-  physical metrics with `(w-1)` divisors.
+  lands on the right pixel; at most one pixel of rounding differs - which
+  is exactly the 1 px slack the 4.1.0 MHOVER readback allows.
 - **Mixed-DPI multi-monitor setups are the residual risk**: the
   virtualization base can differ between the monitor the metrics were
-  taken for and the one the cursor lands on. The hover verification is
-  the safety net - a cursor that lands wrong never verifies, the flow
-  hard-aborts with nothing pressed (see the drift postmortem). Until
-  this is proven on real hardware, treat mixed-DPI multi-monitor as
-  UNVERIFIED, not as broken.
+  taken for and the one the cursor lands on. The hover verification and
+  the new post-move cursor readback are the safety nets - a cursor that
+  lands wrong never verifies, the flow hard-aborts with nothing pressed
+  (see the drift postmortem). Until this is proven on real hardware,
+  treat mixed-DPI multi-monitor as UNVERIFIED, not as broken.
+
+## Postmortem: the 4.2.0-14 hover failure (the potion-effect GUI shift)
+
+THE root cause of the months-long "cursor moves but no slot is hovered"
+live failures, found 2026-12-03 by pixel-measuring the user's own
+screenshot against the decompiled vanilla sources:
+
+- **The bug**: `McPort.slotGuiPoint()` re-derived the container origin
+  with `guiLeft = (width - 176) / 2`. But 1.8.9's `GuiInventory` extends
+  `InventoryEffectRenderer`, whose `initGui` re-anchors the WHOLE
+  container while ANY potion effect is active:
+  `this.guiLeft = 160 + (this.width - this.xSize - 200) / 2` (the effect
+  list is drawn at `guiLeft - 124`, so the container shifts RIGHT to make
+  room). With Strength II running, every aim landed exactly 60 GUI px
+  (120 real px at GUI scale 2) LEFT of the real helmet slot - on the
+  vanilla "Strength II" potion panel, where no slot is ever hovered.
+- **The live evidence** (framebuffer 1920x1137, GUI scale 2): the armor
+  column's slot outlines measured at x 918..956 (helmet center 938,433 -
+  matching guiLeft 452 to +/-2 px), the mod's aim at (816,434), and the
+  cursor visibly sitting on the vanilla potion panel whose rect
+  (guiLeft-124 .. guiLeft+16, guiTop .. +32 GUI) measured 656..936 x
+  402..466 - the annotated cursor is inside it. The log said "the game
+  shows no slot as hovered" (once "slot 6") and the verified hover
+  correctly refused to press - the safety chain worked perfectly, the
+  TARGET was wrong.
+- **Why it resisted "change the GUI scale" advice**: the shift is
+  proportional to the scale (160 - 200/2 = 60 GUI px at every scale), so
+  no scale removes it. It also explains the intermittency across sessions:
+  it only reproduces WITH an active effect (regen/strength from a fight or
+  a splash).
+- **The fix**: read `GuiContainer.guiLeft/guiTop`
+  (`field_147003_i`/`field_147009_r`) from the LIVE screen instance -
+  correct for effects, creative, resizes and any other layout by
+  construction. The headless simulator models the shift independently
+  (`SimGame.guiLeft` mirrors `InventoryEffectRenderer`), and the suite
+  proves both directions: the fixed pipeline completes a repair with the
+  effect active, and the OLD centering must fail SAFELY (no digit, no
+  swap, cursor restored).
 
 ## Postmortem: the 3.0.0 exe-flow failure (live SkyPVP log)
 

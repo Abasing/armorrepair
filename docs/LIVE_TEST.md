@@ -96,6 +96,37 @@ FAIL / aqua info).
   same slots, held slot unchanged (compare with the "before" screenshot).
 - No screen is left open.
 
+## 4b. The cursor-only diagnostic (v4.3.0): /armorrepair diagnose
+
+Before running the full repair test on a machine where the hover fails,
+run `/armorrepair diagnose` while standing in the world (no chest open,
+nothing in hand). It opens the inventory with a real key press, moves the
+REAL Windows cursor to the helmet slot through the repair flow's exact
+pipeline, reads the game's own hovered-slot state, and closes everything -
+WITHOUT pressing a digit, swapping an item or sending any command.
+
+A PASS prints "Minecraft recognizes the helmet slot as hovered" and means
+the coordinate chain is correct on that machine (GUI scale and potion
+state included). A FAIL prints which layer disagreed; the log carries the
+full chain under `[AR-DIAG]` (INFO level, no debug toggle needed):
+
+- `chain mc=... screen=... windowId=... slot=5 expected=... guiScale=...
+  guiW/H=... scaledW/H=... displayW/H=... mouseX/mouseYBottomUp=...
+  guiLeft/guiTop=... slotPoint=...` - the Minecraft side, measured, with
+  the LIVE container origin (potion-effect shift included);
+- `winRect=... desk=...` - the Windows side (client rect + virtual
+  desktop, read in the window's own DPI context);
+- `computed target=...` - the pipeline output;
+- `hover moved: cursorReadback=... cursorPhysical=...` - where Windows
+  actually put the cursor;
+- `verify slot=5 hovered=... settledMs=... result=PASS/FAIL` - the game's
+  own answer.
+
+Collect the log lines the same way as section 5 below (the pattern
+`ArmorRepair|AR-TEST|AR-DIAG|...`). Running diagnose at GUI scale 1, 2 and
+AUTO (and with/without an active potion effect) is the fastest way to
+characterize a machine's coordinate behavior - it moves nothing.
+
 ## 5. Evidence to capture
 
 The simulator cannot produce any of this - that is the point.
@@ -136,7 +167,7 @@ The simulator cannot produce any of this - that is the point.
 | --- | --- | --- |
 | TEST FAILED - helper unavailable: ... | the helper exe could not be started (missing, blocked) | check `config\armorrepair\ArmorRepairHelper.exe`, antivirus quarantine, `/armorrepair restart` |
 | TEST FAILED - helper exe is unavailable ... re-equip it manually | the helper failed mid-flow AND the rollback restart failed (rare) | the chat note says where the armor is - this is the documented manual-action path |
-| TEST FAILED - ... could not aim | the hover verification refused the position (window moved, scaling mismatch, mixed-DPI multi-monitor) | retest with the window at its launch position; if it persists, record the monitor/scaling setup - that is exactly the mixed-DPI data point the audit flags |
+| TEST FAILED - ... could not aim | the hover verification refused the position | run `/armorrepair diagnose` FIRST - the `[AR-DIAG]` lines name the disagreeing layer. Known fixed root causes: the 4.2.0-14 potion-effect GUI shift (fixed by reading the live `guiLeft`, 4.3.0) and the uninitialized POINT in the helper's WINRECT (fixed 4.2.0-14 build). If diagnose FAILs with "the cursor reached the target but Minecraft maps it onto no slot", record GUI scale + display scaling + a screenshot - that is live coordinate data |
 | TEST FAILED - helper refused 'MHOVER <garbage>': ERR SEND / implausible WINRECT reply / computed a hover target outside the Minecraft window | the window rect read was garbage - root-caused in build 14 to the helper's own uninitialized POINT handed to ClientToScreen (builds 9/13 live: origins -1141504368/-1091305472 drifting per query while keys still worked); the layers refuse it and the full geometry is in the message | build 14 fixes the source of the garbage and re-discovers the window automatically - retest with the latest build; if the message repeats, attach the log (the geometry numbers identify the machine) and run from a freshly launched game |
 | TEST FAILED - the macro key press did not send the command | the macro press never resulted in a send (the key was rebound to a mouse button, another mod consumed it, or a screen swallowed it) | check the repair-macro binding under Options > Controls > Armor Repair (a keyboard key), stand still with no screen open, retest; if persistent, attach the debug log - the chain is modeled and source-verified, so a live failure here is new information |
 | TEST FAILED - no server reply | the server's reply line matched neither the success nor the failure patterns | copy the server's exact reply line into `successPattern` (or `failurePatterns`) in `config\armorrepair.cfg`, `/armorrepair reload`, retest |
@@ -154,3 +185,26 @@ headless suite models (`WinPump` + `SimGame`), now executed by the real
 `lwjgl64.dll` pump, the real message queue and the real helper exe on a
 real desktop. Record the version line from `/armorrepair status` with the
 evidence.
+
+## 8. Explicitly unverified configurations (do not claim these work)
+
+The headless simulator and the mock protocol tests cannot produce real
+Windows cursor behavior - a green suite is NOT live proof. What remains
+explicitly UNVERIFIED until someone runs it on real hardware:
+
+- mixed-DPI multi-monitor setups (different scaling per monitor), and
+  Windows display scaling levels other than 100% (125%, 150%) - the
+  DPI-awareness matching is verified by readback in the helper, but the
+  end-to-end cursor landing has only been exercised live at the reporter's
+  configuration;
+- a per-monitor-DPI-aware Minecraft JVM (the live reporter's JVM reported
+  a non-zero awareness; how the launcher set it is launcher-dependent);
+- negative virtual-desktop origins (the math is unit-tested via DIAGNORM,
+  but no live machine with a left/above primary monitor has run the flow);
+- fullscreen-exclusive vs borderless vs windowed differences beyond what
+  the live reporter used;
+- GUI scales other than the ones the reporter used - run
+  `/armorrepair diagnose` at each scale; it moves nothing.
+
+Anything documented as PASS must come from a real live session with the
+log + screenshots per section 5.

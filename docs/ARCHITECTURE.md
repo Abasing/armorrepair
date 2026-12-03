@@ -129,16 +129,46 @@ Every exit path funnels through `cleanupQuietly()`: guard down, cursor
 restored (`MREST`), and any screen the flow has open closed through the
 exe (the mod-side close only runs when the helper is dead).
 
+### /armorrepair diagnose - the cursor-only diagnostic (v4.3.0)
+
+`DiagnoseFlow` runs on the SAME single native executor (it can never
+interleave with a repair flow) and executes the repair flow's exact
+coordinate pipeline against the helmet slot (container slot 5): real
+inventory key open, live-geometry aim, real cursor move with readback,
+`GuiContainer.theSlot` poll, verdict - then cursor restore and a real
+key close. It has NO digit-press code path at all (the only keys it sends
+are the inventory open/close), nothing is swapped, no command is sent,
+and the flow guard/cleanup/cancellation discipline is reused so no input
+guard is ever left active. Every step logs under `[AR-DIAG]` at INFO
+level: the computed target, the helper's cursor readback (actual +
+physical), the full Minecraft-side snapshot (mc version, screen class,
+window id, requested slot, expected item, gui scale, GuiScreen dims,
+ScaledResolution dims, LWJGL display dims, LWJGL mouse position, live
+guiLeft/guiTop, slot center) and which layer disagreed on failure (the
+helper moved the cursor elsewhere / the target maps to no slot / LWJGL
+sees the right point but theSlot names another slot). The repair flow
+itself logs the same records per hover attempt - INFO during
+`/armorrepair test` and for every verify failure, debug otherwise.
+
 ### The verified hover (the core safety property)
 
 The digit key swaps THE HOVERED slot. Therefore nothing may be pressed
 unless the game itself confirms the intended slot as hovered:
 
-1. compute the target from the LIVE open screen: `Slot.xDisplayPosition` +
-   the exact `guiLeft = (width - 176) / 2` arithmetic `GuiContainer.initGui`
-   uses (never a hardcoded layout), converted to screen pixels with the
-   helper's window rect;
-2. `MHOVER x y` - a real `SendInput` cursor move;
+1. compute the target from the LIVE open screen: `Slot.xDisplayPosition`
+   + the container's OWN `guiLeft`/`guiTop` fields, read reflectively
+   from the screen instance (`field_147003_i`/`field_147009_r`) - NEVER
+   re-derived from `(width - 176) / 2`, because 1.8.9's
+   `InventoryEffectRenderer` re-anchors the whole container to
+   `160 + (width - xSize - 200) / 2` while ANY potion effect is active
+   (the 4.2.0-14 postmortem in ENGINEERING_LOG.md); converted to screen
+   pixels with the helper's window rect (shared
+   `NativeFlow.computeHoverTarget` - the diagnose flow uses the same
+   math);
+2. `MHOVER x y` - a real `SendInput` cursor move; the helper now VERIFIES
+   its own arrival by reading the cursor back (`GetCursorPos` +
+   `GetPhysicalCursorPos`) and refuses the move (`ERR MOVE`) when the
+   physical cursor did not reach the requested point;
 3. poll `GuiContainer.theSlot` until its `slotNumber` equals the armor slot;
    up to two attempts within the budget, then **hard abort** - "nothing was
    pressed, nothing was moved";

@@ -120,6 +120,7 @@ be mis-typed or duplicated.
 | `safety [on\|off]` | toggle the double-press requirement (default on, persisted) |
 | `on` / `off` | enable/disable the keybind and `/armorrepair repair` |
 | `test` | one narrated diagnostic flow with a PASS/FAIL verdict (a server permission denial counts as PASS - it proves the chain works) |
+| `diagnose` | cursor-only diagnostic: moves the REAL Windows cursor to the helmet slot and reports the whole coordinate chain in the log under `[AR-DIAG]` - NEVER presses a digit, swaps an item or sends a command (nothing can be repaired or moved) |
 | `reload` | re-read `config/armorrepair.cfg` |
 | `restart` | restart the helper exe |
 

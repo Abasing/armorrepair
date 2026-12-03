@@ -51,3 +51,24 @@ mocked Win32 call):
   a flow. Unused commands dropped (MCLICK, MKEYDOWN, MKEYUP).
 - 3.0.0 - original protocol: HELLO/PING/WINRECT/MHOVER(PostMessage, client
   coords)/MCLICK/MKEY/MKEYDOWN/MKEYUP/MCHAR/SLEEP/QUIT.
+
+## v4.1.0 test hooks (mock build only)
+
+`protocol_test.sh` drives the shared logic through two mock-only commands
+and environment knobs:
+
+- `DIAGDPI <parent> <window> [readback]` - runs the real `dpiPlan()`
+  decision and prints `PLAN target=... verifiable=... readback=...
+  matched=...`;
+- `DIAGNORM <sx> <sy>` - runs the real `normalizeAbsolute()` SendInput
+  math (`N <nx> <ny>`, `ERR RANGE` off-desktop);
+- `AR_MOCK_DESK="vx vy vw vh"` - the virtual desktop metrics (negative
+  origins for multi-monitor tests);
+- `AR_MOCK_ORIGIN="x y"` / `AR_MOCK_RECT="x y w h"` - the client origin /
+  client rect the mock GetClientRect+ClientToScreen produce (invalid
+  geometry tests);
+- `AR_MOCK_MISS="dx dy"` - the modeled cursor lands offset, which must
+  surface as `ERR MOVE` with both points.
+
+The real build exposes none of these; it verifies itself at runtime via
+the HELLO DPI fields and the MHOVER readback.

@@ -1,4 +1,11 @@
-# Helper protocol (v4)
+# Helper protocol (v4 / 4.1.0)
+
+Helper build 4.1.0 verifies its own DPI awareness by readback and its own
+cursor moves by reading the cursor back. The protocol gained diagnostic
+fields (HELLO), virtual-desktop metrics (WINRECT) and a cursor-arrival
+readback (MHOVER); the Java parser accepts both the new and the legacy
+forms, so a mod build always works with the helper build bundled in the
+same jar.
 
 The ArmorRepairHelper exe speaks one command per line on stdin, one
 response line on stdout. The Java side (`HelperBridge`) sends, the exe
@@ -9,10 +16,10 @@ never reused.
 
 | command | response | semantics |
 | --- | --- | --- |
-| `HELLO` | `OK <version> [dpi]` | handshake; caches the Minecraft window (pid + `LWJGL` window class) and matches the MC process' DPI awareness. `ERR NOPID` / `ERR NOWINDOW` on failure. |
+| `HELLO` | `OK <version> pA=<n> hA=<n> wA=<n> matched=<0\|1>` | handshake; caches the Minecraft window (pid + `LWJGL` window class). The DPI fields are the parent JVM's awareness, the helper's READBACK value and the window's effective awareness (all `0` unaware / `1` system / `2` per-monitor / `-1` query unsupported on this Windows build). `matched=1` only when the readback equals the target awareness - a called-but-ignored setter is NEVER a match. `ERR NOPID` / `ERR NOWINDOW` on failure. |
 | `PING` | `PONG` | heartbeat (the bridge pings every 5 s) |
-| `WINRECT` | `OK <x> <y> <w> <h> <mini>` | the Minecraft window's client rect: `x,y` = client origin in SCREEN coordinates, `w,h` = client size, `mini` = 1 when minimized |
-| `MHOVER <x> <y>` | `OK` | move the cursor to SCREEN coordinates `(x,y)` with `SendInput(MOUSEEVENTF_ABSOLUTE \| MOUSEEVENTF_MOVE \| MOUSEEVENTF_VIRTUALDESK)` - a REAL input event through the Windows input stack. Refuses coordinates outside the virtual desktop (`ERR SEND`). |
+| `WINRECT` | `OK <x> <y> <w> <h> <mini> <vx> <vy> <vw> <vh>` | the Minecraft window's client rect: `x,y` = client origin in SCREEN coordinates, `w,h` = client size, `mini` = 1 when minimized, `vx/vy/vw/vh` = the virtual desktop metrics in the SAME awareness space (all `-1` when the helper predates 4.1.0). The read runs in the window's own DPI context when it differs from the helper's process default. |
+| `MHOVER <x> <y>` | `OK <ax> <ay> <px> <py>` / `ERR MOVE <x> <y> <ax> <ay>` | move the cursor to SCREEN coordinates `(x,y)` with `SendInput(MOUSEEVENTF_ABSOLUTE \| MOUSEEVENTF_MOVE \| MOUSEEVENTF_VIRTUALDESK)` - a REAL input event through the Windows input stack. Refuses coordinates outside the virtual desktop (`ERR SEND`). v4.1.0: after the move the cursor is READ BACK (`GetCursorPos` + `GetPhysicalCursorPos`); `OK` carries actual + physical position, `ERR MOVE` carries the requested and the actual point when the cursor did not arrive (1 px slack covers normalization rounding). |
 | `MSAVE` | `OK` | save the current cursor position (once per repair flow) |
 | `MREST` | `OK` | restore the saved cursor position (`ERR NOSAVE` when nothing was saved) |
 | `MKEY <vk> [holdMs]` | `OK` | tap a Windows virtual key: `WM_KEYDOWN` + hold (default 18 ms) + `WM_KEYUP`, posted to the Minecraft window with a proper scancode lParam |
@@ -21,8 +28,43 @@ never reused.
 | `QUIT` | `OK` then exit 0 | graceful shutdown |
 
 Errors: `ERR ARGS` (malformed), `ERR VK` (invalid virtual key), `ERR SEND`
-(post/move failed), `ERR UNKNOWN` (unknown command), `ERR NOWINDOW` /
-`ERR NOPID` / `ERR CURSOR` / `ERR NOSAVE`.
+(post/move failed or off-desktop), `ERR MOVE` (submitted but the cursor
+did not reach the requested point), `ERR UNKNOWN` (unknown command),
+`ERR NOWINDOW` / `ERR NOPID` / `ERR CURSOR` / `ERR NOSAVE`.
+
+## DPI awareness (v4.1.0)
+
+The 4.0.0 helper treated `PROCESS_SYSTEM_DPI_AWARE` and
+`PROCESS_PER_MONITOR_DPI_AWARE` identically: it called
+`SetProcessDPIAware()` for any non-zero parent value and claimed a match
+just because a setter was called. `SetProcessDPIAware()` only ever sets
+SYSTEM awareness (MSDN), so a per-monitor parent silently degraded to
+system awareness while the helper reported success.
+
+4.1.0 instead:
+
+1. queries the parent JVM's awareness (`GetProcessDpiAwareness`, shcore,
+   Win8.1+; `GetProcessDPIAware` fallback, Vista+);
+2. picks the target: the MC window's EFFECTIVE awareness when the Win10
+   window query exists (`GetWindowDpiAwarenessContext` +
+   `GetAwarenessFromDpiAwarenessContext`), else the parent process value;
+3. requests it with the API that can express it:
+   `SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE)` for 2,
+   `SetProcessDPIAware()` for 1, nothing for 0;
+4. READS THE AWARENESS BACK and reports `matched=1` only when the readback
+   equals the target (a pre-Win8.1 per-monitor downgrade to system
+   awareness therefore reports itself honestly);
+5. when the window's effective awareness differs from the helper's process
+   awareness, scopes EVERY coordinate operation (WINRECT reads, MHOVER
+   move + readback, MSAVE/MREST) in
+   `SetThreadDpiAwarenessContext(window context)`, restored immediately
+   after - the documented way to interact with a window whose awareness
+   differs from the calling thread. The scope is explicit and the previous
+   context is always restored.
+
+Everything is resolved dynamically, so the helper still runs on Win7
+(no shcore, no window contexts). Windows 10 22H2 is the reference platform;
+Win7 is "must not break", not "verified".
 
 ## Coordinate systems (memorize these)
 
@@ -92,5 +134,15 @@ first hover and restored (`MREST`) on every exit path.
 
 `native/protocol_test.sh` builds the mock (`-DHELPER_MOCK`, every Win32
 call logged to stderr) and asserts every response line, the mocked input
-calls, and the refusal paths (off-desktop moves, bad args, bad VKs). It
-runs in CI on every pull request and every develop push.
+calls, and the refusal paths (off-desktop moves, bad args, bad VKs). Since
+4.1.0 the shared `normalizeAbsolute()` math and the pure `dpiPlan()`
+decision are unit-tested through the mock-only commands `DIAGNORM` /
+`DIAGDPI` (11 DPI cases: all three awareness values, window precedence,
+unknown-parent fallback, setter-called-but-readback-differs must never
+report a match) plus env-knobbed runs (`AR_MOCK_DESK` for negative virtual
+desktops, `AR_MOCK_ORIGIN`/`AR_MOCK_RECT` for window geometry incl.
+invalid rects, `AR_MOCK_MISS` for a cursor that fails to arrive -> the
+`ERR MOVE` path, `AR_MOCK_MISS="1 0"` for the 1 px rounding slack). It
+runs in CI on every pull request and every develop push. The mock build
+still trips the test when anything but the freshly-read client origin
+reaches `ClientToScreen` (the 4.2.0-13 uninitialized-POINT regression).

@@ -3,6 +3,78 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.3.0] - unreleased
+
+THE hover-failure root cause is fixed: the aim now anchors on the LIVE
+container layout instead of a re-derived one, the helper verifies its own
+DPI awareness and its own cursor arrivals, and a cursor-only diagnostic
+command exists.
+
+### Fixed
+
+- **The armor-slot aim missed by exactly 60 GUI px whenever a potion
+  effect was active** (the live 4.2.0-14 "no slot as hovered" failure,
+  months old): vanilla 1.8.9 `GuiInventory` extends
+  `InventoryEffectRenderer`, whose `initGui` re-anchors the whole
+  container to `160 + (width - xSize - 200) / 2` while ANY potion effect
+  is active (the effect list is drawn at `guiLeft - 124`). The aim used to
+  re-derive `(width - 176) / 2`, so with Strength II running the cursor
+  landed on the vanilla "Strength II" potion panel, 120 real px left of
+  the helmet slot at GUI scale 2 - confirmed by pixel-measuring the live
+  screenshot (helmet center measured (938,433), aim computed (816,434)).
+  The aim now reads `GuiContainer.guiLeft/guiTop` from the LIVE screen
+  instance (correct for effects, creative, resizes and any other layout by
+  construction). The shift is proportional to GUI scale, which is why
+  changing the scale never fixed it. The verified-hover safety chain
+  worked exactly as designed all along - it refused to press while the
+  target was wrong; nothing was ever moved by this bug.
+- The helper helper-version string is now meaningful at runtime (4.1.0;
+  4.0.0 kept reporting the same string across several native fixes).
+
+### Added
+
+- **`/armorrepair diagnose`** - the cursor-only diagnostic: opens the
+  inventory with a real key press, aims the REAL Windows cursor at the
+  helmet slot through the repair flow's exact pipeline and reports every
+  coordinate layer in the log under `[AR-DIAG]` - and NEVER presses a
+  digit, swaps an item, sends a command or changes the selection. A PASS
+  explicitly means "Minecraft recognizes container slot 5 as hovered"; a
+  FAIL names the layer that disagreed (Windows moved the cursor elsewhere
+  / the target maps to no slot / LWJGL sees the right point but the game
+  names another slot).
+- **`[AR-DIAG]` coordinate tracing** for every hover attempt of a repair
+  flow: computed target, helper cursor readback (actual + physical), the
+  full Minecraft-side snapshot (mc version, screen class, window id,
+  requested slot, expected item, GUI scale, GuiScreen dims,
+  ScaledResolution dims, LWJGL display dims, LWJGL mouse, LIVE
+  guiLeft/guiTop, slot center) and the verify verdict with settling time.
+  INFO during `/armorrepair test` and for every verify failure; debug
+  otherwise - normal gameplay stays clean.
+- **Helper protocol 4.1.0** (Java parser + tests updated together):
+  `HELLO` carries the DPI diagnostic `pA/hA/wA/matched`, `WINRECT`
+  appends the virtual-desktop metrics, `MHOVER` returns the post-move
+  cursor readback or `ERR MOVE` with both points.
+- Native regression tests for the DPI decision (`DIAGDPI`: all three
+  awareness values, window-context precedence, unknown-parent fallback,
+  setter-called-but-readback-differs must never report a match), the
+  SendInput normalization math (`DIAGNORM`: corners, center, negative
+  virtual-desktop origins, off-desktop refusals), invalid window
+  geometry, the 1 px rounding slack and the cursor-miss refusal; headless
+  regression #17 pins the diagnose flow's safety contract (297 checks).
+
+### Changed
+
+- **Helper DPI-awareness handling rewritten** (4.0.0 treated system and
+  per-monitor awareness identically and claimed a match just because a
+  setter was called): the target is the MC window's EFFECTIVE awareness
+  (Win10 window query) else the parent process value; the request uses
+  the API that can express it (`SetProcessDpiAwareness(2)` via shcore for
+  per-monitor); the result is verified by READBACK and reported in HELLO;
+  when the window's context differs from the helper's process default,
+  every coordinate operation runs scoped in the window's context and
+  restores it immediately. All APIs are resolved dynamically (usable back
+  to Win7); unverifiable setups are reported, never claimed as matched.
+
 ## [4.2.0] - unreleased
 
 The repair command is sent with ONE real key press. The whole
