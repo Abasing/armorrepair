@@ -1,16 +1,18 @@
 package net.zaminmc.armorrepair.helper;
 
 /**
- * Click/typing safety for the exe repair flow (v4.0.0, config key
+ * Click/key safety for the exe repair flow (v4.0.0, config key
  * {@code guardInput}).
  *
- * While a native flow has one of ITS screens open ({@link GuardedScreens}),
+ * While a native flow has ITS inventory screen open ({@link GuardedScreens}),
  * the player's own keys and clicks on that screen are swallowed - an
  * accidental click or a stray key can never drop or relocate items mid-flow.
- * The flow's own input is let through: before the helper posts a key or
- * types a character, the flow "announces" it here, and the guarded screen
- * consumes exactly that announcement when the input arrives (a short
- * validity window keeps a stale announcement from opening a hole).
+ * The flow's own input is let through: before the helper posts a key, the
+ * flow "announces" it here, and the guarded screen consumes exactly that
+ * announcement when the input arrives (a short validity window keeps a
+ * stale announcement from opening a hole). Since v4.2.0 the command is
+ * sent with one macro key press while NO screen is open - no screen, no
+ * guard needed, and the typed-character machinery is gone.
  *
  * Announcing instead of filtering by content is what makes it safe: a digit
  * key posted by the helper and the same digit pressed by the player are
@@ -43,8 +45,6 @@ public final class InputGuard {
         synchronized (LOCK) {
             active = true;
             expectedKey = -1;
-            expectedText = null;
-            textPos = 0;
             sentCommand = null;
         }
     }
@@ -54,12 +54,10 @@ public final class InputGuard {
         synchronized (LOCK) {
             active = false;
             expectedKey = -1;
-            expectedText = null;
-            textPos = 0;
         }
     }
 
-    // ---- single expected key (hotbar digits, Enter) -----------------------
+    // ---- single expected key (the hotbar digit over the armor slot) ------
 
     private static int expectedKey = -1;        // LWJGL keycode
     private static long expectedKeyDeadline;
@@ -81,39 +79,6 @@ public final class InputGuard {
             boolean ok = active && expectedKey == lwjglKey && now() < expectedKeyDeadline;
             if (expectedKey == lwjglKey) expectedKey = -1;
             return ok;
-        }
-    }
-
-    // ---- expected character run (the command typed into chat) -------------
-
-    private static char[] expectedText;         // consumed left to right
-    private static int textPos;
-    private static long textDeadline;
-
-    /** Announce the exact text the flow is about to type (WM_CHAR run). */
-    public static void expectText(String text) {
-        synchronized (LOCK) {
-            expectedText = text == null ? null : text.toCharArray();
-            textPos = 0;
-            textDeadline = now() + EXPECT_WINDOW_MS + 200; // one WM_CHAR per char
-        }
-    }
-
-    /**
-     * True when this typed character is the next expected one (left to
-     * right); false for anything else. The run never wraps.
-     */
-    public static boolean consumeChar(char c) {
-        synchronized (LOCK) {
-            if (!active || expectedText == null || textPos >= expectedText.length
-                    || now() >= textDeadline) {
-                return false;
-            }
-            if (expectedText[textPos] != c) {
-                return false;
-            }
-            textPos++;
-            return true;
         }
     }
 

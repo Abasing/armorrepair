@@ -43,24 +43,6 @@ public final class BridgeLink implements HelperLink {
     }
 
     @Override
-    public void type(String text) throws Failure {
-        try {
-            HelperBridge.type(text);
-        } catch (HelperBridge.HelperException e) {
-            throw new Failure(e.getMessage(), e);
-        }
-    }
-
-    @Override
-    public void pressEnter() throws Failure {
-        try {
-            HelperBridge.pressEnter();
-        } catch (HelperBridge.HelperException e) {
-            throw new Failure(e.getMessage(), e);
-        }
-    }
-
-    @Override
     public int[] winRect() throws Failure {
         try {
             return HelperBridge.winRect();

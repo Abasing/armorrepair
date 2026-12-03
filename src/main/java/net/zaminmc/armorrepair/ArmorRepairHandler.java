@@ -244,12 +244,12 @@ public class ArmorRepairHandler {
         if (!ArmorRepairConfig.guardInput || !InputGuard.isActive()) return;
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.thePlayer == null) return;
+        // v4.2.0: the flow opens only the inventory (the macro key press
+        // sends the command with no screen up) - only the inventory twin
+        // is ever swapped in.
         if (event.gui instanceof GuiInventory
                 && !(event.gui instanceof GuardedScreens.GuardedInventory)) {
             event.gui = new GuardedScreens.GuardedInventory(mc.thePlayer);
-        } else if (event.gui instanceof GuiChat
-                && !(event.gui instanceof GuardedScreens.GuardedChat)) {
-            event.gui = new GuardedScreens.GuardedChat();
         }
     }
 

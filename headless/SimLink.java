@@ -9,21 +9,18 @@ import java.util.List;
  * to the {@link SimGame} through the {@link WinPump} with the same OS-level
  * semantics the real exe has (a key press is a WM_KEYDOWN/WM_KEYUP pair
  * posted into the window's message queue and pumped through the LWJGL
- * loop - TranslateMessage included; typed text is a run of WM_CHAR
- * messages, exactly the real MCHAR; a hover is a SendInput move that
+ * loop - TranslateMessage included; a hover is a SendInput move that
  * relocates the cursor), and is recorded for the assertions.
+ * Since v4.2.0 the flow only ever PRESSES keys (the macro key sends the
+ * command) - typing is gone from the seam. The exe protocol keeps MCHAR
+ * and {@link WinPump} still models it (the pinned duplicate-character
+ * verdict lives in the pump-level assertions of HeadlessTest).
  *
  * Fault injection knobs (all default off):
  *   - hoverDriftX/Y: every hover lands offset by this many pixels - the v3
  *     coordinate-drift regression
  *   - failAfterCommands: the link starts throwing like a dead helper after
  *     N commands (the mid-flow helper-death rollback path)
- *   - dropFirstTypedChar: the first typed character is lost (the read-back
- *     must catch it and NOTHING may reach the server)
- *   - typeAsKeyedCharRun: type each character as WM_KEYDOWN + WM_CHAR
- *     instead of WM_CHAR only - the REJECTED input design, which
- *     TranslateMessage demonstrably doubles (the read-back must catch it
- *     and NOTHING may reach the server)
  */
 final class SimLink implements HelperLink {
 
@@ -34,10 +31,6 @@ final class SimLink implements HelperLink {
     int hoverDriftX = 0, hoverDriftY = 0;
     /** 0 = never fail; otherwise throw Failure once this many commands ran. */
     int failAfterCommands = 0;
-    /** Drop the first typed character (fault injection). */
-    boolean dropFirstTypedChar = false;
-    /** Type as WM_KEYDOWN+WM_CHAR per character - the REJECTED design. */
-    boolean typeAsKeyedCharRun = false;
     /** When set, WINRECT reports these numbers instead of the healthy
      * geometry (fault injection: the live 4.1.0 garbage-rect run). */
     int[] winRectOverride = null;
@@ -106,32 +99,6 @@ final class SimLink implements HelperLink {
         }
         game.cursorX = screenX + hoverDriftX;
         game.cursorY = screenY + hoverDriftY;
-    }
-
-    @Override
-    public void type(String text) throws Failure {
-        gate();
-        commandCount++;
-        sent.add("type \"" + text + "\"" + (dropFirstTypedChar ? " (first char dropped)" : "")
-                + (typeAsKeyedCharRun ? " (as WM_KEYDOWN+WM_CHAR - the rejected design)" : ""));
-        String t = text;
-        if (dropFirstTypedChar && t.length() > 0) {
-            t = t.substring(1);
-            dropFirstTypedChar = false;   // one-shot
-        }
-        if (typeAsKeyedCharRun) {
-            pump.postKeyedCharRun(t);   // fault injection: doubles every char
-        } else {
-            pump.postCharRun(t);        // MCHAR: one WM_CHAR per character
-        }
-    }
-
-    @Override
-    public void pressEnter() throws Failure {
-        gate();
-        commandCount++;
-        sent.add("enter");
-        pump.postKey(0x0D);   // VK_RETURN
     }
 
     @Override

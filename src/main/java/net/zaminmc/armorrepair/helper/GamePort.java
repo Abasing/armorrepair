@@ -57,12 +57,6 @@ public interface GamePort {
      */
     int[] slotGuiPoint(int containerSlot);
 
-    /**
-     * The live text of the chat input field (guarded chat or vanilla chat),
-     * or null when no chat is open / the field is unreadable.
-     */
-    String chatFieldText();
-
     /** Windows VK of a hotbar slot's keybind, or -1 when mouse-bound. */
     int hotbarKeyVk(int slot);
 
@@ -74,9 +68,6 @@ public interface GamePort {
 
     /** LWJGL keycode of the inventory keybind. */
     int inventoryKeyLwjgl();
-
-    /** Windows VK of the chat keybind (open the chat box). */
-    int chatKeyVk();
 
     /**
      * Windows VK of the repair MACRO keybind (v4.2.0: the one key press

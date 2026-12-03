@@ -43,13 +43,16 @@ import net.zaminmc.armorrepair.RepairBrain;
  *   5. inventory key -> the vanilla GuiContainer close path (C0D
  *                      CloseWindow through EntityPlayerSP.closeScreen)
  *   6. digit key     -> vanilla hotbar select + C09 HeldItemChange
- *   7. chat key      -> the vanilla runTick T-key path opens the chat box
- *   8. WM_CHAR text  -> vanilla GuiChat types the repair command; the field
- *                      is READ BACK and must match exactly before Enter
- *   9. Enter         -> vanilla sends C01 ChatMessage
- *  10. repair confirmed by the server's chat reply or durability sync
- *  11. steps 1-5 again -> the piece is swapped back onto the armor slot
- *  12. final digit   -> selects the splash potion of healing (if one is in
+ *   7. macro key     -> v4.2.0: ONE real key press on the mod's repair-macro
+ *                       keybind (default TAB); the handler's client-tick
+ *                       drain sends the configured command exactly like a
+ *                       chat Enter would (GuiScreen.sendChatMessage mirror,
+ *                       C01 ChatMessage) - no chat screen is ever opened,
+ *                       no text field exists, no WM_CHAR is typed; the send
+ *                       is verified through the MacroSend marker
+ *   8. repair confirmed by the server's chat reply or durability sync
+ *   9. steps 1-5 again -> the piece is swapped back onto the armor slot
+ *  10. final digit   -> selects the splash potion of healing (if one is in
  *                      the hotbar) or the previously held slot; the player's
  *                      cursor is restored to where it was
  *
@@ -73,14 +76,11 @@ public final class NativeFlow implements Runnable {
     private static final long ACTION_WAIT_MS = 450;
     /** Total budget for aiming + verifying the hover before a hard abort. */
     private static final long HOVER_VERIFY_MS = 450;
-    /** Budget for the typed command to appear in the chat input field. */
-    private static final long TYPE_VERIFY_MS = 450;
+    /** Budget for the macro key press to send the command (the handler's
+     *  client-tick drain runs within a tick of the press). */
+    private static final long MACRO_VERIFY_MS = 450;
     private static final long POLL_MS = 5;
     private static final long ROLLBACK_SCREEN_WAIT_MS = 3000;
-
-    /** org.lwjgl.input.Keyboard.KEY_RETURN - inlined so this class needs no
-     *  LWJGL on the classpath (the headless test). */
-    private static final int KEY_RETURN = 28;
 
     public interface Listener {
         /** Called exactly once when the flow ends (executor thread). */
@@ -227,7 +227,7 @@ public final class NativeFlow implements Runnable {
         // ---- phase A: armor -> hotbar (inventory, verified hover, digit) --
         swapWithArmorSlot(false, hotVk, hotLwjgl);
 
-        // ---- phase B: select the piece, open chat, type, send -------------
+        // ---- phase B: select the piece, send the command (one macro press)
         if (heldNow() != hotbarE) {
             link.key(hotVk); // no screen open: vanilla hotbar select + C09
             final int expect = hotbarE;
@@ -237,7 +237,7 @@ public final class NativeFlow implements Runnable {
                 }
             });
         }
-        typeRepairCommand();
+        macroRepairCommand();
 
         // ---- phase C: wait for the server to confirm the repair -----------
         long timeoutMs = Math.max(20, cfg.repairTimeoutTicks) * 50L;
@@ -548,88 +548,60 @@ public final class NativeFlow implements Runnable {
     }
 
     /**
-     * Open the chat with the real chat key press through the helper exe -
-     * the vanilla runTick T-key path (displayGuiScreen(new GuiChat)), which
-     * the handler's GuiOpenEvent swap turns into the guarded chat while a
-     * flow is active.
+     * Send the repair command with ONE real key press (v4.2.0): the exe
+     * taps the mod's repair-macro keybind (default TAB, rebindable) and the
+     * handler's client-tick drain sends {@code cfg.command} exactly like a
+     * chat Enter would - the GuiScreen.sendChatMessage mirror (history +
+     * ClientCommandHandler gate + C01PacketChatMessage). No chat screen is
+     * opened, no text field exists, no WM_CHAR is ever typed: the whole
+     * TranslateMessage/retained-merge surface the audit pinned is off the
+     * flow's critical path (one key press is one merged key event whose
+     * synthesized character the keycode branch never reads).
+     *
+     * The verification is the {@link MacroSend} marker: the drain records
+     * every send it makes and the flow waits for a send of EXACTLY the
+     * expected command. If the press never lands (the key was rebound,
+     * mouse-bound, or a screen swallowed it) or the command changed under
+     * the flow (a config reload), nothing is confirmed and the flow aborts
+     * cleanly - the same packet-level safety net the old typed-field
+     * read-back provided, one level up.
      */
-    private void openOwnChat() throws Abort, HelperLink.Failure {
-        final int vk = port.chatKeyVk();
+    private void macroRepairCommand() throws Abort, HelperLink.Failure {
+        final int vk = port.macroKeyVk();
         if (vk < 0) {
-            throw new Abort("the chat key is bound to a mouse button or unmappable -"
-                    + " rebind it to a keyboard key (Options > Controls)");
+            throw new Abort("the repair macro key is bound to a mouse button or"
+                    + " unmappable - rebind it to a keyboard key (Options > Controls)");
         }
-        link.key(vk);
-        log("debug", "chat key posted through the helper (vanilla T-key open path)");
-    }
-
-    /**
-     * Open the chat (real key press), type the command with REAL WM_CHAR
-     * input, verify the input field holds EXACTLY the command, then press a
-     * real Enter. The field read-back is the typing check: if the characters
-     * never landed (or the player's typing corrupted them) nothing is sent
-     * and the flow aborts cleanly instead of leaking a garbage command to
-     * the server.
-     */
-    private void typeRepairCommand() throws Abort, HelperLink.Failure {
-        openOwnChat();
-        waitFor("chat screen", SCREEN_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return port.screenKind() == GamePort.SCREEN_CHAT;
-            }
-        });
-
-        if (guard) InputGuard.expectText(cfg.command);
-        link.type(cfg.command);
-
-        // the input field must hold EXACTLY the command before Enter goes
-        // out - this is the typing check (and the packet-level safety net:
-        // a corrupted line is never sent)
-        final String command = cfg.command;
-        long deadline = System.currentTimeMillis() + TYPE_VERIFY_MS;
-        while (true) {
-            checkCancelled();
-            requirePlayer();
-            String field = port.chatFieldText();
-            if (command.equals(field)) break;
-            if (System.currentTimeMillis() > deadline) {
-                throw new Abort("the typed command did not land in the chat field"
-                        + (field == null ? " (field unreadable)" : " (field: \"" + field
-                                + "\", expected \"" + command + "\")") + " - nothing was sent");
-            }
-            sleep(POLL_MS);
-        }
-
-        if (guard) InputGuard.expectKey(KEY_RETURN);
+        waitScreenClear("before the macro key");
         // The reply queue may hold lines that arrived while the flow was
         // still swapping (teammates, broadcasts) - a success-looking line
         // that predates the command must never confirm a repair. Clear right
-        // before Enter: every line that lands afterwards is a plausible
+        // before the press: every line that lands afterwards is a plausible
         // reply to THIS command. (The residual window - an unrelated
-        // matching line arriving between Enter and the real reply - is
+        // matching line arriving between the send and the real reply - is
         // inherent to chat-based confirmation and mitigated by the synced
         // durability check; see the successPattern config comment.)
         REPLY_QUEUE.clear();
-        link.pressEnter();
-        long softDeadline = System.currentTimeMillis() + 400;
-        while (port.screenKind() != GamePort.SCREEN_NONE
-                && System.currentTimeMillis() < softDeadline) {
+        final String command = cfg.command;
+        final long fromMs = System.currentTimeMillis();
+        link.key(vk);
+
+        long deadline = System.currentTimeMillis() + MACRO_VERIFY_MS;
+        while (true) {
             checkCancelled();
             requirePlayer();
+            if (MacroSend.arrivedAfter(fromMs, command)) break;
+            if (System.currentTimeMillis() > deadline) {
+                final String recorded = MacroSend.lastRecordedCommand();
+                throw new Abort("the macro key press did not send \"" + command
+                        + "\" - nothing was confirmed"
+                        + (recorded == null ? " (no send recorded)"
+                            : " (last send recorded: \"" + recorded + "\")"));
+            }
             sleep(POLL_MS);
         }
-        if (port.screenKind() == GamePort.SCREEN_CHAT) {
-            log("debug", "the first Enter did not close the chat - sending it again");
-            if (guard) InputGuard.expectKey(KEY_RETURN);
-            link.pressEnter();
-        }
-        waitFor("chat closed", SCREEN_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return port.screenKind() == GamePort.SCREEN_NONE;
-            }
-        });
-        InputGuard.noteSentCommand(cfg.command);
-        log("debug", "command sent and chat closed: " + cfg.command);
+        InputGuard.noteSentCommand(command);
+        log("debug", "command sent by one macro key press: " + command);
     }
 
     /**

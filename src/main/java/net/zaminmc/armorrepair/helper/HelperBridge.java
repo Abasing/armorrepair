@@ -355,22 +355,6 @@ public final class HelperBridge {
         command("MKEY 0x" + Integer.toHexString(vk));
     }
 
-    /** Type literal text into whatever the MC client is showing (WM_CHAR). */
-    public static void type(String text) throws HelperException {
-        StringBuilder sb = new StringBuilder(text.length() + 8);
-        sb.append("MCHAR ");
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c == '\r' || c == '\n' || c == '\t') continue; // control chars never sent raw
-            sb.append(c);
-        }
-        command(sb.toString());
-    }
-
-    public static void pressEnter() throws HelperException {
-        key(0x0D); // VK_RETURN
-    }
-
     // -------------------------------------------------------------- threads
 
     private static final class ResponsePump implements Runnable {

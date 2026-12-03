@@ -8,7 +8,6 @@ import java.util.concurrent.FutureTask;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiScreen;
-import net.minecraft.client.gui.GuiTextField;
 import net.minecraft.client.gui.inventory.GuiContainer;
 import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.item.Item;
@@ -27,10 +26,10 @@ import net.minecraftforge.fml.relauncher.ReflectionHelper;
  *
  * Reflection notes (ForgeGradle 2.1 reobfuscation): direct field/method
  * references are reobfuscated automatically and are used wherever possible
- * (gameSettings keybinds, container slots, inventory arrays). The two
- * private vanilla members the flow must read - {@code GuiContainer.theSlot}
- * and {@code GuiChat.inputField} - can only be reached reflectively, so BOTH
- * names are passed (SRG for production, MCP for the dev workspace).
+ * (gameSettings keybinds, container slots, inventory arrays). The one
+ * private vanilla member the flow must read - {@code GuiContainer.theSlot}
+ * - can only be reached reflectively, so BOTH names are passed (SRG for
+ * production, MCP for the dev workspace).
  */
 public final class McPort implements GamePort {
 
@@ -40,10 +39,6 @@ public final class McPort implements GamePort {
     /** GuiContainer.theSlot - SRG name first, then MCP name. */
     private static Field theSlotField;
     private static boolean theSlotTried;
-
-    /** GuiChat.inputField - SRG name first, then MCP name. */
-    private static Field chatFieldField;
-    private static boolean chatFieldTried;
 
     private McPort() {
     }
@@ -131,26 +126,6 @@ public final class McPort implements GamePort {
     }
 
     @Override
-    public String chatFieldText() {
-        GuiScreen s = Minecraft.getMinecraft().currentScreen;
-        if (s instanceof GuardedScreens.GuardedChat) {
-            return ((GuardedScreens.GuardedChat) s).inputText();
-        }
-        if (s instanceof GuiChat) {
-            Field f = vanillaChatField();
-            if (f != null) {
-                try {
-                    Object tf = f.get(s);
-                    return tf instanceof GuiTextField ? ((GuiTextField) tf).getText() : null;
-                } catch (IllegalAccessException ignored) {
-                    return null;
-                }
-            }
-        }
-        return null;
-    }
-
-    @Override
     public int hotbarKeyVk(int slot) {
         try {
             return WinKeys.map(Minecraft.getMinecraft().gameSettings.keyBindsHotbar[slot]
@@ -184,15 +159,6 @@ public final class McPort implements GamePort {
         try {
             int code = Minecraft.getMinecraft().gameSettings.keyBindInventory.getKeyCode();
             return code > 0 ? code : -1;
-        } catch (Throwable t) {
-            return -1;
-        }
-    }
-
-    @Override
-    public int chatKeyVk() {
-        try {
-            return WinKeys.map(Minecraft.getMinecraft().gameSettings.keyBindChat.getKeyCode());
         } catch (Throwable t) {
             return -1;
         }
@@ -273,20 +239,6 @@ public final class McPort implements GamePort {
             }
         }
         return theSlotField;
-    }
-
-    private static Field vanillaChatField() {
-        if (!chatFieldTried) {
-            chatFieldTried = true;
-            try {
-                chatFieldField = ReflectionHelper.findField(GuiChat.class,
-                        "field_146415_a", "inputField");
-                chatFieldField.setAccessible(true);
-            } catch (Throwable t) {
-                chatFieldField = null;
-            }
-        }
-        return chatFieldField;
     }
 
     private static <T> T onClientThread(Callable<T> task, T fallback) {

@@ -534,7 +534,9 @@ final class SimGame implements GamePort {
                 GUI_W, GUI_H};
     }
 
-    @Override
+    /** The current chat field text (null when no chat is open) - kept for
+     *  the pump-semantics assertions (the flow itself never opens a chat
+     *  since v4.2.0: the macro key press sends the command). */
     public String chatFieldText() {
         return screen == SCREEN_CHAT ? chatField : null;
     }
@@ -557,11 +559,6 @@ final class SimGame implements GamePort {
     @Override
     public int inventoryKeyLwjgl() {
         return inventoryKey;
-    }
-
-    @Override
-    public int chatKeyVk() {
-        return WinKeys.map(chatKey);
     }
 
     @Override

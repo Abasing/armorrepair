@@ -45,12 +45,6 @@ public interface HelperLink {
      */
     void hover(int screenX, int screenY) throws Failure;
 
-    /** Type literal text into whatever the client is showing (WM_CHAR). */
-    void type(String text) throws Failure;
-
-    /** Press the Enter key. */
-    void pressEnter() throws Failure;
-
     /**
      * @return {x, y, w, h, minimized} of the Minecraft window's client area
      *         (x/y are its SCREEN position).

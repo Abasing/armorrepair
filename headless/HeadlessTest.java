@@ -18,7 +18,10 @@ import net.zaminmc.armorrepair.RepairBrain;
  *   5. silent server         - timeout rollback
  *   6. HOVER DRIFT           - the v3 live bug: wrong coordinates must mean
  *                              a hard abort, never a pressed digit
- *   7. corrupted typing      - the read-back must stop a wrong command
+ *   7. MACRO PRESS SWALLOWED - the macro key press never sends (rebound
+ *                              key, another mod, focus): the MacroSend
+ *                              marker must catch it, NOTHING may reach the
+ *                              server, clean abort + rollback
  *   8. helper dies mid-flow  - restart + rollback through the exe
  *   9. player dies mid-flow  - catastrophic path with a manual-action note
  *  10. brain-level gating    - piece selection, no-empty-hotbar refusal
@@ -31,19 +34,21 @@ import net.zaminmc.armorrepair.RepairBrain;
  *  13. UNRELATED SUCCESS LINE- a success-looking chat line that arrives
  *                              before the command was sent must NOT confirm
  *                              anything (the reply queue is cleared right
- *                              before Enter)
+ *                              before the macro key press)
  *  14. PUMP SEMANTICS        - the OS/LWJGL layer itself (WinPump): the
- *                              merged T/Enter events, the WM_CHAR-only
+ *                              merged key events (T, TAB, E), the WM_CHAR-only
  *                              typing, the per-VK auto-repeat dedup, and
  *                              the rejected keyed-char design doubling
  *                              every character - the source-level verdict
  *                              on PostMessageW/TranslateMessage/WM_CHAR,
  *                              pinned as assertions
- *  15. KEYED-CHAR TYPING     - the rejected design end to end: if the
- *                              helper typed WM_KEYDOWN+WM_CHAR per char,
- *                              every character would double and the exact
- *                              field read-back must abort with NOTHING
- *                              reaching the server
+ *  15. MACRO WRONG COMMAND   - the drain sends a DIFFERENT command (a
+ *                              mid-flow config reload): the exact-string
+ *                              verification refuses to confirm it; the
+ *                              flow aborts unconfirmed and rolls back
+ *  16. MACRO KEYBIND         - the v4.2.0 macro end to end: one TAB press,
+ *                              one merged event, one C01, no chat screen
+ *                              ever opened by the flow, drain semantics
  *
  * The click-safety invariant is asserted after EVERY scenario: a digit key
  * may only ever be pressed while the game itself reports the TARGET armor
@@ -70,14 +75,15 @@ public final class HeadlessTest {
         scenarioServerRefusal();
         scenarioSilentServer();
         scenarioHoverDrift();
-        scenarioCorruptedTyping();
+        scenarioMacroSwallowed();
         scenarioHelperDiesMidFlow();
         scenarioPlayerDiesMidFlow();
         scenarioStagingOccupiedAtPress();
         scenarioRestoreSlotOccupied();
         scenarioUnrelatedSuccessLine();
         scenarioPumpSemantics();
-        scenarioKeyedCharTyping();
+        scenarioMacroWrongCommand();
+        scenarioMacroKeybind();
         scenarioBrainGating();
 
         System.out.println();
@@ -126,14 +132,17 @@ public final class HeadlessTest {
                 countEvents(game, "C0D CloseWindow(0)") == 2);
         check("happy: held-item packets (C09) sent by the real digit path",
                 hasEvent(game, "C09 held 8") && hasEvent(game, "C09 held 1"));
-        check("happy: chat packet (C01) sent by the real Enter path",
+        check("happy: command packet (C01) built by the chat-Enter mirror path",
                 hasEvent(game, "C01 ChatMessage \"/repair hand\""));
-        check("happy: the chat-opening T arrived as ONE merged event, no stray 't' ever typed",
-                hasRawEvent(link, "key=20 down=1 char=116")
-                        && !hasRawEvent(link, "key=0 down=1 char=116"));
-        check("happy: Enter arrived as ONE combined event (keycode 28 AND char 13)",
-                countRawEvents(link, "key=28 down=1") == 1
-                        && hasRawEvent(link, "key=28 down=1 char=13"));
+        check("happy: the flow NEVER opened the chat (v4.2.0: no chat screen at all)",
+                countEvents(game, "open chat") == 0);
+        check("happy: exactly ONE macro key press, arriving as ONE merged TAB event"
+                        + " (key=15 down=1 char=9)",
+                countRawEvents(link, "key=15 down=1") == 1
+                        && hasRawEvent(link, "key=15 down=1 char=9"));
+        check("happy: no standalone keycode-0 event was ever delivered (the flow"
+                        + " types nothing)",
+                countRawEvents(link, "key=0 down=1") == 0);
         checkSafety(game, 5, "happy");
         checkUntouched(game, "happy");
         game.shutdown();
@@ -335,26 +344,40 @@ public final class HeadlessTest {
         game.shutdown();
     }
 
-    private static void scenarioCorruptedTyping() throws Exception {
+    /**
+     * THE v4.2.0 MACRO FAILURE MODE: the macro key press never results in a
+     * send (the key was rebound where the port disagrees, another mod
+     * consumes the keybind, a focus oddity) - the MacroSend marker must
+     * catch it within the verification budget and the flow must abort with
+     * NOTHING sent. Exactly what the old typed-field read-back guaranteed,
+     * one level up.
+     */
+    private static void scenarioMacroSwallowed() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
         SimLink link = new SimLink(game);
-        link.dropFirstTypedChar = true;   // "/repair hand" lands as "repair hand"
+        game.swallowMacroPress = true;   // the press ticks, the send never happens
         Capture cap = new Capture();
         NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
                 game.armorView(0), cap, false);
         flow.run();
         RepairBrain.NativeResult r = cap.result;
 
-        check("typo: flow failed", r != null && !r.success);
-        check("typo: the read-back caught the corrupted field",
+        check("macro swallowed: flow failed", r != null && !r.success);
+        check("macro swallowed: the abort names the failed send",
                 r != null && r.failReason != null
-                        && r.failReason.contains("did not land in the chat field"));
-        check("typo: NOTHING reached the server", game.serverReceived.isEmpty());
-        check("typo: armor rolled back",
-                game.slots[5] != null && game.slots[5].damage == 200);
-        checkSafety(game, 5, "typo");
-        checkUntouched(game, "typo");
+                        && r.failReason.contains("did not send")
+                        && r.failReason.contains("nothing was confirmed"));
+        check("macro swallowed: NOTHING reached the server",
+                game.serverReceived.isEmpty());
+        check("macro swallowed: the macro key press WAS attempted (the guard worked)",
+                anyStartsWith(link.sent, "key 0x9"));
+        check("macro swallowed: armor rolled back",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("macro swallowed: staging slot empty again", game.slots[44] == null);
+        checkSafety(game, 5, "macro swallowed");
+        checkUntouched(game, "macro swallowed");
         game.shutdown();
     }
 
@@ -615,36 +638,114 @@ public final class HeadlessTest {
                 hasRawEvent(link, "key=0 down=1 char=101"));
         check("pump: the repeat chars typed nothing (no text field in GuiContainer)",
                 game.screenKind() == GamePort.SCREEN_INVENTORY);
+
+        // ---- v4.2.0: the MACRO key (TAB) - the same merge semantics, and
+        // the same keybind polling the chat opens through, now sends the
+        // command directly through the handler's client-tick drain
+        pump.postKey(0x1B);   // ESC closes the inventory (GuiContainer.keyTyped)
+        check("pump: ESC closed the inventory",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        int openChats = countEvents(game, "open chat");   // only the T test above
+        pump.postKey(0x09);   // VK_TAB - the macro key
+        check("pump: TAB arrived as ONE merged event (key=15 down=1 char=9)",
+                countRawEvents(link, "key=15 down=1") == 1
+                        && hasRawEvent(link, "key=15 down=1 char=9"));
+        check("pump: the TAB press sent the command through the drain (one C01)",
+                game.serverReceived.size() == 1
+                        && "/repair hand".equals(game.serverReceived.get(0))
+                        && hasEvent(game, "MACRO send \"/repair hand\""));
+        check("pump: no chat screen was ever opened by the macro press",
+                game.screenKind() == GamePort.SCREEN_NONE
+                        && countEvents(game, "open chat") == openChats);
+        check("pump: the drain recorded the send for the flow's verification",
+                MacroSend.arrivedAfter(0, "/repair hand"));
+        pump.postKey(0x09);   // a second press is a second command - vanilla
+                              // keybind semantics (like typing it twice)
+        check("pump: one press = one send (per-press drain semantics)",
+                game.serverReceived.size() == 2);
         game.shutdown();
     }
 
     /**
-     * The rejected typing design END TO END: with every character posted as
-     * WM_KEYDOWN + WM_CHAR (instead of the real MCHAR = WM_CHAR only),
-     * TranslateMessage doubles the whole command, the exact field read-back
-     * must abort the flow, and NOTHING may reach the server.
+     * THE v4.2.0 EXACT-STRING GUARD, end to end: the handler's drain sends
+     * a DIFFERENT command than the flow expects (a mid-flow config reload
+     * is the only way this can happen in production) - the MacroSend
+     * verification must refuse to confirm the foreign send, the flow must
+     * abort UNCONFIRMED and roll back. The wrong command itself still
+     * reaches the server (a sent packet cannot be unsent) - the safety
+     * property is that the flow never reports a success it did not verify.
      */
-    private static void scenarioKeyedCharTyping() throws Exception {
+    private static void scenarioMacroWrongCommand() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
         SimLink link = new SimLink(game);
-        link.typeAsKeyedCharRun = true;   // the rejected design
+        game.macroSendOverride = "/repair all";   // a reload swapped cfg.command
         Capture cap = new Capture();
         NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
                 game.armorView(0), cap, false);
         flow.run();
         RepairBrain.NativeResult r = cap.result;
 
-        check("keyed chars: flow failed", r != null && !r.success);
-        check("keyed chars: the read-back caught the doubled field",
+        check("wrong command: flow failed", r != null && !r.success);
+        check("wrong command: the abort names the recorded foreign send",
                 r != null && r.failReason != null
-                        && r.failReason.contains("did not land in the chat field"));
-        check("keyed chars: NOTHING reached the server", game.serverReceived.isEmpty());
-        check("keyed chars: armor rolled back",
-                game.slots[5] != null && game.slots[5].damage == 200);
-        check("keyed chars: held slot restored", game.currentItem == 0);
-        checkSafety(game, 5, "keyed chars");
-        checkUntouched(game, "keyed chars");
+                        && r.failReason.contains("did not send")
+                        && r.failReason.contains("/repair all"));
+        check("wrong command: the foreign command went out but was NEVER confirmed",
+                game.serverReceived.size() == 1
+                        && "/repair all".equals(game.serverReceived.get(0)));
+        check("wrong command: no /repair hand was ever sent by this flow",
+                !game.serverReceived.contains("/repair hand"));
+        check("wrong command: armor rolled back (unconfirmed send = rollback)",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("wrong command: held slot restored", game.currentItem == 0);
+        checkSafety(game, 5, "wrong command");
+        checkUntouched(game, "wrong command");
+        game.shutdown();
+    }
+
+    /**
+     * THE v4.2.0 MACRO KEYBIND, end to end (the feature the user asked
+     * for): a real press of the macro key - the player's own or the exe
+     * flow's - sends the configured command exactly once, with no chat
+     * screen ever opened. Pinned: the merged TAB event, the C01 built by
+     * the chat-Enter mirror, the MacroSend marker, and the vanilla gating
+     * (a press while a screen is up is swallowed, never queued).
+     */
+    private static void scenarioMacroKeybind() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        WinPump pump = link.pump;
+
+        // in-game (no screen): the press ticks the keybind and the drain sends
+        pump.postKey(0x09);
+        check("macro: one TAB press sends /repair hand exactly once",
+                game.serverReceived.size() == 1
+                        && "/repair hand".equals(game.serverReceived.get(0)));
+        check("macro: the C01 event carries the exact command",
+                hasEvent(game, "C01 ChatMessage \"/repair hand\""));
+        check("macro: the marker recorded it (the flow's verification surface)",
+                MacroSend.arrivedAfter(0, "/repair hand"));
+        check("macro: no chat screen involved", !hasEvent(game, "open chat"));
+
+        // vanilla gating: a press while a screen is open is swallowed -
+        // the keybind is only ticked when currentScreen is null
+        pump.postKey(0x54);   // T opens the chat (player's own chat)
+        pump.postKey(0x09);   // TAB while the chat is open
+        check("macro: a press while a screen is open sends NOTHING",
+                game.serverReceived.size() == 1);
+        check("macro: the swallowed press was not queued",
+                countRawEvents(link, "key=15 down=1") == 2);
+        // ... and it did not type a tab into the chat field either (the
+        // merged event's char 9 never passes GuiTextField's char filter)
+        check("macro: the merged TAB char typed nothing into the field",
+                "".equals(game.chatFieldText()));
+        pump.postKey(0x1B);   // ESC closes the player's chat, nothing sent
+        check("macro: chat closed, still exactly one send",
+                game.screenKind() == GamePort.SCREEN_NONE
+                        && game.serverReceived.size() == 1);
         game.shutdown();
     }
 
