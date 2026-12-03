@@ -69,8 +69,35 @@ final class SimGame implements GamePort {
     static final int DESK_X = 0, DESK_Y = 0, DESK_W = 1920, DESK_H = 1080;
     /** GUI (scaled) resolution: 854x480 client pixels at GUI scale 2. */
     static final int GUI_W = 427, GUI_H = 240;
-    static final int GUI_LEFT = (GUI_W - 176) / 2;   // GuiContainer.initGui arithmetic
-    static final int GUI_TOP = (GUI_H - 166) / 2;
+
+    /**
+     * Whether the simulated player currently has an active potion effect.
+     * Vanilla 1.8.9 GuiInventory extends InventoryEffectRenderer, whose
+     * initGui re-anchors the WHOLE container while ANY effect is active:
+     *
+     *   this.guiLeft = 160 + (this.width - this.xSize - 200) / 2;
+     *
+     * (the effect list is drawn at guiLeft - 124, so the container shifts
+     * RIGHT to make room). This is the live 4.2.0-14 hover-failure root
+     * cause: the mod used to re-derive (width-176)/2 instead of reading the
+     * live field, so with Strength II running every aim landed 60 GUI px
+     * left of the real helmet slot - on the vanilla potion panel, where no
+     * slot is ever hovered. The simulator models the shift INDEPENDENTLY of
+     * the production code so the regression can catch a reintroduction.
+     */
+    boolean potionEffects = false;
+
+    /** The container's real guiLeft (InventoryEffectRenderer arithmetic). */
+    int guiLeft() {
+        return potionEffects
+                ? 160 + (GUI_W - 176 - 200) / 2
+                : (GUI_W - 176) / 2;
+    }
+
+    /** The container's real guiTop (no vertical shift in vanilla 1.8.9). */
+    int guiTop() {
+        return (GUI_H - 166) / 2;
+    }
 
     /** ContainerPlayer slot layout (GUI units, top-left of each cell). */
     static final int[] SLOT_X = new int[45];
@@ -169,6 +196,10 @@ final class SimGame implements GamePort {
     volatile long serverDelayMs = 40;
     /** Test-only fault hook: runs when a key press opens the inventory. */
     Runnable onInventoryOpen;
+
+    /** Fault hook: slotGuiPoint answers with the old (width-176)/2 centering
+     *  instead of the live guiLeft - the deliberate wrong-transform case. */
+    boolean legacyCentering = false;
 
     /** Command lines that actually reached the server (C01 payloads). */
     final List<String> serverReceived = new ArrayList<String>();
@@ -516,8 +547,8 @@ final class SimGame implements GamePort {
         int gx = (cursorX - WIN_X) * GUI_W / WIN_W;
         int gy = (cursorY - WIN_Y) * GUI_H / WIN_H;
         for (int slot = 0; slot < 45; slot++) {
-            int x = GUI_LEFT + SLOT_X[slot];
-            int y = GUI_TOP + SLOT_Y[slot];
+            int x = guiLeft() + SLOT_X[slot];
+            int y = guiTop() + SLOT_Y[slot];
             if (gx >= x - 1 && gx <= x + 17 && gy >= y - 1 && gy <= y + 17) {
                 return slot;
             }
@@ -528,9 +559,19 @@ final class SimGame implements GamePort {
     @Override
     public int[] slotGuiPoint(int containerSlot) {
         if (screen != SCREEN_INVENTORY) return null;
+        if (legacyCentering) {
+            // fault hook for the regression test: answer with the OLD
+            // pre-fix arithmetic that re-derives the origin instead of
+            // reading the live container fields - with a potion effect
+            // active this is exactly the live 4.2.0-14 bug
+            return new int[]{
+                    (GUI_W - 176) / 2 + SLOT_X[containerSlot] + 8,
+                    (GUI_H - 166) / 2 + SLOT_Y[containerSlot] + 8,
+                    GUI_W, GUI_H};
+        }
         return new int[]{
-                GUI_LEFT + SLOT_X[containerSlot] + 8,
-                GUI_TOP + SLOT_Y[containerSlot] + 8,
+                guiLeft() + SLOT_X[containerSlot] + 8,
+                guiTop() + SLOT_Y[containerSlot] + 8,
                 GUI_W, GUI_H};
     }
 
@@ -604,6 +645,8 @@ final class SimGame implements GamePort {
         playerAlive = true;
         cursorX = 600;
         cursorY = 400;
+        potionEffects = false;
+        legacyCentering = false;
         serverMode = ServerMode.REPAIR_HELD;
         serverDelayMs = 40;
         serverReceived.clear();

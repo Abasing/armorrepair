@@ -70,6 +70,8 @@ public final class HeadlessTest {
 
         scenarioHappyChatReply();
         scenarioGarbageWinRect();
+        scenarioPotionEffectShift();
+        scenarioPotionShiftLegacyCentering();
         scenarioHappyDurabilitySync();
         scenarioPermissionDenied();
         scenarioServerRefusal();
@@ -211,6 +213,96 @@ public final class HeadlessTest {
                 game.slots[5] != null && game.slots[5].id == SimGame.HELMET);
         check("garbage rect: staging hotbar slot untouched", game.slots[44] == null);
         checkUntouched(game, "garbage rect");
+        game.shutdown();
+    }
+
+    /**
+     * THE LIVE 4.2.0-14 WINDOWS REGRESSION (the actual hover-failure root
+     * cause, confirmed by pixel measurement on the user's screenshot):
+     * vanilla 1.8.9 GuiInventory extends InventoryEffectRenderer, whose
+     * initGui re-anchors the whole container RIGHT while ANY potion effect
+     * is active (guiLeft = 160 + (width - xSize - 200) / 2; the effect list
+     * is drawn at guiLeft - 124). The old slotGuiPoint re-derived
+     * (width-176)/2, so with Strength II running every aim landed 60 GUI px
+     * left of the real helmet slot - on the vanilla "Strength II" potion
+     * panel, where no slot is ever hovered. Live numbers: framebuffer
+     * 1920x1137 at GUI scale 2, real helmet center (938,433), mod aim
+     * (816,434); the game said "no slot as hovered" and the safety chain
+     * (correctly) refused to press. The shift scales with the GUI scale,
+     * which is why changing the scale never fixed it.
+     *
+     * The simulator models the shift INDEPENDENTLY (SimGame.guiLeft), and
+     * this scenario proves the fixed pipeline lands the verified hover on
+     * the REAL (shifted) slot and completes the repair with the effect on.
+     */
+    private static void scenarioPotionEffectShift() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.potionEffects = true;   // Strength II is running (the live condition)
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("potion shift: success with the effect active", r != null && r.success);
+        check("potion shift: the container really is re-anchored (shifted right)",
+                game.guiLeft() == 160 + (SimGame.GUI_W - 176 - 200) / 2);
+        check("potion shift: helmet repaired and equipped",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("potion shift: every inventory digit was pressed over the REAL"
+                        + " (shifted) helmet slot",
+                game.digitPressesInInventory.size() == 2
+                        && game.digitPressesInInventory.get(0)[1] == 5
+                        && game.digitPressesInInventory.get(1)[1] == 5);
+        check("potion shift: exactly one command reached the server",
+                game.serverReceived.size() == 1);
+        checkSafety(game, 5, "potion shift");
+        checkUntouched(game, "potion shift");
+        game.shutdown();
+    }
+
+    /**
+     * The deliberately-wrong-transform companion of
+     * {@link #scenarioPotionEffectShift()}: the port answers with the OLD
+     * pre-fix (width-176)/2 centering while the container is really
+     * re-anchored - exactly what production did before the fix. The hover
+     * then lands on the vanilla potion panel (no slot hovered), and the
+     * flow must fail SAFELY: hard abort, no digit pressed, nothing moved,
+     * nothing sent, cursor restored, screen closed. A wrong coordinate
+     * transform must make this suite fail the flow - never pass it.
+     */
+    private static void scenarioPotionShiftLegacyCentering() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.potionEffects = true;
+        game.legacyCentering = true;   // the old, wrong slotGuiPoint arithmetic
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("legacy centering: flow failed", r != null && !r.success);
+        check("legacy centering: the failure is the verified-hover guard",
+                r != null && r.failReason != null && r.failReason.contains("could not aim"));
+        check("legacy centering: NO digit was ever pressed in the inventory",
+                game.digitPressesInInventory.isEmpty());
+        check("legacy centering: no held-item packet (C09) ever sent",
+                countEvents(game, "C09 held") == 0);
+        check("legacy centering: no /repair hand ever sent",
+                !hasEvent(game, "C01 ChatMessage \"/repair hand\""));
+        check("legacy centering: armor stayed equipped",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET);
+        check("legacy centering: staging hotbar slot untouched", game.slots[44] == null);
+        check("legacy centering: the player's cursor was restored",
+                game.cursorX == 600 && game.cursorY == 400);
+        check("legacy centering: no screen left open",
+                game.screen == SimGame.SCREEN_NONE);
+        checkUntouched(game, "legacy centering");
         game.shutdown();
     }
 

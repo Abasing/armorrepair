@@ -40,6 +40,11 @@ public final class McPort implements GamePort {
     private static Field theSlotField;
     private static boolean theSlotTried;
 
+    /** GuiContainer.guiLeft/guiTop - SRG name first, then MCP name. */
+    private static Field guiLeftField;
+    private static Field guiTopField;
+    private static boolean guiOriginTried;
+
     private McPort() {
     }
 
@@ -113,16 +118,73 @@ public final class McPort implements GamePort {
                 Minecraft mc = Minecraft.getMinecraft();
                 GuiScreen s = mc.currentScreen;
                 if (!(s instanceof GuiContainer)) return null;
+                GuiContainer container = (GuiContainer) s;
                 net.minecraft.inventory.Slot slot =
-                        ((GuiContainer) s).inventorySlots.getSlot(containerSlot);
-                int guiLeft = (s.width - 176) / 2;  // GuiContainer.initGui arithmetic
-                int guiTop = (s.height - 166) / 2;  // for the 176x166 GuiInventory
+                        container.inventorySlots.getSlot(containerSlot);
+                int[] origin = containerGuiOrigin(container);
                 return new int[]{
-                        guiLeft + slot.xDisplayPosition + 8,   // slot center (16x16 art)
-                        guiTop + slot.yDisplayPosition + 8,
+                        origin[0] + slot.xDisplayPosition + 8,   // slot center (16x16 art)
+                        origin[1] + slot.yDisplayPosition + 8,
                         s.width, s.height};
             }
         }, null);
+    }
+
+    /**
+     * The LIVE guiLeft/guiTop of the open container, read from the screen
+     * instance itself - never re-derived from (width - 176) / 2.
+     *
+     * WHY (the live 4.2.0-14 hover-failure root cause, confirmed by pixel
+     * measurement on the user's screenshot): vanilla 1.8.9 GuiInventory
+     * extends InventoryEffectRenderer, whose initGui re-anchors the whole
+     * container whenever the player has ANY active potion effect:
+     *
+     *   this.guiLeft = 160 + (this.width - this.xSize - 200) / 2;
+     *
+     * (InventoryEffectRenderer.updateActivePotionEffects; the effect list
+     * is drawn at guiLeft - 124, so the container moves RIGHT to make
+     * room). The old code recomputed the plain centering instead of reading
+     * the field, so with Strength II active the aim landed exactly
+     * 60 GUI px (120 real px at scale 2) LEFT of the real helmet slot:
+     * live evidence - framebuffer 1920x1137 at GUI scale 2, helmet slot
+     * center measured at (938,433), the mod's aim (816,434) - the cursor
+     * sat on the vanilla "Strength II" potion panel left of the GUI, the
+     * game reported "no slot as hovered" and the verified hover correctly
+     * refused to press the digit. The shift is proportional to the GUI
+     * scale, which is why changing the scale never fixed it, and it only
+     * reproduces while a potion effect is running. Reading the LIVE fields
+     * is also correct for every other layout condition (no effects,
+     * GuiContainerCreative, resizes, other containers) by construction.
+     */
+    private static int[] containerGuiOrigin(GuiContainer container) {
+        if (!guiOriginTried) {
+            guiOriginTried = true;
+            try {
+                guiLeftField = ReflectionHelper.findField(GuiContainer.class,
+                        "field_147003_i", "guiLeft");
+                guiTopField = ReflectionHelper.findField(GuiContainer.class,
+                        "field_147009_r", "guiTop");
+                guiLeftField.setAccessible(true);
+                guiTopField.setAccessible(true);
+            } catch (Throwable t) {
+                guiLeftField = null;
+                guiTopField = null;
+            }
+        }
+        if (guiLeftField != null && guiTopField != null) {
+            try {
+                return new int[]{
+                        guiLeftField.getInt(container),
+                        guiTopField.getInt(container)};
+            } catch (Throwable t) {
+                // fall through to the plain-centering fallback
+            }
+        }
+        // reflection unavailable (should never happen on Forge 1.8.9): the
+        // no-effects centering is the best guess left
+        return new int[]{
+                (container.width - 176) / 2,
+                (container.height - 166) / 2};
     }
 
     @Override
