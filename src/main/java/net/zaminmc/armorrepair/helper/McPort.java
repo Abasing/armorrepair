@@ -17,6 +17,7 @@ import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
 
 import net.zaminmc.armorrepair.RepairBrain;
+import net.zaminmc.armorrepair.RepairMacro;
 import net.minecraftforge.fml.relauncher.ReflectionHelper;
 
 /**
@@ -192,6 +193,15 @@ public final class McPort implements GamePort {
     public int chatKeyVk() {
         try {
             return WinKeys.map(Minecraft.getMinecraft().gameSettings.keyBindChat.getKeyCode());
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    @Override
+    public int macroKeyVk() {
+        try {
+            return WinKeys.map(RepairMacro.MACRO.getKeyCode());
         } catch (Throwable t) {
             return -1;
         }

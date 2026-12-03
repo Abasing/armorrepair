@@ -321,6 +321,7 @@ final class WinPump {
         if (vk == 0x20) return ' ';
         if (vk == 0x0D) return '\r';
         if (vk == 0x1B) return 0x1B;
+        if (vk == 0x09) return '\t';   // TAB (the v4.2.0 macro key): WM_CHAR 0x09, merged away
         if (vk == 0xBA) return ';';
         if (vk == 0xBB) return '=';
         if (vk == 0xBC) return ',';

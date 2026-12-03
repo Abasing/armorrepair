@@ -76,6 +76,11 @@ public class ArmorRepair {
             // double-press safety by default (v4.1.0)
             RepairKeybind.register();
 
+            // v4.2.0: the repair MACRO keybind (default TAB) - one real key
+            // press sends the configured command exactly like a chat Enter
+            // would; the exe flow uses it instead of typing into the chat
+            RepairMacro.register();
+
             // v3.0.0: own the external helper exe for the whole session. It is
             // started in the background (non-blocking) and dies automatically
             // when Minecraft exits (shutdown hook + stdin EOF + pid watch in

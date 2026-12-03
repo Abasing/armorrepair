@@ -132,10 +132,25 @@ final class SimGame implements GamePort {
     volatile boolean playerAlive = true;
     int cursorX = 600, cursorY = 400;        // the player's cursor (screen coords)
 
-    // keybinds (LWJGL keycodes - defaults: E=18 inventory, T=20 chat, 1..9 = 2..10)
+    // keybinds (LWJGL keycodes - defaults: E=18 inventory, T=20 chat, TAB=15 macro, 1..9 = 2..10)
     final int[] hotbarKeys = {2, 3, 4, 5, 6, 7, 8, 9, 10};
     int inventoryKey = 18;
     int chatKey = 20;
+    /** v4.2.0: the repair MACRO keybind (the handler's client-tick drain). */
+    int macroKey = 15;
+
+    /** The command the simulated handler sends on a macro press (the
+     *  handler reads cfg.command - the same string every test uses). */
+    String macroCommand = "/repair hand";
+    /** Fault: the press reaches the keybind but the send never happens
+     *  (rebound key, another mod consuming the event, focus oddity) - the
+     *  flow's MacroSend verification must catch it with NOTHING sent. */
+    boolean swallowMacroPress = false;
+    /** Fault: the handler sends a DIFFERENT command than the flow expects
+     *  (a mid-flow config reload) - the exact-string verification must
+     *  refuse to confirm it. The wrong command still reaches the server
+     *  (a sent packet cannot be unsent); the flow aborts unconfirmed. */
+    String macroSendOverride = null;
 
     /**
      * KeyBinding press counters, indexed by LWJGL keycode: runTick's event
@@ -247,6 +262,22 @@ final class SimGame implements GamePort {
                 currentItem = i;
                 events.add("C09 held " + i);
             }
+        }
+        // ---- v4.2.0: the handler's macro drain (RepairMacro.consumeAndSend,
+        // a Forge ClientTickEvent END after runTick) - the mirror of the
+        // chat-Enter send path, recorded for the flow's MacroSend check
+        if (keybindTicks[macroKey] > 0) {
+            keybindTicks[macroKey] = 0;   // the drain: one send per burst
+            if (swallowMacroPress) {
+                return;   // fault: the press ticked but the send never happened
+            }
+            String cmd = macroSendOverride != null ? macroSendOverride : macroCommand;
+            events.add("MACRO send \"" + cmd + "\"");
+            // GuiScreen.sendChatMessage(msg, true) mirror: history + C01
+            events.add("C01 ChatMessage \"" + cmd + "\"");
+            serverReceived.add(cmd);
+            MacroSend.record(cmd);
+            serverHandle(cmd);
         }
     }
 
@@ -531,6 +562,11 @@ final class SimGame implements GamePort {
     @Override
     public int chatKeyVk() {
         return WinKeys.map(chatKey);
+    }
+
+    @Override
+    public int macroKeyVk() {
+        return WinKeys.map(macroKey);
     }
 
     @Override

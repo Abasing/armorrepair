@@ -158,6 +158,22 @@ public class ArmorRepairHandler {
         // while a flow runs are dropped, never queued.
         // v4.1.0: with double-press safety ON (default) the first press only
         // arms the trigger - the second press within 500 ms starts the flow.
+        // ---- v4.2.0: the repair MACRO key --------------------------------
+        // A real press of the macro key (the player's own, or the exe
+        // flow's single key press that replaced the chat-typing step) sends
+        // the configured command exactly like a chat Enter would
+        // (GuiScreen.sendChatMessage mirror) and records the send for the
+        // flow to verify. Vanilla gating makes this in-game only: runTick
+        // never ticks the keybind while a screen is up. The drain runs
+        // every tick INCLUDING while a flow runs - the flow's own press
+        // arrives through this path.
+        boolean macroSent = RepairMacro.consumeAndSend(mc, player,
+                brain.getSettings().command);
+        if (macroSent && ArmorRepairConfig.debug) {
+            ArmorRepair.LOGGER.info("[macro] " + brain.getSettings().command
+                    + " sent by a macro key press (chat-Enter mirror)");
+        }
+
         if (RepairKeybind.consumePress()) {
             triggerRepair(mc, player, false);
         } else if (RepairKeybind.takeHint()) {

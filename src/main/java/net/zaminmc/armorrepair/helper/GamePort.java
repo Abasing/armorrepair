@@ -79,6 +79,13 @@ public interface GamePort {
     int chatKeyVk();
 
     /**
+     * Windows VK of the repair MACRO keybind (v4.2.0: the one key press
+     * that sends the repair command - the flow taps it through the exe and
+     * verifies the send through {@link MacroSend}). -1 when mouse-bound.
+     */
+    int macroKeyVk();
+
+    /**
      * First hotbar slot holding a splash potion of healing, or -1. Hotbar
      * only - inventory potions cannot be thrown mid-fight.
      */
