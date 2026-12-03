@@ -22,6 +22,7 @@ import net.minecraftforge.client.event.ClientChatReceivedEvent;
 import net.minecraftforge.client.event.GuiOpenEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
+import net.zaminmc.armorrepair.helper.DiagnoseFlow;
 import net.zaminmc.armorrepair.helper.GuardedScreens;
 import net.zaminmc.armorrepair.helper.HelperBridge;
 import net.zaminmc.armorrepair.helper.InputGuard;
@@ -71,6 +72,9 @@ public class ArmorRepairHandler {
                 }
             });
     private final AtomicReference<NativeFlow> activeFlow = new AtomicReference<NativeFlow>();
+    /** The running /armorrepair diagnose flow (at most one at a time). */
+    private final AtomicReference<DiagnoseFlow> activeDiagnose =
+            new AtomicReference<DiagnoseFlow>();
     /** Finished native result, applied on the next client tick. */
     private volatile RepairBrain.NativeResult pendingNativeResult;
 
@@ -116,6 +120,43 @@ public class ArmorRepairHandler {
         return brain.beginTest(s, out);
     }
 
+    /**
+     * /armorrepair diagnose (v4.3.0): the SAFE cursor-only diagnostic. It
+     * runs the repair flow's exact coordinate pipeline against the helmet
+     * slot and reports the whole chain - WITHOUT pressing a digit, moving
+     * an item or sending a command. Runs on the same single native
+     * executor (so it can never interleave with a repair flow) and is
+     * refused while a repair flow or another diagnose is active.
+     *
+     * @return the reason code (null = started)
+     */
+    public String beginDiagnose(Minecraft mc, EntityPlayerSP player) {
+        if (!ArmorRepairConfig.exeMode() || !HelperBridge.isWindows()) {
+            return "no-exe";
+        }
+        if (activeFlow.get() != null || activeDiagnose.get() != null) {
+            return "busy";
+        }
+        final Minecraft fmc = mc;
+        DiagnoseFlow flow = new DiagnoseFlow(5, "helmet", new DiagnoseFlow.Listener() {
+            public void onDiagnoseFinished(boolean pass, List<String> summary) {
+                activeDiagnose.set(null);
+                chatOnClient(fmc, pass ? "success" : "fail",
+                        "DIAGNOSE " + (pass ? "PASS" : "FAILED") + " - the full"
+                                + " coordinate chain is in the log under [AR-DIAG]"
+                                + (pass ? ": Minecraft recognizes the helmet slot as hovered"
+                                        : ": the failing layer is named in the log"));
+                if (!pass) {
+                    chatOnClient(fmc, "info",
+                            "no item was moved, no digit was pressed, no command was sent");
+                }
+            }
+        });
+        if (!activeDiagnose.compareAndSet(null, flow)) return "busy";
+        nativeExecutor.execute(flow);
+        return null;
+    }
+
     /** Re-read the config file (used by /armorrepair reload). */
     public void reloadConfig() {
         RepairBrain old = brain;
@@ -144,6 +185,7 @@ public class ArmorRepairHandler {
                         + "if an armor piece is in your hotbar, re-equip it manually");
             }
             cancelNativeFlow();
+            cancelDiagnoseFlow();
             pendingNativeResult = null;
             brain.abort();
             lastPlayer = player;
@@ -346,6 +388,11 @@ public class ArmorRepairHandler {
 
     private void cancelNativeFlow() {
         NativeFlow flow = activeFlow.getAndSet(null);
+        if (flow != null) flow.cancel();
+    }
+
+    private void cancelDiagnoseFlow() {
+        DiagnoseFlow flow = activeDiagnose.getAndSet(null);
         if (flow != null) flow.cancel();
     }
 

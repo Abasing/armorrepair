@@ -49,6 +49,10 @@ import net.zaminmc.armorrepair.RepairBrain;
  *  16. MACRO KEYBIND         - the v4.2.0 macro end to end: one TAB press,
  *                              one merged event, one C01, no chat screen
  *                              ever opened by the flow, drain semantics
+ *  17. DIAGNOSE              - the v4.3.0 cursor-only diagnostic: the real
+ *                              pipeline aims the (shifted!) helmet slot, the
+ *                              game must recognize slot 5 as hovered, and
+ *                              NOTHING may be pressed, swapped or sent
  *
  * The click-safety invariant is asserted after EVERY scenario: a digit key
  * may only ever be pressed while the game itself reports the TARGET armor
@@ -86,6 +90,7 @@ public final class HeadlessTest {
         scenarioPumpSemantics();
         scenarioMacroWrongCommand();
         scenarioMacroKeybind();
+        scenarioDiagnoseHover();
         scenarioBrainGating();
 
         System.out.println();
@@ -843,6 +848,58 @@ public final class HeadlessTest {
         check("macro: chat closed, still exactly one send",
                 game.screenKind() == GamePort.SCREEN_NONE
                         && game.serverReceived.size() == 1);
+        game.shutdown();
+    }
+
+    /**
+     * THE v4.3.0 CURSOR-ONLY DIAGNOSTIC, end to end against the simulator -
+     * with the potion-effect shift ACTIVE (the live failure condition), so
+     * a diagnose PASS proves the corrected pipeline lands on the REAL slot.
+     * The safety contract is absolute: no digit pressed in the inventory, no
+     * mode-2 swap, no C01 to the server, no hotbar change, inventory
+     * untouched, cursor restored, screen closed, no guard left active.
+     */
+    private static void scenarioDiagnoseHover() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.potionEffects = true;   // the live 4.2.0-14 condition
+        SimLink link = new SimLink(game);
+        final boolean[] done = new boolean[1];
+        final boolean[] pass = new boolean[1];
+        final List<String> summary = new ArrayList<String>();
+        DiagnoseFlow flow = new DiagnoseFlow(game, link, 5, "helmet",
+                new DiagnoseFlow.Listener() {
+                    public void onDiagnoseFinished(boolean p, List<String> s) {
+                        done[0] = true;
+                        pass[0] = p;
+                        summary.addAll(s);
+                    }
+                }, true);
+        flow.run();
+
+        check("diagnose: finished with a verdict", done[0]);
+        check("diagnose: PASS - Minecraft recognizes container slot 5 as hovered",
+                pass[0]);
+        check("diagnose: the summary names the hovered-slot verdict",
+                !summary.isEmpty() && summary.get(0).contains("slot 5"));
+        check("diagnose: NO digit was ever pressed in the inventory",
+                game.digitPressesInInventory.isEmpty());
+        check("diagnose: no mode-2 swap ever sent",
+                !hasEvent(game, "C0E click"));
+        check("diagnose: no /repair hand ever sent",
+                game.serverReceived.isEmpty());
+        check("diagnose: the held slot never changed",
+                game.currentItem == 0);
+        check("diagnose: the inventory is completely untouched",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200 && game.slots[44] == null);
+        check("diagnose: the player's cursor was restored",
+                game.cursorX == 600 && game.cursorY == 400);
+        check("diagnose: the inventory screen was closed again",
+                game.screen == SimGame.SCREEN_NONE);
+        check("diagnose: no input guard left active",
+                !InputGuard.isActive());
+        checkUntouched(game, "diagnose");
         game.shutdown();
     }
 

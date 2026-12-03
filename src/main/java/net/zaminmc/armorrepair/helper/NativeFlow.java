@@ -363,17 +363,23 @@ public final class NativeFlow implements Runnable {
             // resized between attempts (the live 3.0.0 log showed exactly
             // that, one slot-sized drift per attempt)
             int[] target = hoverTarget(containerSlot);
+            long aimAt = System.currentTimeMillis();
             int[] arrived = link.hover(target[0], target[1]);
-            log("debug", "hover target screen " + target[0] + "," + target[1]
-                    + " (armor slot " + containerSlot + "), cursor readback "
-                    + arrived[0] + "," + arrived[1] + " (physical "
-                    + arrived[2] + "," + arrived[3] + ")");
+            diag("aim slot=" + containerSlot
+                    + " targetScreen=" + target[0] + "," + target[1]
+                    + " cursorReadback=" + arrived[0] + "," + arrived[1]
+                    + " cursorPhysical=" + arrived[2] + "," + arrived[3]
+                    + (restore ? " phase=restore" : " phase=unequip"));
+            diagChain(port.coordDiagnostics(containerSlot));
             try {
                 long attemptDeadline = System.currentTimeMillis() + 200;
                 while (System.currentTimeMillis() < attemptDeadline) {
                     checkCancelled();
                     int hovered = port.hoveredContainerSlot();
                     if (hovered == containerSlot) {
+                        diag("verify slot=" + containerSlot
+                                + " hovered=" + hovered + " settledMs="
+                                + (System.currentTimeMillis() - aimAt) + " result=PASS");
                         // THE INVARIABLE RULE, re-checked at press time: the
                         // world can change between the flow's snapshot and
                         // this key press (walking over a drop fills an
@@ -407,6 +413,11 @@ public final class NativeFlow implements Runnable {
             }
             if (System.currentTimeMillis() > deadline) {
                 int hovered = port.hoveredContainerSlot();
+                diag("verify slot=" + containerSlot + " hovered=" + hovered
+                        + " settledMs=" + (System.currentTimeMillis() - aimAt)
+                        + " result=FAIL (the game shows "
+                        + (hovered >= 0 ? "slot " + hovered : "no slot")
+                        + " as hovered)");
                 throw new Abort("could not aim the cursor at the " + pieceName()
                         + " slot (the game shows " + (hovered >= 0
                                 ? "slot " + hovered : "no slot")
@@ -416,18 +427,58 @@ public final class NativeFlow implements Runnable {
     }
 
     /**
+     * The [AR-DIAG] aim/verify record - the authoritative per-attempt
+     * coordinate trace. INFO while a /armorrepair test or diagnose flow
+     * runs (and for every verify FAILURE, which is exactly when the
+     * geometry is needed); debug level otherwise, so normal successful
+     * gameplay keeps the console clean while the trace stays retrievable.
+     */
+    private void diag(String message) {
+        boolean loud = brain.isTestRunning()
+                || message.startsWith("verify") && message.contains("result=FAIL");
+        log(loud ? "info" : "debug", "[AR-DIAG] " + message);
+    }
+
+    /** One compact [AR-DIAG] line carrying the Minecraft-side snapshot. */
+    private void diagChain(String[] snapshot) {
+        if (snapshot == null) {
+            diag("chain snapshot unavailable (the inventory screen closed?)");
+            return;
+        }
+        StringBuilder sb = new StringBuilder("chain ");
+        for (String kv : snapshot) {
+            if (sb.length() > 6) sb.append(' ');
+            sb.append(kv);
+        }
+        diag(sb.toString());
+    }
+
+    /**
      * Screen-space target for a container slot, anchored to the LIVE slot
-     * position of the open inventory (never to a hardcoded layout): GUI
-     * coordinates from the port (Slot.xDisplayPosition + the exact
-     * guiLeft = (width - 176) / 2 arithmetic GuiContainer.initGui uses),
-     * converted to SCREEN pixels with the window rect from the helper
-     * (hover takes screen coordinates for its SendInput move).
+     * position of the open inventory (see McPort.slotGuiPoint for why the
+     * container's own guiLeft/guiTop fields are read instead of re-deriving
+     * them - the potion-effect shift). Converted to SCREEN pixels with the
+     * window rect from the helper (hover takes screen coordinates for its
+     * SendInput move).
      */
     private int[] hoverTarget(int containerSlot) throws Abort, HelperLink.Failure {
         int[] rect = link.winRect();
         if (rect[4] == 1) throw new Abort("the Minecraft window is minimized - deferring");
         int[] guiPoint = port.slotGuiPoint(containerSlot);
         if (guiPoint == null) throw new Abort("the inventory screen closed before the hover");
+        return computeHoverTarget(containerSlot, rect, guiPoint);
+    }
+
+    /**
+     * THE coordinate pipeline, shared by the repair flow and the diagnose
+     * flow (one source of truth): client-rect origin + GUI point scaled by
+     * real-client-pixels-per-GUI-pixel, verified to land inside the very
+     * client rect it was computed from. rect = {x, y, w, h, mini, vx, vy,
+     * vw, vh} from the helper; guiPoint = {guiX, guiY, guiW, guiH} from the
+     * live screen.
+     */
+    static int[] computeHoverTarget(int containerSlot, int[] rect, int[] guiPoint)
+            throws Abort {
         float px = rect[2] / (float) guiPoint[2];  // real client pixels per GUI pixel
         float py = rect[3] / (float) guiPoint[3];
         int[] target = new int[]{
@@ -762,7 +813,8 @@ public final class NativeFlow implements Runnable {
         boolean holds();
     }
 
-    private static final class Abort extends Exception {
+    /** Package-private so the diagnose flow can share the pipeline. */
+    static final class Abort extends Exception {
         private static final long serialVersionUID = 1L;
 
         Abort(String message) {

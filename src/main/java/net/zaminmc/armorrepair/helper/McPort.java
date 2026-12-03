@@ -1,6 +1,7 @@
 package net.zaminmc.armorrepair.helper;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
@@ -185,6 +186,52 @@ public final class McPort implements GamePort {
         return new int[]{
                 (container.width - 176) / 2,
                 (container.height - 166) / 2};
+    }
+
+    /**
+     * The authoritative Minecraft-side coordinate snapshot for
+     * [AR-DIAG] (see {@link #slotGuiPoint} for why the LIVE container
+     * fields are read). Everything the geometry chain consumes is
+     * measured, nothing derived twice: display + scaled + GuiScreen
+     * dimensions, the LWJGL mouse position, the live container origin and
+     * the resulting slot center.
+     */
+    @Override
+    public String[] coordDiagnostics(final int containerSlot) {
+        return onClientThread(new Callable<String[]>() {
+            public String[] call() {
+                Minecraft mc = Minecraft.getMinecraft();
+                GuiScreen s = mc.currentScreen;
+                if (!(s instanceof GuiContainer) || mc.thePlayer == null) return null;
+                GuiContainer container = (GuiContainer) s;
+                List<String> out = new ArrayList<String>();
+                out.add("mc=" + mc.getVersion());
+                out.add("screen=" + s.getClass().getSimpleName());
+                out.add("windowId=" + mc.thePlayer.openContainer.windowId);
+                out.add("slot=" + containerSlot);
+                net.minecraft.inventory.Slot slot =
+                        container.inventorySlots.getSlot(containerSlot);
+                net.minecraft.item.ItemStack stack = slot.getStack();
+                out.add("expected=" + (stack == null ? "empty" : stack.getDisplayName()));
+                out.add("guiScale=" + mc.gameSettings.guiScale);
+                out.add("guiW=" + s.width + " guiH=" + s.height);
+                net.minecraft.client.gui.ScaledResolution sr =
+                        new net.minecraft.client.gui.ScaledResolution(mc);
+                out.add("scaledW=" + sr.getScaledWidth()
+                        + " scaledH=" + sr.getScaledHeight());
+                out.add("displayW=" + org.lwjgl.opengl.Display.getWidth()
+                        + " displayH=" + org.lwjgl.opengl.Display.getHeight());
+                // LWJGL reports the mouse in window-client pixels with Y
+                // running BOTTOM-UP - recorded as-is for the readback chain
+                out.add("mouseX=" + org.lwjgl.input.Mouse.getX());
+                out.add("mouseYBottomUp=" + org.lwjgl.input.Mouse.getY());
+                int[] origin = containerGuiOrigin(container);
+                out.add("guiLeft=" + origin[0] + " guiTop=" + origin[1]);
+                out.add("slotPoint=" + (origin[0] + slot.xDisplayPosition + 8)
+                        + "," + (origin[1] + slot.yDisplayPosition + 8));
+                return out.toArray(new String[0]);
+            }
+        }, null);
     }
 
     @Override

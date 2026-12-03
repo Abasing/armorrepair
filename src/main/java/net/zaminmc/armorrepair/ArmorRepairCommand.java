@@ -33,6 +33,12 @@ import net.zaminmc.armorrepair.helper.HelperBridge;
  *           piece and print a PASS/FAIL verdict. A server PERMISSION denial
  *           counts as a PASS: it proves the whole chain works - the account
  *           just lacks the repair permission.
+ *   diagnose v4.3.0: the SAFE cursor-only diagnostic. Runs the repair
+ *           flow's exact coordinate pipeline against the helmet slot
+ *           (container slot 5), moves the REAL Windows cursor there and
+ *           reports the whole chain in the log under [AR-DIAG]. It NEVER
+ *           presses a digit, swaps an item, sends /repair hand or changes
+ *           the selected hotbar slot - nothing can be repaired or moved.
  *   reload  re-read config/armorrepair.cfg
  *   restart (v3.0.0) restart the ArmorRepairHelper exe
  */
@@ -58,7 +64,7 @@ public class ArmorRepairCommand extends CommandBase {
 
     @Override
     public String getCommandUsage(ICommandSender sender) {
-        return "/armorrepair [status|repair|debug|safety|on|off|test|reload|restart]";
+        return "/armorrepair [status|repair|debug|safety|diagnose|on|off|test|reload|restart]";
     }
 
     @Override
@@ -186,6 +192,25 @@ public class ArmorRepairCommand extends CommandBase {
                 say(sender, "TEST queued: ONE narrated repair flow on your most-damaged "
                         + "armor piece starts now. Watch chat for the [AR-TEST] verdict.");
             }
+        } else if ("diagnose".equals(sub)) {
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc == null || mc.thePlayer == null) {
+                say(sender, EnumChatFormatting.RED + "DIAGNOSE not started: join a server / "
+                        + "world first.");
+                return;
+            }
+            String err = mod.getHandler().beginDiagnose(mc, mc.thePlayer);
+            if ("no-exe".equals(err)) {
+                say(sender, EnumChatFormatting.RED + "DIAGNOSE needs EXE mode on Windows "
+                        + "(the real Windows cursor is the thing being checked)");
+            } else if ("busy".equals(err)) {
+                say(sender, EnumChatFormatting.RED + "DIAGNOSE not started: a repair flow "
+                        + "or another diagnose is already running");
+            } else {
+                say(sender, "DIAGNOSE queued: the inventory opens, the real cursor moves "
+                        + "to the helmet slot and every coordinate layer is reported "
+                        + "(log prefix [AR-DIAG]). NOTHING is pressed, moved or repaired.");
+            }
         } else if ("reload".equals(sub)) {
             mod.getHandler().reloadConfig();
             say(sender, "ArmorRepair config reloaded: " + ArmorRepairConfig.summary());
@@ -208,8 +233,8 @@ public class ArmorRepairCommand extends CommandBase {
                                                 BlockPos pos) {
         if (args.length == 1) {
             List<String> out = new ArrayList<String>();
-            for (String s : new String[]{"status", "repair", "debug", "safety", "on", "off",
-                    "test", "reload", "restart"}) {
+            for (String s : new String[]{"status", "repair", "debug", "safety", "diagnose",
+                    "on", "off", "test", "reload", "restart"}) {
                 if (s.startsWith(args[0].toLowerCase())) out.add(s);
             }
             return out;

@@ -575,6 +575,29 @@ final class SimGame implements GamePort {
                 GUI_W, GUI_H};
     }
 
+    /** The sim-side coordinate snapshot (same keys as McPort's). */
+    @Override
+    public String[] coordDiagnostics(int containerSlot) {
+        if (screen != SCREEN_INVENTORY) return null;
+        int mx = cursorX - WIN_X;
+        int my = WIN_H - (cursorY - WIN_Y); // LWJGL Y is bottom-up
+        return new String[]{
+                "mc=1.8.9-sim",
+                "screen=GuiInventory(sim)",
+                "windowId=0",
+                "slot=" + containerSlot,
+                "expected=" + (slots[containerSlot] == null ? "empty"
+                        : slots[containerSlot].id),
+                "guiScale=2",
+                "guiW=" + GUI_W + " guiH=" + GUI_H,
+                "scaledW=" + GUI_W + " scaledH=" + GUI_H,
+                "displayW=" + WIN_W + " displayH=" + WIN_H,
+                "mouseX=" + mx + " mouseYBottomUp=" + my,
+                "guiLeft=" + guiLeft() + " guiTop=" + guiTop(),
+                "slotPoint=" + (guiLeft() + SLOT_X[containerSlot] + 8)
+                        + "," + (guiTop() + SLOT_Y[containerSlot] + 8)};
+    }
+
     /** The current chat field text (null when no chat is open) - kept for
      *  the pump-semantics assertions (the flow itself never opens a chat
      *  since v4.2.0: the macro key press sends the command). */

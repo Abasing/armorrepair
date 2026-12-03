@@ -57,6 +57,18 @@ public interface GamePort {
      */
     int[] slotGuiPoint(int containerSlot);
 
+    /**
+     * One authoritative snapshot of the Minecraft side of the coordinate
+     * chain, taken on the client thread while {@code containerSlot} is the
+     * intended target: mc version, screen class, container window id,
+     * requested slot, expected item, GUI scale setting, GuiScreen dims,
+     * ScaledResolution dims, LWJGL display dims, current LWJGL mouse
+     * position, the LIVE container guiLeft/guiTop and the computed slot
+     * center - as {@code key=value} strings (the flow logs them prefixed
+     * [AR-DIAG]). Null when the inventory screen is not open.
+     */
+    String[] coordDiagnostics(int containerSlot);
+
     /** Windows VK of a hotbar slot's keybind, or -1 when mouse-bound. */
     int hotbarKeyVk(int slot);
 
