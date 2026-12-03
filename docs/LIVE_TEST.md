@@ -14,7 +14,7 @@ run of `/armorrepair test` on a real Windows client closes the remaining
 
 | Audit item (unverified) | Closed by live evidence of |
 | --- | --- |
-| PostMessageW key delivery | the inventory opening on its own (E), the chat opening (T), the command typing itself, Enter sending |
+| PostMessageW key delivery | the inventory opening on its own (E), the command going out on its own from one macro key press (TAB) |
 | SendInput cursor move | the armor piece swapping out and back (the hover verification only passes over the correct slot) |
 | Uniform-DPI coordinates | a PASS at your display scaling (record it) |
 | Mixed-DPI multi-monitor | a PASS with the second monitor attached (record per-monitor scaling) |
@@ -74,8 +74,8 @@ not mod-side calls:
    the armor piece, the piece swaps into the empty hotbar slot, the
    inventory closes (C0D);
 2. the hotbar selection jumps to the piece (the real digit key, C09);
-3. the chat opens (the real T key), `/repair hand` types itself letter
-   by letter, Enter sends it (C01);
+3. the repair-macro key is pressed for real (TAB, one press) and the mod
+   itself sends `/repair hand` - no chat opens, nothing is typed (C01);
 4. the server repairs the piece (or answers with a denial);
 5. the piece is swapped back onto your body and the previously held
    hotbar slot is re-selected.
@@ -101,8 +101,9 @@ FAIL / aqua info).
 The simulator cannot produce any of this - that is the point.
 
 1. **Screenshots**: before (damaged armor, empty hotbar slot), during
-   (chat typing itself, if you catch it), after (piece repaired and back
-   on, inventory open and intact), and the full `[AR-TEST]` verdict.
+   (the TAB flash if you catch it - the player list blinks for the hold
+   duration), after (piece repaired and back on, inventory open and
+   intact), and the full `[AR-TEST]` verdict.
 2. **The log**: after the session, run in PowerShell (Start > PowerShell):
 
    ```powershell
@@ -137,7 +138,7 @@ The simulator cannot produce any of this - that is the point.
 | TEST FAILED - helper exe is unavailable ... re-equip it manually | the helper died mid-flow AND the rollback restart failed (rare) | the chat note says where the armor is - this is the documented manual-action path |
 | TEST FAILED - ... could not aim | the hover verification refused the position (window moved, scaling mismatch, mixed-DPI multi-monitor) | retest with the window at its launch position; if it persists, record the monitor/scaling setup - that is exactly the mixed-DPI data point the audit flags |
 | TEST FAILED - helper refused 'MHOVER <garbage>': ERR SEND / implausible WINRECT reply / computed a hover target outside the Minecraft window | the window rect read was corrupted (stale or recycled window handle - the build-9 live run showed a client origin of -1141504368 drifting per query while keys still worked); the layers refuse it and the full geometry is in the message | the fix re-discovers the window automatically - retest with build 9+; if the message repeats, attach the log (the geometry numbers identify the machine) and run from a freshly launched game |
-| TEST FAILED - ... did not land in the chat field | the typed command did not read back exactly | retest once; if persistent, attach the debug log - the WM_CHAR chain is now source-verified and modeled, so a live failure here is new information |
+| TEST FAILED - the macro key press did not send the command | the macro press never resulted in a send (the key was rebound to a mouse button, another mod consumed it, or a screen swallowed it) | check the repair-macro binding under Options > Controls > Armor Repair (a keyboard key), stand still with no screen open, retest; if persistent, attach the debug log - the chain is modeled and source-verified, so a live failure here is new information |
 | TEST FAILED - no server reply | the server's reply line matched neither the success nor the failure patterns | copy the server's exact reply line into `successPattern` (or `failurePatterns`) in `config\armorrepair.cfg`, `/armorrepair reload`, retest |
 | TEST FAILED - the staging slot is no longer empty / MANUAL ACTION NEEDED | something changed the inventory mid-flow (a real pickup) - the safety net refused to press | the chat note says where the armor is; this is the designed containment, not a defect - retest standing still |
 | "Unknown command" answer (e.g. singleplayer) | the chain worked but there is no repair command to confirm | use a server that has the repair command |
@@ -147,8 +148,9 @@ The simulator cannot produce any of this - that is the point.
 Every gameplay packet of the flow is produced by unmodified vanilla code
 triggered by real OS input: C16/C0D by the E key through runTick and the
 GUI close path, the mode-2 C0E swap by the digit key over the
-hover-verified slot, C09 by the digit key, C01 by Enter in the chat -
-the exact chain the headless suite models (`WinPump` + `SimGame`), now
-executed by the real `lwjgl64.dll` pump, the real message queue and the
-real helper exe on a real desktop. Record the version line from
-`/armorrepair status` with the evidence.
+hover-verified slot, C09 by the digit key, C01 by the mod's chat-Enter
+mirror after one real macro key press (TAB) - the exact chain the
+headless suite models (`WinPump` + `SimGame`), now executed by the real
+`lwjgl64.dll` pump, the real message queue and the real helper exe on a
+real desktop. Record the version line from `/armorrepair status` with the
+evidence.

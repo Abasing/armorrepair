@@ -16,7 +16,7 @@ never reused.
 | `MSAVE` | `OK` | save the current cursor position (once per repair flow) |
 | `MREST` | `OK` | restore the saved cursor position (`ERR NOSAVE` when nothing was saved) |
 | `MKEY <vk> [holdMs]` | `OK` | tap a Windows virtual key: `WM_KEYDOWN` + hold (default 18 ms) + `WM_KEYUP`, posted to the Minecraft window with a proper scancode lParam |
-| `MCHAR <text...>` | `OK` | one `WM_CHAR` per character (minimal UTF-8 decode) |
+| `MCHAR <text...>` | `OK` | one `WM_CHAR` per character (minimal UTF-8 decode). v4.2.0: the flow no longer types - the command goes out through the mod's macro keybind (an `MKEY` on the macro key, default TAB). The command stays in the protocol and in the WinPump model (the pinned TranslateMessage verdict). |
 | `SLEEP <ms>` | `OK` | debug convenience, clamped to 0..10000 |
 | `QUIT` | `OK` then exit 0 | graceful shutdown |
 

@@ -10,11 +10,15 @@ server's `/repair hand` command, then puts it back on and selects your splash
 healing potion. Nothing automatic, nothing silent: every repair is a
 deliberate keypress.
 
-**v4.1.0:** the mod is a pure coordinator now - the external helper exe
-performs EVERY game-visible action at the OS level, including opening the
-inventory and the chat with the real E/T keys; a headless end-to-end test
-(228 checks) runs the real flow engine against a two-layer simulator of
-the OS/LWJGL input layer and the vanilla mechanics on every push.
+**v4.2.0:** the repair command is sent with ONE real key press - the mod's
+repair-macro keybind (default **TAB**, rebindable). The helper exe presses
+the key and the mod itself sends `/repair hand` exactly like a chat Enter
+would - no chat screen, no typing, nothing to mis-type. The mod is a pure
+coordinator otherwise: the external helper exe performs every game-visible
+action at the OS level, including opening the inventory with the real E
+key; a headless end-to-end test (246 checks) runs the real flow engine
+against a two-layer simulator of the OS/LWJGL input layer and the vanilla
+mechanics on every push.
 **v4.0.0** removed the automatic durability
 scan (manual repairs only). The [CHANGELOG](CHANGELOG.md) has the full
 history.
@@ -32,11 +36,13 @@ Two input modes, selected by `inputMode` in the config:
 
 - **`exe` (default)** - an external helper exe (owned by the mod, unpacked
   to `config/armorrepair/`, killed automatically when Minecraft exits)
-  performs every game-visible action as REAL input: the inventory and chat
-  keys are pressed for real (the vanilla client opens the screens and sends
-  C16/C0D itself), the cursor is moved onto the armor slot with a genuine
-  `SendInput` event, the hotbar digit keys, the chat typing and the Enter
-  are posted as real window messages. The vanilla client builds and sends
+  performs every game-visible action as REAL input: the inventory key is
+  pressed for real (the vanilla client opens the screen and sends C16/C0D
+  itself), the cursor is moved onto the armor slot with a genuine
+  `SendInput` event, the hotbar digit keys are posted as real window
+  messages - and the repair command goes out with one real press of the
+  repair-macro key (default TAB), which the mod turns into the exact
+  packet a chat Enter would build. The vanilla client builds and sends
   every packet itself. The mod only READS state to verify each step - and
   it verifies the hover before every key press: the flow refuses to press
   anything unless the game itself confirms the armor slot as the hovered
@@ -55,7 +61,10 @@ double-Y (the keybind)
  ├─ digit key                                 <- vanilla mode-2 swap packet
  ├─ inventory key pressed again               <- vanilla close path (C0D)
  ├─ digit key                                 <- vanilla selects the slot (C09)
- ├─ chat key pressed (T), "/repair hand" TYPED, field READ BACK, Enter (C01)
+ ├─ MACRO key pressed (TAB)                   <- one real press; the mod sends
+ │                                              "/repair hand" itself (C01,
+ │                                              the chat-Enter mirror) - no
+ │                                              chat screen is ever opened
  ├─ server confirms (chat pattern or durability sync)
  ├─ the same verified swap puts the piece back on
  └─ the splash healing potion is selected; your cursor returns where it was
@@ -68,7 +77,6 @@ can never drop or shuffle items mid-swap (`guardInput`, default on).
 ## The repair keybind
 
 Default **Y**, rebindable under Options > Controls > Armor Repair.
-
 - **double-press safety (default on)**: the key must be pressed TWICE within
   half a second before a flow starts - a single accidental press mid-fight
   does nothing but draw one gray hint line. Toggle with
@@ -80,6 +88,25 @@ Default **Y**, rebindable under Options > Controls > Armor Repair.
   presses that digit). No free slot -> a clean red chat line, nothing moved.
 - spam protection: presses are drained while a flow runs or the cooldown
   (1 s default) is active - a hammered key can never queue a burst.
+
+## The repair macro key
+
+Default **TAB**, rebindable under Options > Controls > Armor Repair (the
+same category). A real press - yours, or the one the helper exe posts
+mid-flow - sends the configured command (`command`, default `/repair hand`)
+IMMEDIATELY, exactly like typing it into the chat and pressing Enter:
+same packet (`C01PacketChatMessage`), built by the same vanilla code path
+(Forge's `GuiScreen.sendChatMessage`), with the command in your chat
+up-arrow history. No chat screen is opened, nothing is typed, nothing can
+be mis-typed or duplicated.
+
+- vanilla gating applies: while ANY screen is open the key is swallowed by
+  that screen (Minecraft never ticks keybinds then) - the send can only
+  happen in-game, like a chat message you type.
+- TAB is also the vanilla player-list key: a macro press makes the list
+  flash for the hold duration (~18 ms through the exe). Cosmetic only.
+- rebind it to a free key if you use TAB a lot; the exe flow follows the
+  binding automatically.
 
 ## Commands
 
@@ -104,7 +131,7 @@ shown by `/armorrepair status`. Highlights:
 | key | default | meaning |
 | --- | --- | --- |
 | `inputMode` | `exe` | `exe` = external helper (recommended), `packet` = legacy |
-| `command` | `/repair hand` | the command typed into chat while the piece is held |
+| `command` | `/repair hand` | the command the macro key press sends while the piece is held |
 | `successPattern` | SkyPVP line | regex matched against the server's reply |
 | `cooldownTicks` | `20` | anti-spam cooldown after every flow |
 | `requireDoublePress` | `true` | the repair key must be pressed twice (safety) |

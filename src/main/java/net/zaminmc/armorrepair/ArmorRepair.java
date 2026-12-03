@@ -12,7 +12,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * ArmorRepair v4.1.0 - client-side armor repair for Forge 1.8.9.
+ * ArmorRepair v4.2.0 - client-side armor repair for Forge 1.8.9.
  *
  * v4.0.0: repairs are MANUAL. Press the repair keybind (default Y, rebindable)
  * or run /armorrepair repair and exactly ONE flow runs - on the equipped
@@ -32,17 +32,24 @@ import org.apache.logging.log4j.Logger;
  * must be pressed TWICE within half a second - a single accidental press
  * does nothing but draw one gray hint line.
  *
+ * v4.2.0 MACRO KEY: the repair command itself goes out on ONE real key
+ * press of the repair-macro keybind (default TAB, rebindable) - the mod
+ * registers the keybind, and a press (the player's own or the helper
+ * exe's) sends the configured command through the exact chat-Enter code
+ * path (Forge's GuiScreen.sendChatMessage mirror, C01PacketChatMessage).
+ * No chat screen is opened, nothing is typed. The exe flow presses this
+ * key instead of typing into the chat.
+ *
  * v3.0.0 INPUT ARCHITECTURE (Abaser-style, at the server owner's request):
- * by default (inputMode=exe) NONE of those actions are performed by the mod
- * itself. The mod is ONLY the coordinator: it reads game state and tells the
- * helper WHAT to do, and verifies every step afterwards. The mod owns a
- * small external helper exe (assets/armorrepair/native/ArmorRepairHelper.exe,
- * unpacked to <gameDir>/config/armorrepair/, started with the JVM pid,
- * auto-killed when Minecraft exits by three independent mechanisms) and that
- * helper performs every game-visible input at the OS level - real window
- * messages for the E key, the hotbar digit keys and the chat typing. The
- * VANILLA client then builds and sends every packet itself, transaction
- * ids included. The mod never touches packets in this mode.
+ * by default (inputMode=exe) the swaps and the cursor are performed by the
+ * mod's small external helper exe (assets/armorrepair/native/
+ * ArmorRepairHelper.exe, unpacked to <gameDir>/config/armorrepair/, started
+ * with the JVM pid, auto-killed when Minecraft exits by three independent
+ * mechanisms) - real window messages for the E key and the hotbar digit
+ * keys, a real SendInput move for the hover. The macro key press is the
+ * same kind of real OS-level input; only the command SEND is mod-side
+ * (the chat-Enter mirror), because that is the feature: the key press
+ * means "send the repair command now".
  *
  * The legacy mode (inputMode=packet) keeps the v2.x behavior: the mod sends
  * the swaps through PlayerControllerMP.windowClick, C09 held-item changes
@@ -53,7 +60,7 @@ import org.apache.logging.log4j.Logger;
 public class ArmorRepair {
     public static final String MODID = "armorrepair";
     public static final String NAME = "ArmorRepair";
-    public static final String VERSION = "4.1.0";
+    public static final String VERSION = "4.2.0";
 
     public static final Logger LOGGER = LogManager.getLogger(NAME);
 
@@ -110,6 +117,7 @@ public class ArmorRepair {
 
             LOGGER.info("ArmorRepair " + VERSION + " loaded (client-side only, input mode: "
                     + ArmorRepairConfig.inputMode + ", repair key: " + RepairKeybind.name()
+                    + ", macro key: " + RepairMacro.name()
                     + "). " + ArmorRepairConfig.summary());
         }
     }

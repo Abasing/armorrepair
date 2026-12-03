@@ -117,7 +117,7 @@ public final class ArmorRepairConfig {
                         + "          by this mod, killed automatically when Minecraft exits)\n"
                         + "          performs every game-visible input by posting real window\n"
                         + "          messages into the Minecraft window: E key, hotbar digit\n"
-                        + "          keys, chat typing. The vanilla client builds and sends\n"
+                        + "          keys; the repair command goes out on one macro key press.\n"
                         + "          every packet itself - the mod never touches packets.\n"
                         + "  packet - legacy mode: the mod itself sends the swap/hold/chat\n"
                         + "          packets through the vanilla controller calls.\n"
@@ -138,7 +138,7 @@ public final class ArmorRepairConfig {
                         + "inventory cannot be used mid-fight). If there is none, the\n"
                         + "previously held slot is selected instead.");
         guardInput = c.getBoolean("guardInput", "general", guardInput,
-                "v4.0.0: while a repair flow has the inventory (or chat) screen open,\n"
+                "v4.0.0: while a repair flow has the inventory screen open,\n"
                         + "block YOUR clicks and keys on that screen - an accidental click\n"
                         + "can never drop or relocate items mid-flow. The block is only ever\n"
                         + "active while a flow runs; screens you open yourself are untouched.\n"

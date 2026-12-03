@@ -3,6 +3,54 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.2.0] - unreleased
+
+The repair command is sent with ONE real key press. The whole
+chat-typing chain (chat key, WM_CHAR run, field read-back, Enter) is
+gone - and with it the entire WM_CHAR surface the 2026-12 audit pinned.
+
+### Added
+
+- **The repair macro keybind** (`key.armorrepair.repairmacro`, default TAB,
+  rebindable under Options > Controls > Armor Repair): a real press - the
+  player's own, or the one the helper exe posts mid-flow - sends the
+  configured command (`command`, default `/repair hand`) exactly like a
+  chat Enter would. The send is a bytecode-verified mirror of Forge 1.8.9
+  `GuiScreen.sendChatMessage(msg, true)` (`addToSentMessages` ->
+  `ClientCommandHandler` gate -> `EntityPlayerSP.sendChatMessage`; the
+  gate returns 0 silently for server-side commands, so `/repair hand`
+  falls through to the same `C01PacketChatMessage` a typed line builds).
+  Vanilla gating stays exact: Minecraft only ticks keybinds while no
+  screen is open, so a press while any screen is up is swallowed, never
+  queued - the send can only happen in-game. One press = one send.
+- `MacroSend`: the send marker the exe flow verifies against - an exact
+  string plus a timestamp floor, the typed-field read-back's replacement
+  one level up (a press that never sends, or a command that changed under
+  the flow, aborts the flow unconfirmed with nothing verified).
+
+### Changed
+
+- **The exe flow sends the command with one macro key press** (was: chat
+  key + WM_CHAR run + exact field read-back + Enter + waitFor chat
+  closed). No chat screen is ever opened, no text field exists, no WM_CHAR
+  is typed; one key press is one merged key event whose synthesized
+  character the keycode branch never reads. The exe protocol keeps
+  `MCHAR`/`MENTER` and the WinPump model keeps pinning the
+  TranslateMessage/retained-merge verdict - but the flow no longer routes
+  through it.
+- Removed with the typing step: `GamePort.chatFieldText`/`chatKeyVk` (and
+  the `GuiChat.inputField` reflection), `HelperLink.type`/`pressEnter`,
+  `GuardedScreens.GuardedChat`, `InputGuard.expectText`/`consumeChar`, and
+  the handler's chat-screen swap in `onGuiOpen`. The inventory guard
+  (click-dead, announced digits only) is unchanged.
+- The headless end-to-end suite grows to **246 checks** (was 228): the
+  macro keybind is pinned end to end - one merged TAB event per flow, zero
+  standalone keycode-0 events (the flow types nothing), zero open-chat
+  events, per-press drain semantics, the vanilla swallow-while-screen-open
+  gating, plus two new failure scenarios: a macro press that never sends
+  (caught with NOTHING reaching the server) and a mid-flow command change
+  (never confirmed; the flow aborts unconfirmed and rolls back).
+
 ## [4.1.0] - unreleased
 
 The mod becomes a pure coordinator, the exe does everything, and the whole

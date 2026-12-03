@@ -340,3 +340,68 @@ after a live server replied with an unexpected wording.
   commit messages, authored as Abasing). Uncommitted work does not exist.
 - The Gradle output pipe hang and the `.git` recovery procedure are in
   [TOOLCHAIN.md](TOOLCHAIN.md).
+
+## v4.2.0 - the macro key (2026-12-03)
+
+The user's design change: instead of the helper pressing T, typing
+`/repair hand` and pressing Enter, the mod registers a repair-macro
+keybind (default TAB) and the helper presses THAT - the mod itself sends
+the command. One real key press replaces the whole typing chain, and the
+WM_CHAR surface (TranslateMessage, the retained-event merge, the field
+read-back) leaves the flow's critical path entirely.
+
+### The verified send chain (every link pinned)
+
+1. helper exe: `MKEY 0x9` -> `PostMessageW(WM_KEYDOWN, VK_TAB)` + 18 ms +
+   `WM_KEYUP` (native/ArmorRepairHelper.c `postKey`; accepts any VK
+   1..0xFE, so no helper change was needed).
+2. WinPump (modeled 1:1, asserted): TranslateMessage synthesizes
+   `WM_CHAR 0x09` for the KEYDOWN (neutral US state) and the pump
+   dispatches it right after; WindowsKeyboard's retained-event merge
+   absorbs it -> Minecraft receives ONE combined event
+   (`key=15 down=1 char=9`). Pinned by raw-event assertions in both the
+   pump scenario and the flow scenarios.
+3. vanilla routing (MCP 9.19): with `currentScreen == null`, runTick's
+   keyboard loop calls `KeyBinding.setKeyBindState` + `onTick` ->
+   `pressTime++` on the macro keybind. With ANY screen open the screen's
+   own `handleInput` drains the batch and the keybind is never ticked -
+   a press while a screen is up is SWALLOWED, never queued. Pinned by
+   the swallow assertion in the macro-keybind scenario.
+4. mod drain (`RepairMacro.consumeAndSend`, ClientTickEvent Phase END -
+   after runTick's own keybind polling): drains the burst, sends ONCE per
+   tick-burst. The send is a bytecode-verified mirror of Forge 1.8.9
+   `GuiScreen.sendChatMessage(msg, true)` (disassembled from the shipped
+   forgeBin-1.8.9-11.15.1.2318 jar):
+   `addToSentMessages` -> `if (ClientCommandHandler.instance
+   .executeCommand(player, msg) == 0) player.sendChatMessage(msg)`; the
+   handler returns 0 silently for unknown (server-side) commands, so
+   `/repair hand` falls through to the same `C01PacketChatMessage` a
+   typed line builds. The server cannot distinguish this from a player
+   typing the command - it is the same packet from the same code.
+5. verification (`MacroSend`): the drain records `{command, ms}` under a
+   lock; the flow polls `arrivedAfter(fromMs, cfg.command)` - an exact
+   string plus a timestamp floor. A press that never sends (rebound,
+   mouse-bound, swallowed) or a command that changed under the flow
+   (config reload) aborts the flow UNCONFIRMED with a clean rollback -
+   the typed-field read-back's replacement, one level up.
+
+### What was removed (the seam stays minimal)
+
+`GamePort.chatFieldText`/`chatKeyVk` (+ the `GuiChat.inputField`
+reflection in McPort), `HelperLink.type`/`pressEnter` (+ BridgeLink,
+HelperBridge), `SimLink`'s typing fault knobs, `GuardedScreens.GuardedChat`,
+`InputGuard.expectText`/`consumeChar`, the handler's chat swap in
+`onGuiOpen`. The exe protocol keeps MCHAR and WinPump keeps modeling it -
+the duplicate-character verdict (MCHAR is safe, the keyed-char design
+doubles) stays pinned by the pump scenarios; the flow just no longer
+routes through that surface.
+
+### Residual races (documented, accepted)
+
+- A player pressing the macro key mid-flow can send the command before
+  the flow's own press; the marker cannot distinguish them (they ARE
+  identical by design) and the confirmation still requires the server's
+  reply / the durability sync. Same class as the pre-existing
+  chat-reply race.
+- One press = one send, per press (vanilla keybind semantics - like
+  typing the command twice). The flow presses exactly once per attempt.

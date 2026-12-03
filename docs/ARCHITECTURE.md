@@ -48,9 +48,9 @@ performs the game-visible actions:
 | --- | --- | --- |
 | swaps | real digit key over a verified hover -> vanilla `checkHotbarKeys` sends the mode-2 click | `PlayerControllerMP.windowClick(0, slot, hotbar, 2)` |
 | held item | real digit key -> vanilla `runTick` sends C09 | `inventory.currentItem` + C09 packet |
-| command | real WM_CHAR typing + Enter -> vanilla GuiChat sends C01 | `sendChatMessage` |
+| command | one real macro key press (TAB) -> the mod's chat-Enter mirror sends C01 | `sendChatMessage` |
 | inventory screen | real inventory key press (E) -> vanilla `runTick` opens C16 + GuiInventory; E again closes through `GuiContainer.keyTyped` (C0D) | C16 + GuiInventory (guiAssist) |
-| chat screen | real chat key press (T) -> vanilla `runTick` opens GuiChat | (packet mode never opens chat) |
+| chat screen | never opened since v4.2.0 - the macro key press needs no screen (vanilla only ticks keybinds with no screen up) | (packet mode never opens chat) |
 | who builds packets | the vanilla client, always | the mod, through vanilla controller calls |
 
 `exe` exists because the server owner wants every action to look exactly
@@ -115,8 +115,10 @@ jar AND exactly the code the headless test verifies. Phases:
   misfire diagnosis on timeout), exe presses the inventory key again
   (vanilla close path).
 - **B - select + command**: digit key (hotbar select, no screen open), exe
-  presses the chat key (vanilla T path), type the command, READ BACK the
-  input field, Enter.
+  presses the repair-macro key (default TAB - the flow reads the LIVE
+  binding through `GamePort.macroKeyVk`), the handler's client-tick drain
+  sends the command through the chat-Enter mirror, the flow verifies the
+  exact string landed (MacroSend marker) before anything is confirmed.
 - **C - confirm**: poll the server reply queue (success regex / permission
   denial / failure markers) and the synced durability; timeout = rollback.
 - **D - restore**: the same verified swap, reversed; one re-press retry if
@@ -151,13 +153,14 @@ v4.1.0 made the split strict: the mod never calls `displayGuiScreen` or
 `closeScreen` for a flow. The helper presses the player's REAL keybinds -
 the inventory key to open (the vanilla `runTick` path sends C16 and opens
 the screen itself), the inventory key again to close (the vanilla
-`GuiContainer.keyTyped` path, C0D), the chat key to open the chat. The
-click/key guard survives through `GuiOpenEvent`: while a flow is active,
+`GuiContainer.keyTyped` path, C0D), and since v4.2.0 the repair-macro key
+for the command send (no screen involved). The click/key guard survives
+through `GuiOpenEvent`: while a flow is active,
 `ArmorRepairHandler.onGuiOpen` replaces the about-to-open vanilla
-`GuiInventory`/`GuiChat` with its guarded twin, so the screen the exe just
-opened is click-dead for the player while only announced keys pass. When no
-flow runs, the event handler does nothing - the player's own screens are
-never touched. A mouse-bound inventory/chat keybind is refused with a clean
+`GuiInventory` with its guarded twin, so the screen the exe just opened is
+click-dead for the player while only announced keys pass. When no flow
+runs, the event handler does nothing - the player's own screens are never
+touched. A mouse-bound inventory/macro keybind is refused with a clean
 message before anything is pressed.
 
 ## GuardedScreens + InputGuard - click safety
@@ -170,14 +173,15 @@ with real keys; `GuiOpenEvent` swaps in the guarded twins - see above):
   `keyTyped` passes ONLY the inventory key / Esc (close, always allowed -
   the panic button) and keys the flow announced. A stray Q (drop on the
   hovered slot) or a digit (swap a random slot) can never land.
-- `GuardedChat`: only the announced command characters and the Enter pass;
-  the command line cannot be corrupted by player typing.
-- `InputGuard` is the announcement gate: before posting a key or typing a
-  char, the flow announces it (with a short validity window); the guarded
-  screen consumes the announcement when the input arrives. Announcement -
-  not content filtering - is what makes it safe: a helper-posted digit and
-  a player-pressed digit are identical at event level, only the
-  announcement tells them apart.
+- `InputGuard` is the announcement gate: before posting a key, the flow
+  announces it (with a short validity window); the guarded screen consumes
+  the announcement when the input arrives. Announcement - not content
+  filtering - is what makes it safe: a helper-posted digit and a
+  player-pressed digit are identical at event level, only the announcement
+  tells them apart. (The guarded chat screen is gone since v4.2.0: the
+  macro key press happens with NO screen open, so there is nothing to
+  guard and nothing the player's typing could corrupt - the exact-string
+  MacroSend check replaced the read-back.)
 
 `guardInput=false` turns both screens into vanilla pass-throughs.
 
