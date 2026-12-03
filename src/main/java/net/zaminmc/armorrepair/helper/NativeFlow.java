@@ -153,7 +153,7 @@ public final class NativeFlow implements Runnable {
         } catch (Abort a) {
             result = rollback(a);
         } catch (HelperLink.Failure he) {
-            log("warn", "helper died mid-flow: " + he.getMessage()
+            log("warn", "helper failed mid-flow: " + he.getMessage()
                     + " - restarting it for the rollback");
             String err = link.ensureAlive();
             if (err != null && err.contains("throttled")) {
@@ -167,7 +167,7 @@ public final class NativeFlow implements Runnable {
                 result = catastrophic("helper exe is unavailable (" + err + ") and the "
                         + pieceName() + " is still off - re-equip it manually");
             } else {
-                result = rollback(new Abort("helper died: " + he.getMessage()));
+                result = rollback(new Abort(he.getMessage()));
             }
         } catch (Throwable t) {
             log("error", "native flow crashed: " + t);

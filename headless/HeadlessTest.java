@@ -149,12 +149,17 @@ public final class HeadlessTest {
     }
 
     /**
-     * THE LIVE 4.1.0 WINDOWS REGRESSION: the helper's WINRECT reported a
-     * client origin of -1141505040 (stale/recycled-window coordinates that
-     * drifted per query) while the same HWND still delivered the key posts,
-     * so the flow aimed the cursor at MHOVER -1141504368 910 and the real
-     * helper's SendInput bounds check refused it ("ERR SEND"). The layers
-     * must refuse such geometry BEFORE anything can move:
+     * THE LIVE 4.1.0/4.2.0-13 WINDOWS REGRESSION: the helper's WINRECT
+     * reported garbage client origins (-1141505040 / -1091305472, drifting
+     * per query) while the same HWND still delivered the key posts, so the
+     * flow aimed the cursor at MHOVER -1141504368 910 and the real
+     * helper's SendInput bounds check refused it ("ERR SEND"). Root cause
+     * (found in build 14): readWindowRect handed an UNINITIALIZED POINT to
+     * ClientToScreen, which transforms the point it is given - the helper
+     * converted its own stack garbage into the client origin; the fix
+     * initializes the POINT, and the native protocol test now runs the
+     * real conversion path with an uninitialized-point tripwire. The
+     * layers must STILL refuse such geometry BEFORE anything can move:
      *   - helper side: rectSane bounds the read to the virtual desktop and
      *     re-discovers the window once, and an insane read answers
      *     "ERR RECT <values>" instead of a usable rect;

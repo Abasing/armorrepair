@@ -293,9 +293,12 @@ public final class HelperBridge {
 
     /**
      * Real window rects never exceed the 16-bit virtual-desktop coordinate
-     * space. A reply outside it means the helper measured a stale or
-     * recycled window (the live 4.1.0 run reported a client origin of
-     * -1141505040) - such numbers must never drive a cursor move.
+     * space. A reply outside it means the helper measured geometry no
+     * window ever had - live build 9 reported a client origin of
+     * -1141505040 and build 13 one of -1091305472, both later root-caused
+     * to the helper's own uninitialized POINT handed to ClientToScreen
+     * (fixed in build 14); the check stays for stale/recycled windows and
+     * any future read bug - such numbers must never drive a cursor move.
      */
     static boolean rectPlausible(int x, int y, int w, int h) {
         return Math.abs(x) <= 65535 && Math.abs(y) <= 65535
