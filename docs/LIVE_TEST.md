@@ -1,6 +1,6 @@
 # Windows live validation - the `/armorrepair test` runbook
 
-The headless suite (208 checks, `headless/run.sh`) proves the flow logic
+The headless suite (228 checks, `headless/run.sh`) proves the flow logic
 against a 1:1 model of every layer - the OS message queue, the LWJGL
 `PeekMessage`/`TranslateMessage` pump, the WindowsKeyboard retained-event
 merge, the vanilla 1.8.9 routing (see
@@ -136,6 +136,7 @@ The simulator cannot produce any of this - that is the point.
 | TEST FAILED - helper unavailable: ... | the helper exe could not be started (missing, blocked) | check `config\armorrepair\ArmorRepairHelper.exe`, antivirus quarantine, `/armorrepair restart` |
 | TEST FAILED - helper exe is unavailable ... re-equip it manually | the helper died mid-flow AND the rollback restart failed (rare) | the chat note says where the armor is - this is the documented manual-action path |
 | TEST FAILED - ... could not aim | the hover verification refused the position (window moved, scaling mismatch, mixed-DPI multi-monitor) | retest with the window at its launch position; if it persists, record the monitor/scaling setup - that is exactly the mixed-DPI data point the audit flags |
+| TEST FAILED - helper refused 'MHOVER <garbage>': ERR SEND / implausible WINRECT reply / computed a hover target outside the Minecraft window | the window rect read was corrupted (stale or recycled window handle - the build-9 live run showed a client origin of -1141504368 drifting per query while keys still worked); the layers refuse it and the full geometry is in the message | the fix re-discovers the window automatically - retest with build 9+; if the message repeats, attach the log (the geometry numbers identify the machine) and run from a freshly launched game |
 | TEST FAILED - ... did not land in the chat field | the typed command did not read back exactly | retest once; if persistent, attach the debug log - the WM_CHAR chain is now source-verified and modeled, so a live failure here is new information |
 | TEST FAILED - no server reply | the server's reply line matched neither the success nor the failure patterns | copy the server's exact reply line into `successPattern` (or `failurePatterns`) in `config\armorrepair.cfg`, `/armorrepair reload`, retest |
 | TEST FAILED - the staging slot is no longer empty / MANUAL ACTION NEEDED | something changed the inventory mid-flow (a real pickup) - the safety net refused to press | the chat note says where the armor is; this is the designed containment, not a defect - retest standing still |

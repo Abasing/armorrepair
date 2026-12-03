@@ -15,7 +15,7 @@ flow is now verified end to end by a headless live test.
   within half a second before a flow starts - a single accidental press
   mid-fight does nothing but draw one gray hint line ("Press Y again to
   repair"). The default repair key moves from R to **Y**.
-- **Headless end-to-end test** (`headless/`, 208 checks in 16 scenarios, runs in
+- **Headless end-to-end test** (`headless/`, 228 checks in 16 scenarios, runs in
   CI on every push): the flow engine was split behind two seams (`GamePort` for
   every state read, `HelperLink` for every exe command), making `NativeFlow`
   itself Minecraft-free - so the test drives the REAL engine, the exact
@@ -96,6 +96,17 @@ flow is now verified end to end by a headless live test.
     engineering facts (the keycode comes from the virtual key, not the
     lParam scancode - verified against the shipped LWJGL 2.9.4 sources);
     the release notes template said the default key was R.
+  - **first live Windows run (build 8)**: the helper's WINRECT read a
+    window client origin of ~-1141505040 (stale/recycled-window
+    coordinates drifting per query) while the same HWND still delivered
+    keys, so the flow aimed the cursor at MHOVER -1141504368 910 and the
+    helper's SendInput bounds refusal aborted the flow - nothing was
+    moved. The rect path is now validated end to end: the helper bounds
+    the read against the virtual desktop, re-discovers the window once on
+    an implausible rect and answers `ERR RECT <values>`; the mod rejects
+    an implausible reply and refuses a hover target outside its own
+    client rect, logging the full geometry. Regression: the live
+    signature is replayed in the headless suite (228 checks).
 
 ## [4.0.0] - unreleased
 

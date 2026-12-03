@@ -291,6 +291,17 @@ public final class HelperBridge {
         }
     }
 
+    /**
+     * Real window rects never exceed the 16-bit virtual-desktop coordinate
+     * space. A reply outside it means the helper measured a stale or
+     * recycled window (the live 4.1.0 run reported a client origin of
+     * -1141505040) - such numbers must never drive a cursor move.
+     */
+    static boolean rectPlausible(int x, int y, int w, int h) {
+        return Math.abs(x) <= 65535 && Math.abs(y) <= 65535
+                && w > 0 && w <= 65535 && h > 0 && h <= 65535;
+    }
+
     /** @return {x, y, w, h, minimized} of the MC window client area. */
     public static int[] winRect() throws HelperException {
         String r = rawCommand("WINRECT", CMD_TIMEOUT_MS);
@@ -299,15 +310,21 @@ public final class HelperBridge {
             throw new HelperException("helper did not answer WINRECT");
         }
         if (!r.startsWith("OK")) throw new HelperException("WINRECT: " + r);
+        int[] rect;
         try {
             String[] parts = r.substring(3).trim().split("\\s+");
-            return new int[]{
+            rect = new int[]{
                     Integer.parseInt(parts[0]), Integer.parseInt(parts[1]),
                     Integer.parseInt(parts[2]), Integer.parseInt(parts[3]),
                     Integer.parseInt(parts[4])};
         } catch (Exception e) {
             throw new HelperException("bad WINRECT reply: " + r);
         }
+        if (!rectPlausible(rect[0], rect[1], rect[2], rect[3])) {
+            alive = false; // a fresh process re-discovers the window from scratch
+            throw new HelperException("implausible WINRECT reply: " + r);
+        }
+        return rect;
     }
 
     /**

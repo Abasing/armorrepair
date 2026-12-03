@@ -38,6 +38,9 @@ final class SimLink implements HelperLink {
     boolean dropFirstTypedChar = false;
     /** Type as WM_KEYDOWN+WM_CHAR per character - the REJECTED design. */
     boolean typeAsKeyedCharRun = false;
+    /** When set, WINRECT reports these numbers instead of the healthy
+     * geometry (fault injection: the live 4.1.0 garbage-rect run). */
+    int[] winRectOverride = null;
 
     private int commandCount;
     private boolean failed;           // latched after failAfterCommands fired
@@ -92,6 +95,15 @@ final class SimLink implements HelperLink {
         commandCount++;
         sent.add("hover " + screenX + " " + screenY + (hoverDriftX != 0 || hoverDriftY != 0
                 ? " (+" + hoverDriftX + ",+" + hoverDriftY + " drift)" : ""));
+        // the real helper's SendInput layer refuses targets off the virtual
+        // desktop (hoverScreenAbsolute) - model the same refusal so garbage
+        // geometry fails here exactly like it did in the live 4.1.0 run
+        if (screenX < SimGame.DESK_X || screenY < SimGame.DESK_Y
+                || screenX >= SimGame.DESK_X + SimGame.DESK_W
+                || screenY >= SimGame.DESK_Y + SimGame.DESK_H) {
+            throw new Failure("helper refused 'MHOVER " + screenX + " " + screenY
+                    + "': ERR SEND");
+        }
         game.cursorX = screenX + hoverDriftX;
         game.cursorY = screenY + hoverDriftY;
     }
@@ -126,6 +138,7 @@ final class SimLink implements HelperLink {
     public int[] winRect() throws Failure {
         gate();
         commandCount++;
+        if (winRectOverride != null) return winRectOverride.clone();
         return new int[]{SimGame.WIN_X, SimGame.WIN_Y, SimGame.WIN_W, SimGame.WIN_H, 0};
     }
 

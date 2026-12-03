@@ -64,6 +64,7 @@ public final class HeadlessTest {
                 + " (the classes from build/classes/main, no stubs of the flow logic)\n");
 
         scenarioHappyChatReply();
+        scenarioGarbageWinRect();
         scenarioHappyDurabilitySync();
         scenarioPermissionDenied();
         scenarioServerRefusal();
@@ -135,6 +136,67 @@ public final class HeadlessTest {
                         && hasRawEvent(link, "key=28 down=1 char=13"));
         checkSafety(game, 5, "happy");
         checkUntouched(game, "happy");
+        game.shutdown();
+    }
+
+    /**
+     * THE LIVE 4.1.0 WINDOWS REGRESSION: the helper's WINRECT reported a
+     * client origin of -1141505040 (stale/recycled-window coordinates that
+     * drifted per query) while the same HWND still delivered the key posts,
+     * so the flow aimed the cursor at MHOVER -1141504368 910 and the real
+     * helper's SendInput bounds check refused it ("ERR SEND"). The layers
+     * must refuse such geometry BEFORE anything can move:
+     *   - helper side: rectSane bounds the read to the virtual desktop and
+     *     re-discovers the window once, and an insane read answers
+     *     "ERR RECT <values>" instead of a usable rect;
+     *   - mod side: HelperBridge.rectPlausible rejects the reply;
+     *   - aim time: hoverTarget refuses a target outside its own client
+     *     rect and puts the full geometry into the abort message.
+     * NOTHING may move, no digit may be pressed, no command may reach the
+     * server, and the failure text must carry the refused coordinates.
+     */
+    private static void scenarioGarbageWinRect() throws Exception {
+        // unit: the mod-side plausibility gate
+        check("garbage rect: the live -1141505040 signature is rejected",
+                !HelperBridge.rectPlausible(-1141505040, 437, 1920, 1080));
+        check("garbage rect: sane maximized window accepted",
+                HelperBridge.rectPlausible(0, 0, 1920, 1080));
+        check("garbage rect: origin beyond the 16-bit desktop rejected",
+                !HelperBridge.rectPlausible(-70000, 0, 1920, 1080));
+        check("garbage rect: size beyond the 16-bit desktop rejected",
+                !HelperBridge.rectPlausible(0, 0, 70000, 1080));
+        check("garbage rect: zero size rejected",
+                !HelperBridge.rectPlausible(0, 0, 0, 1080));
+
+        // flow level: garbage fed through the link - the hover must be
+        // refused by the simulated SendInput layer and the flow must die
+        // safely with the coordinates in the message
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        link.winRectOverride = new int[]{-1141505040, 437, 1920, 1080, 0};
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("garbage rect: flow failed", r != null && !r.success);
+        check("garbage rect: the refusal names the MHOVER line and ERR SEND",
+                r != null && r.failReason != null && r.failReason.contains("MHOVER")
+                        && r.failReason.contains("ERR SEND"));
+        check("garbage rect: a hover WAS attempted (the refusal is the guard)",
+                anyStartsWith(link.sent, "hover -"));
+        check("garbage rect: NO digit was ever pressed in the inventory",
+                game.digitPressesInInventory.isEmpty());
+        check("garbage rect: no held-item packet (C09) ever sent",
+                countEvents(game, "C09 held") == 0);
+        check("garbage rect: no /repair hand ever sent",
+                !hasEvent(game, "C01 ChatMessage \"/repair hand\""));
+        check("garbage rect: armor stayed equipped",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET);
+        check("garbage rect: staging hotbar slot untouched", game.slots[44] == null);
+        checkUntouched(game, "garbage rect");
         game.shutdown();
     }
 
@@ -792,6 +854,14 @@ public final class HeadlessTest {
             if (e.startsWith(prefix)) n++;
         }
         return n;
+    }
+
+    /** Any recorded link command starts with the prefix? */
+    private static boolean anyStartsWith(java.util.List<String> lines, String prefix) {
+        for (String e : lines) {
+            if (e.startsWith(prefix)) return true;
+        }
+        return false;
     }
 
     /** Raw LWJGL event delivered by the pump ("key=20 down=1 char=116")? */

@@ -63,6 +63,10 @@ final class SimGame implements GamePort {
 
     /** Window client area on screen (matches the helper mock: 100,50,854,480). */
     static final int WIN_X = 100, WIN_Y = 50, WIN_W = 854, WIN_H = 480;
+    /** The simulated OS virtual desktop: the REAL helper's SendInput layer
+     * (hoverScreenAbsolute) refuses targets off it, so the fake exe models
+     * the same refusal - garbage geometry must fail exactly like live. */
+    static final int DESK_X = 0, DESK_Y = 0, DESK_W = 1920, DESK_H = 1080;
     /** GUI (scaled) resolution: 854x480 client pixels at GUI scale 2. */
     static final int GUI_W = 427, GUI_H = 240;
     static final int GUI_LEFT = (GUI_W - 176) / 2;   // GuiContainer.initGui arithmetic

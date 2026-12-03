@@ -217,8 +217,28 @@ static BOOL findWindow(DWORD pid) {
     return found != NULL;
 }
 
-static BOOL winRect(int *x, int *y, int *w, int *h, int *mini) {
-    if (!hwndValid() && !findWindow(g_parentPid)) return FALSE;
+/**
+ * A client rect a real window can produce: the client origin sits on (or a
+ * little around) the virtual desktop and the size fits inside it.
+ * GetClientRect/ClientToScreen on a stale or recycled HWND - one that still
+ * passes IsWindow - can report coordinates no window ever had (the live
+ * 4.1.0 run showed a client origin of -1141505040 that drifted per query
+ * while the same HWND still delivered keys), so the read is sanity-checked
+ * before it may drive a cursor move.
+ */
+static BOOL rectSane(long x, long y, long w, long h) {
+    long vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    long vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    long vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    long vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) return FALSE;
+    if (w <= 0 || h <= 0 || w > vw || h > vh) return FALSE;
+    return x >= vx - 128 && y >= vy - 128
+            && x <= vx + vw && y <= vy + vh;
+}
+
+/** One GetClientRect + ClientToScreen read of the cached window. */
+static BOOL readWindowRect(int *x, int *y, int *w, int *h, int *mini) {
     POINT pt;
     RECT rc;
     if (!GetClientRect(g_hwnd, &rc) || !ClientToScreen(g_hwnd, &pt)) return FALSE;
@@ -229,6 +249,17 @@ static BOOL winRect(int *x, int *y, int *w, int *h, int *mini) {
     if (*w <= 0 || *h <= 0) return FALSE;
     *mini = IsIconic(g_hwnd) ? 1 : 0;
     return TRUE;
+}
+
+static BOOL winRect(int *x, int *y, int *w, int *h, int *mini) {
+    /* the cached window is tried first; an implausible rect (stale/recycled
+     * HWND or a DPI-desynced read) re-discovers the window once and retries,
+     * mirroring how postMsg retries its PostMessage */
+    if (hwndValid() && readWindowRect(x, y, w, h, mini)
+            && rectSane(*x, *y, *w, *h)) return TRUE;
+    if (!findWindow(g_parentPid)) return FALSE;
+    if (!readWindowRect(x, y, w, h, mini)) return FALSE;
+    return rectSane(*x, *y, *w, *h);
 }
 
 /**
@@ -407,11 +438,13 @@ int main(int argc, char **argv) {
             out("OK");
             break;
         } else if (strcmp(cmd, "WINRECT") == 0) {
-            int x, y, w, h, mini;
+            int x = 0, y = 0, w = 0, h = 0, mini = 0;
             if (winRect(&x, &y, &w, &h, &mini)) {
                 outOk("OK %d %d %d %d %d", x, y, w, h, mini);
             } else {
-                out("ERR NOWINDOW");
+                /* the refused read goes back to the mod so a corrupted
+                 * window rect shows up in the mod's log verbatim */
+                outOk("ERR RECT %d %d %d %d", x, y, w, h);
             }
         } else if (strcmp(cmd, "SLEEP") == 0) {
             char rest[64];

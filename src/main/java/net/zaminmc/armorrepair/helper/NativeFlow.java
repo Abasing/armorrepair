@@ -428,9 +428,25 @@ public final class NativeFlow implements Runnable {
         if (guiPoint == null) throw new Abort("the inventory screen closed before the hover");
         float px = rect[2] / (float) guiPoint[2];  // real client pixels per GUI pixel
         float py = rect[3] / (float) guiPoint[3];
-        return new int[]{
+        int[] target = new int[]{
                 rect[0] + Math.round(guiPoint[0] * px),
                 rect[1] + Math.round(guiPoint[1] * py)};
+        // THE INVARIABLE RULE, aim-time edition: the target must land inside
+        // the very client rect it was computed from. For any sane geometry
+        // this holds by construction (guiX scales into [0, client width]),
+        // so a violation means the rect or the GUI point is corrupt - the
+        // live 4.1.0 run produced exactly that - and the numbers are
+        // refused here, never sent to the helper. The full geometry goes
+        // into the message so the next live run diagnoses itself.
+        if (target[0] < rect[0] || target[0] >= rect[0] + rect[2]
+                || target[1] < rect[1] || target[1] >= rect[1] + rect[3]) {
+            throw new Abort("computed a hover target outside the Minecraft window (armor slot "
+                    + containerSlot + "): target " + target[0] + "," + target[1]
+                    + " from client rect " + rect[0] + "," + rect[1] + " " + rect[2] + "x"
+                    + rect[3] + ", GUI point " + guiPoint[0] + "," + guiPoint[1] + " of "
+                    + guiPoint[2] + "x" + guiPoint[3] + " - deferring");
+        }
+        return target;
     }
 
     /**
