@@ -59,7 +59,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "4.1.0";
+    public static final String VERSION = "4.3.0";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -253,12 +253,29 @@ public final class RepairBrain {
          * splash healing potion is in the hotbar.
          */
         public final boolean preferHealPotion;
+        /**
+         * v4.3.0 reserveHotbar: 1-9 reserves that hotbar slot as THE staging
+         * slot - the armor swaps with it even when it holds an item (vanilla
+         * relocates the displaced item to the first free inventory slot).
+         * 0 = off: the staging slot must be empty (the v4.0 rule).
+         */
+        public final int reserveHotbarSlot;
 
         public Settings(boolean enabled, String command, String successPattern,
                         String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
                         int verifyDelayTicks, int stepDelayTicks, int settleTicks,
                         boolean humanize, boolean guiAssist, boolean exeMode,
                         boolean preferHealPotion) {
+            this(enabled, command, successPattern, failurePatterns, repairTimeoutTicks,
+                    cooldownTicks, verifyDelayTicks, stepDelayTicks, settleTicks,
+                    humanize, guiAssist, exeMode, preferHealPotion, 0);
+        }
+
+        public Settings(boolean enabled, String command, String successPattern,
+                        String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
+                        int verifyDelayTicks, int stepDelayTicks, int settleTicks,
+                        boolean humanize, boolean guiAssist, boolean exeMode,
+                        boolean preferHealPotion, int reserveHotbarSlot) {
             this.enabled = enabled;
             this.command = command;
             this.successPattern = successPattern == null ? "" : successPattern;
@@ -272,6 +289,7 @@ public final class RepairBrain {
             this.guiAssist = guiAssist;
             this.exeMode = exeMode;
             this.preferHealPotion = preferHealPotion;
+            this.reserveHotbarSlot = Math.max(0, Math.min(9, reserveHotbarSlot));
         }
     }
 
@@ -330,6 +348,10 @@ public final class RepairBrain {
     private int armorSlot = -1;          // container slot 5..8
     private int armorIndex = -1;         // 0=helmet..3=boots
     private ItemView armorSnapshot;
+    /** v4.3.0: the staging slot's content at flow start - the swap-rejected
+     *  detection for the reserved mode (a rejected swap changes NOTHING:
+     *  armor still worn, reserved slot still holding its previous item). */
+    private ItemView stageSnapshot;
     private int hotbarE = -1;            // hotbar index the armor is moved to
     private int originalHeld = -1;
     private boolean armorMoved;
@@ -483,22 +505,36 @@ public final class RepairBrain {
         if (piece < 0) {
             return test ? "no damaged piece" : "nothing to repair";
         }
-        // an EMPTY hotbar slot is required - v4 refuses cleanly instead of
-        // stashing items around (the v2.x stash dance is gone for good)
+        // staging slot selection. v4.3.0 reserveHotbar: the reserved slot
+        // (1-9) is used even when it holds an item - vanilla mode-2 swaps
+        // relocate the displaced item to the first free inventory slot, which
+        // the relocation-target check below guarantees exists. Without a
+        // reserved slot the v4.0 rule stands: an EMPTY hotbar slot is
+        // required, refused cleanly before anything is clicked.
         int e = -1;
         boolean mouseBound = false;
-        for (int i = 0; i < 9; i++) {
-            if (!s.hotbar[i].isPresent()) {
-                if (cfg.exeMode && s.nativeAvailable && !hotbarKeyUsable(s, i)) {
-                    mouseBound = true; // empty, but the helper cannot press it
-                    continue;
-                }
-                e = i;
-                break;
+        if (cfg.reserveHotbarSlot >= 1) {
+            e = cfg.reserveHotbarSlot - 1;
+            if (cfg.exeMode && s.nativeAvailable && !hotbarKeyUsable(s, e)) {
+                return "mouse bound slot"; // the reserved slot has no keyboard key
             }
-        }
-        if (e < 0) {
-            return mouseBound ? "mouse bound slot" : "no empty hotbar slot";
+            if (!hasRelocationTarget(s, e)) {
+                return "reserved slot no room";
+            }
+        } else {
+            for (int i = 0; i < 9; i++) {
+                if (!s.hotbar[i].isPresent()) {
+                    if (cfg.exeMode && s.nativeAvailable && !hotbarKeyUsable(s, i)) {
+                        mouseBound = true; // empty, but the helper cannot press it
+                        continue;
+                    }
+                    e = i;
+                    break;
+                }
+            }
+            if (e < 0) {
+                return mouseBound ? "mouse bound slot" : "no empty hotbar slot";
+            }
         }
         if (test) {
             testActive = true;
@@ -531,8 +567,13 @@ public final class RepairBrain {
             return "you are not wearing any damaged armor piece - the test needs one";
         if ("no empty hotbar slot".equals(reason))
             return "no empty hotbar slot - free one slot to repair";
+        if ("reserved slot no room".equals(reason))
+            return "your reserved hotbar slot holds an item and your inventory is"
+                    + " completely full - free one slot anywhere so the item can"
+                    + " move aside";
         if ("mouse bound slot".equals(reason))
-            return "the empty hotbar slot has no keyboard key - rebind it in Options > Controls";
+            return "the staging hotbar slot has no keyboard key - rebind it in"
+                    + " Options > Controls";
         return reason;
     }
 
@@ -541,7 +582,8 @@ public final class RepairBrain {
         if ("nothing to repair".equals(reason) || "no damaged piece".equals(reason)) {
             return "info";
         }
-        if ("no empty hotbar slot".equals(reason) || "mouse bound slot".equals(reason)) {
+        if ("no empty hotbar slot".equals(reason) || "reserved slot no room".equals(reason)
+                || "mouse bound slot".equals(reason)) {
             return "fail";
         }
         return "warn";
@@ -708,6 +750,7 @@ public final class RepairBrain {
         this.armorSnapshot = s.armor[3 - armorIndex];
         this.originalHeld = s.selectedHotbar;
         this.hotbarE = emptySlot;
+        this.stageSnapshot = s.hotbar[emptySlot];
         this.armorMoved = false;
         this.heldChanged = false;
         this.repairConfirmed = false;
@@ -752,8 +795,15 @@ public final class RepairBrain {
         dumpInventory(s, out);
 
         out.log("info", "plan: swap " + PIECE_NAMES[armorIndex] + " (container slot "
-                + armorSlot + ") with EMPTY hotbar slot " + hotbarE + "; held slot "
-                + originalHeld + " stays untouched");
+                + armorSlot + ") with "
+                + (reservedMode()
+                    ? "RESERVED hotbar slot " + (hotbarE + 1)
+                        + (s.hotbar[hotbarE].isPresent()
+                            ? " (holds an item - vanilla moves it to the first free"
+                                + " inventory slot)"
+                            : " (empty - pure two-way swap)")
+                    : "EMPTY hotbar slot " + hotbarE)
+                + "; held slot " + originalHeld + " stays untouched");
         state = S_MOVE;
         step = 0;
         waitUntil = flowTicks;
@@ -761,6 +811,32 @@ public final class RepairBrain {
 
     private static boolean hotbarKeyUsable(Snapshot s, int i) {
         return s.hotbarKeyUsable == null || s.hotbarKeyUsable[i];
+    }
+
+    /** v4.3.0: true when this flow's staging slot IS the reserved slot. */
+    private boolean reservedMode() {
+        return cfg.reserveHotbarSlot >= 1 && cfg.reserveHotbarSlot == hotbarE + 1;
+    }
+
+    /**
+     * v4.3.0 reserveHotbar guard: when the staging slot holds an item, the
+     * vanilla mode-2 swap relocates that item through
+     * InventoryPlayer.getFirstEmptyStack (hotbar scanned first, then the
+     * main inventory). If NO slot anywhere is empty the swap silently does
+     * nothing - and addItemStackToInventory could not place the item either.
+     * The flow therefore refuses cleanly BEFORE pressing anything: an
+     * occupied reserved slot needs at least one empty inventory slot.
+     * An empty staging slot is always fine (pure two-way swap).
+     */
+    private static boolean hasRelocationTarget(Snapshot s, int stagingIndex) {
+        if (!s.hotbar[stagingIndex].isPresent()) return true;
+        for (int i = 0; i < 9; i++) {
+            if (i != stagingIndex && !s.hotbar[i].isPresent()) return true;
+        }
+        for (int i = 0; i < 27; i++) {
+            if (!s.main[i].isPresent()) return true;
+        }
+        return false;
     }
 
     private void dumpInventory(Snapshot s, Output out) {
@@ -785,8 +861,18 @@ public final class RepairBrain {
         // the one inviolable rule, re-checked at click time: a pickup can
         // fill the staging slot between selection and this click, and a
         // mode-2 swap with a non-empty slot relocates the displaced item
-        // (the v1.x sword jump)
-        if (s.hotbar[hotbarE].isPresent()) {
+        // (the v1.x sword jump).
+        // v4.3.0 reserveHotbar: the reserved slot is ALLOWED to hold an item
+        // - that is the whole feature - but the displaced item still needs a
+        // free inventory slot to move to, or the swap silently does nothing.
+        if (reservedMode()) {
+            if (s.hotbar[hotbarE].isPresent() && !hasRelocationTarget(s, hotbarE)) {
+                fail(out, "the item in reserved hotbar slot " + (hotbarE + 1)
+                        + " has nowhere to go (no empty inventory slot anymore)"
+                        + " - nothing was clicked, nothing was moved");
+                return;
+            }
+        } else if (s.hotbar[hotbarE].isPresent()) {
             fail(out, "hotbar slot " + (hotbarE + 1) + " is no longer empty (picked "
                     + "something up?) - nothing was clicked, nothing was moved");
             return;
@@ -807,10 +893,20 @@ public final class RepairBrain {
             if (flowTicks < waitUntil) return;
             ItemView inArmorSlot = s.slotView(armorSlot);
             ItemView inE = s.slotView(36 + hotbarE);
-            if (inE.sameStack(armorSnapshot) && !inArmorSlot.isPresent()) {
+            if (inE.sameStack(armorSnapshot) && (!inArmorSlot.isPresent()
+                    || (reservedMode() && inArmorSlot.sameType(armorSnapshot)))) {
+                // v4.3.0 reserveHotbar: when the reserved slot held another
+                // piece of the SAME armor type, vanilla swaps it directly into
+                // the armor slot (a pure two-way exchange) instead of
+                // relocating it - the armor slot legitimately holds a same-type
+                // stack now and the restore swap will exchange the two back.
                 armorMoved = true;
                 out.log("info", "swap confirmed by the synced view: " + PIECE_NAMES[armorIndex]
-                        + " is in hotbar " + hotbarE + ", armor slot " + armorSlot + " is empty");
+                        + " is in hotbar " + hotbarE + ", armor slot " + armorSlot
+                        + (inArmorSlot.isPresent()
+                            ? " holds the displaced " + PIECE_NAMES[armorIndex] + ""
+                                + " (same type - will be swapped back into the reserved slot)"
+                            : " is empty"));
                 step = 4;
                 // close the screen we opened BEFORE selecting the held item -
                 // a player closes the inventory first, then presses the hotbar
@@ -830,8 +926,12 @@ public final class RepairBrain {
                 waitUntil = flowTicks + delay(cfg.settleTicks);
                 return;
             }
-            if (inArmorSlot.sameStack(armorSnapshot) && !inE.isPresent()) {
-                // view still shows the original state - the swap was rejected/undone
+            if (inArmorSlot.sameStack(armorSnapshot) && inE.sameStack(stageSnapshot)) {
+                // view still shows the original state - the swap was rejected/undone.
+                // stageSnapshot (v4.3.0) is the staging content the flow started with,
+                // so "nothing changed anywhere" is true for BOTH modes: an empty
+                // staging slot that stayed empty (the v4.0 rule) and a reserved slot
+                // that still holds its previous item.
                 if (retriesLeft-- > 0) {
                     out.log("debug", "armor swap not visible yet (sync lag?), waiting longer");
                     waitUntil = flowTicks + delay(cfg.verifyDelayTicks);

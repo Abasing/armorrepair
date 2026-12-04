@@ -127,6 +127,37 @@ Collect the log lines the same way as section 5 below (the pattern
 AUTO (and with/without an active potion effect) is the fastest way to
 characterize a machine's coordinate behavior - it moves nothing.
 
+## 4c. The reserved hotbar slot (v4.3.0): /armorrepair reserve
+
+The reserveHotbar feature changes WHERE the armor stages during a repair:
+`/armorrepair reserve 9` reserves hotbar slot 9, and the flow then swaps
+the armor with THAT slot even when it holds an item - the vanilla
+number-key swap relocates the displaced item to the first free inventory
+slot (hotbar scanned first, then the main inventory), and after the
+repair the swap-back leaves the reserved slot empty. Nothing else about
+the flow changes: same verified hover, same digit press over the armor
+slot, same macro key, same rollback discipline (a refused swap is a hard
+abort with nothing moved).
+
+Live verification checklist (enable with debug on for the narrative):
+
+1. `/armorrepair reserve 9` - chat confirms the reservation.
+2. Put any item into hotbar slot 9 (a potion, a sword - anything), keep at
+   least one other slot free anywhere in the inventory.
+3. Press the repair key twice (most damaged piece). Expected: the piece
+   swaps into slot 9, the displaced item appears in the first free main
+   inventory slot, the repair runs, the piece comes back and slot 9 ends
+   EMPTY. The displaced item STAYS where it moved (by design - vanilla).
+4. Fill the inventory completely (no free slot anywhere) with slot 9
+   occupied: the flow must refuse with the clean red line ("...free one
+   slot anywhere...") BEFORE opening the inventory - nothing pressed,
+   nothing moved.
+5. `/armorrepair reserve off` restores the v4.0 rule (an EMPTY hotbar slot
+   is required) - one press must show the old refusal message.
+6. With an active potion effect on (Strength etc.) repeat step 3 once -
+   the reserved swap must behave identically (the aim reads the LIVE
+   guiLeft/guiTop).
+
 ## 5. Evidence to capture
 
 The simulator cannot produce any of this - that is the point.

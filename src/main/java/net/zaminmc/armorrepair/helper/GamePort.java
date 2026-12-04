@@ -44,6 +44,18 @@ public interface GamePort {
     RepairBrain.ItemView armorView(int armorIndex);
 
     /**
+     * v4.3.0 reserveHotbar: true when at least one slot of the player's main
+     * inventory (hotbar included) is EMPTY. The reserved staging slot is
+     * allowed to hold an item before the swap - vanilla mode-2 relocates the
+     * displaced item through InventoryPlayer.getFirstEmptyStack (hotbar
+     * scanned first, then the main inventory), and when NO slot anywhere is
+     * empty the swap silently refuses. The flow checks this right before
+     * pressing the digit over the armor slot, so an occupied reserved slot
+     * can never press into a full inventory.
+     */
+    boolean hasEmptyInventorySlot();
+
+    /**
      * The container slot the game itself considers hovered right now
      * (vanilla {@code GuiContainer.theSlot}), or -1 when none/unknown.
      * This is the ground truth the flow verifies BEFORE pressing a digit.

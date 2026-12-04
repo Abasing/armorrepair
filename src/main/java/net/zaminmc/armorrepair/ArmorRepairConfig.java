@@ -58,6 +58,16 @@ public final class ArmorRepairConfig {
     /** "exe" = external helper drives the game (default, Abaser-style);
      *  "packet" = legacy mod-side clicks. */
     public static String inputMode = "exe";
+    /**
+     * v4.3.0 reserveHotbar: reserve ONE hotbar slot (1-9) as the dedicated
+     * staging slot for the armor piece. The flow then swaps the armor with
+     * THAT slot even when it is occupied - vanilla mode-2 moves whatever was
+     * in it to the first free inventory slot (the swap back puts the armor
+     * in, the reserved slot ends empty). 0 = off (default: the flow requires
+     * an EMPTY hotbar slot exactly like v4.0-4.2). Set with
+     * /armorrepair reserve [1-9|off].
+     */
+    public static int reserveHotbarSlot = 0;
     /** After a successful repair select the first hotbar splash potion of
      *  healing; fall back to the previously held slot. */
     public static boolean preferHealPotion = true;
@@ -132,6 +142,19 @@ public final class ArmorRepairConfig {
                         + "accidental press (mid-fight, reaching for another key) does\n"
                         + "nothing. The first press of a pair shows one gray hint line.\n"
                         + "Toggle at runtime with /armorrepair safety on|off.");
+        reserveHotbarSlot = clamp(c.getInt("reserveHotbarSlot", "general", reserveHotbarSlot,
+                0, 9,
+                "v4.3.0 reserveHotbar: reserve ONE hotbar slot (1-9) as the dedicated\n"
+                        + "staging slot for the armor piece during a repair. The flow swaps\n"
+                        + "the armor with that slot EVEN WHEN IT HOLDS AN ITEM - vanilla\n"
+                        + "moves the displaced item to the first free inventory slot (hotbar\n"
+                        + "scanned first) and the swap-back leaves the reserved slot empty.\n"
+                        + "0 = off (default): a free EMPTY hotbar slot is required, exactly\n"
+                        + "like before. When the reserved slot holds an item at least one\n"
+                        + "other empty inventory slot must exist - the flow refuses cleanly\n"
+                        + "with a full inventory. Set at runtime with\n"
+                        + "/armorrepair reserve [1-9|off]."),
+                0, 9);
         preferHealPotion = c.getBoolean("preferHealPotion", "general", preferHealPotion,
                 "After a SUCCESSFUL repair, select the first hotbar slot holding a SPLASH\n"
                         + "potion of healing (only hotbar slots count - potions in the main\n"
@@ -215,6 +238,20 @@ public final class ArmorRepairConfig {
         }
     }
 
+    /**
+     * Runtime setter for /armorrepair reserve [1-9|off]: persists to the
+     * config file. 0 = off.
+     */
+    public static void setReservedSlot(int slot) {
+        reserveHotbarSlot = clamp(slot, 0, 9);
+        if (cached != null) {
+            cached.get("general", "reserveHotbarSlot", 0,
+                    "reserved hotbar staging slot (0 = off, 1-9 = hotbar slot)")
+                    .set(reserveHotbarSlot);
+            cached.save();
+        }
+    }
+
     /** True when the external helper exe mode is selected. */
     public static boolean exeMode() {
         return "exe".equalsIgnoreCase(inputMode);
@@ -227,13 +264,15 @@ public final class ArmorRepairConfig {
     public static RepairBrain.Settings buildSettings() {
         return new RepairBrain.Settings(enabled, command, successPattern, failurePatterns,
                 repairTimeoutTicks, cooldownTicks, verifyDelayTicks, stepDelayTicks,
-                settleTicks, humanize, guiAssist, exeMode(), preferHealPotion);
+                settleTicks, humanize, guiAssist, exeMode(), preferHealPotion,
+                reserveHotbarSlot);
     }
 
     public static String summary() {
         return "enabled=" + enabled + " mode=" + inputMode + " command=\"" + command
                 + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
                 + "t guiAssist=" + guiAssist + " preferHealPotion=" + preferHealPotion
+                + " reserve=" + (reserveHotbarSlot > 0 ? "hotbar " + reserveHotbarSlot : "off")
                 + " guardInput=" + guardInput + " doublePress=" + requireDoublePress
                 + " debug=" + debug;
     }

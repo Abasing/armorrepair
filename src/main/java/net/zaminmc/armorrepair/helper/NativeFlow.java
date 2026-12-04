@@ -95,6 +95,11 @@ public final class NativeFlow implements Runnable {
     private final int hotbarE;         // empty hotbar slot used as the staging slot
     private final int originalHeld;    // hotbar index the player had selected
     private final int armorItemId;     // the item id of the piece being repaired
+    /** v4.3.0 reserveHotbar: the staging slot's content just before the
+     *  unequip digit is pressed - distinguishes "the server refused the swap
+     *  (nothing changed anywhere)" from "the digit hit a different slot" in
+     *  the reserved mode, where the staging slot is allowed to be occupied. */
+    private RepairBrain.ItemView stageBeforePress;
     private final Listener listener;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     /** True while the flow guards its screens (config guardInput). */
@@ -221,7 +226,12 @@ public final class NativeFlow implements Runnable {
         if (guard) InputGuard.begin();
         link.saveCursor(); // the player's cursor is put back at the end
 
-        log("info", "EXE flow: " + pieceName() + " -> hotbar " + hotbarE
+        log("info", "EXE flow: " + pieceName() + " -> "
+                + (reserved()
+                    ? "RESERVED hotbar " + (hotbarE + 1)
+                        + (port.hotbarView(hotbarE).isPresent()
+                            ? " (holds an item - vanilla moves it aside)" : " (empty)")
+                    : "hotbar " + hotbarE)
                 + " (verified hover + digit swap, cursor is restored afterwards)");
 
         // ---- phase A: armor -> hotbar (inventory, verified hover, digit) --
@@ -325,6 +335,11 @@ public final class NativeFlow implements Runnable {
             if (!armorSlotOccupied()) {
                 throw new Abort("the " + pieceName() + " is no longer equipped");
             }
+            // v4.3.0 reserveHotbar: remember what the staging slot holds right
+            // now - a refused swap changes NOTHING (reserved slot keeps its
+            // item), while a misfire (the digit hit a slot under a moved
+            // cursor) always does.
+            stageBeforePress = port.hotbarView(hotbarE);
         }
 
         int containerSlot = 5 + armorIndex;
@@ -418,12 +433,27 @@ public final class NativeFlow implements Runnable {
                         // - so the digit is pressed ONLY when both sides of
                         // the exchange are exactly as planned. The abort
                         // leaves everything untouched.
+                        // v4.3.0 reserveHotbar: a RESERVED staging slot is
+                        // ALLOWED to hold an item - that is the feature - but
+                        // the displaced item still needs a free inventory slot
+                        // to move to (a full inventory makes vanilla refuse
+                        // the swap silently); the restore-side armor-slot
+                        // check may accept a same-type occupant (the displaced
+                        // armor the vanilla swap put there - a pure two-way
+                        // exchange puts the repaired piece back).
                         if (!restore && port.hotbarView(hotbarE).isPresent()) {
-                            throw new Abort("hotbar slot " + (hotbarE + 1)
-                                    + " is no longer empty (picked something up?) - nothing "
-                                    + "was pressed, nothing was moved");
+                            if (!reserved()) {
+                                throw new Abort("hotbar slot " + (hotbarE + 1)
+                                        + " is no longer empty (picked something up?) - nothing "
+                                        + "was pressed, nothing was moved");
+                            }
+                            if (!port.hasEmptyInventorySlot()) {
+                                throw new Abort("the item in reserved hotbar slot "
+                                        + (hotbarE + 1) + " has nowhere to go (no empty inventory "
+                                        + "slot) - nothing was pressed, nothing was moved");
+                            }
                         }
-                        if (restore && port.armorView(armorIndex).isPresent()) {
+                        if (restore && port.armorView(armorIndex).isPresent() && !reserved()) {
                             throw new Abort("the " + pieceName() + "'s armor slot is "
                                     + "occupied again - nothing was pressed, nothing was moved");
                         }
@@ -554,6 +584,20 @@ public final class NativeFlow implements Runnable {
         }
         RepairBrain.ItemView stage = port.hotbarView(hotbarE);
         if (stage.isPresent()) {
+            // v4.3.0 reserveHotbar: with a reserved staging slot the slot is
+            // EXPECTED to hold an item. When nothing changed anywhere (the
+            // armor is still equipped and the slot still holds exactly what it
+            // held before the press), the server refused the swap - the precise
+            // diagnosis; anything else is the 3.0.0 misfire (the digit hit the
+            // slot under the player's moved cursor).
+            if (armorSlotOccupied() && stage.sameStack(stageBeforePress)) {
+                // nothing changed anywhere - a misfire always CHANGES the
+                // staging slot (the hovered slot's item lands in it), so an
+                // unchanged slot can only mean the server refused the swap
+                throw new Abort("the server did not apply the swap - the " + pieceName()
+                        + " is still equipped and reserved hotbar " + (hotbarE + 1)
+                        + " still holds its previous item");
+            }
             misfireNote = "MANUAL: the swap hit the slot under your cursor - hotbar "
                     + (hotbarE + 1) + " now holds a " + stage.id + " (item " + stage.count
                     + ", damage " + stage.damage + "). Open the inventory, hover the empty slot "
@@ -1000,6 +1044,11 @@ public final class NativeFlow implements Runnable {
 
     private String pieceName() {
         return RepairBrain.PIECE_NAMES[armorIndex];
+    }
+
+    /** v4.3.0 reserveHotbar: true when this flow's staging slot IS the reserved one. */
+    private boolean reserved() {
+        return cfg.reserveHotbarSlot >= 1 && cfg.reserveHotbarSlot == hotbarE + 1;
     }
 
     private RepairBrain.NativeResult result(boolean success, boolean permissionPass,

@@ -525,3 +525,48 @@ separate layers. Its verdict, layer by layer:
 - 15 MACRO WRONG COMMAND (contract preserved): a foreign send recorded
   in the window is never confirmed and the fallback must NOT pile a
   second packet on top of it.
+
+## v4.3.0 reserveHotbar - swapping with an OCCUPIED hotbar slot (2026-12-04)
+
+The v4.0 rule ("armor only ever swaps with an EMPTY hotbar slot") existed
+because vanilla mode-2 relocates a displaced item that cannot enter the
+clicked slot through `InventoryPlayer.getFirstEmptyStack` - the live
+"sword jumped to another slot and I was left hanging" report. The
+reserved-slot feature deliberately ACCEPTS that relocation for ONE
+configured slot: the player reserves hotbar slot 9 for exactly this
+purpose and wants the armor there regardless of its content. The facts
+that make it safe (all from the decompiled `Container.slotClick`, mode 2,
+and verified in the headless simulator):
+
+1. The displaced item goes through `addItemStackToInventory` (merge into
+   stacks, then the first empty slot; hotbar 0-8 scanned before main
+   9-35). It NEVER lands in the armor slot and is NEVER destroyed: with
+   no empty slot anywhere the whole swap silently does NOTHING (the
+   `flag` gate). So the flow's own guard is the relocation-target check:
+   an occupied reserved slot requires at least one empty slot anywhere
+   (snapshot check at planning + live `GamePort.hasEmptyInventorySlot()`
+   re-check at press time). A completely full inventory refuses cleanly
+   BEFORE anything is pressed.
+2. The relocated item STAYS at its relocation target after the restore -
+   the end state is "armor back on the body, reserved slot EMPTY, the
+   displaced item one slot further". That is the feature's contract, not
+   a bug; the restore swap itself is a pure two-way exchange (armor slot
+   empty or same-type occupant, both verified vanilla paths).
+3. A displaced item of the SAME armor type takes vanilla's direct
+   two-way path (`slot.isItemValid` shortcut) into the armor slot - the
+   packet-mode verify accepts "armor slot holds a same-type stack" as a
+   successful swap, and the restore exchanges the two back. The exe-mode
+   restore check is relaxed only in the reserved mode (same conclusion).
+4. Diagnosis split for the reserved mode: a refused swap changes NOTHING
+   anywhere (armor worn, reserved slot keeps its item), while a misfire
+   (digit hit the slot under the player's moved cursor) ALWAYS changes
+   the staging slot (the hovered slot's content lands in it). The pre-
+   press staging content (`stageBeforePress`) makes the two cases
+   distinguishable - "the server did not apply the swap" only fires when
+   the slot is unchanged.
+
+The click-safety invariant is mode-scoped: without a reservation, ZERO
+relocations are still asserted (the old rule); with one, exactly the
+expected relocation count is asserted
+(`checkSafetyRelocationAware`), and the digit-press-over-verified-armor-
+slot invariant is unchanged in both modes.

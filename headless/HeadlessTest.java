@@ -101,6 +101,9 @@ public final class HeadlessTest {
         scenarioPlayerDiesMidFlow();
         scenarioStagingOccupiedAtPress();
         scenarioRestoreSlotOccupied();
+        scenarioReservedSlotHappy();
+        scenarioReservedSlotNoRoom();
+        scenarioReservedSlotRefusedSwap();
         scenarioUnrelatedSuccessLine();
         scenarioPumpSemantics();
         scenarioMacroWrongCommand();
@@ -763,6 +766,114 @@ public final class HeadlessTest {
     }
 
     /**
+     * v4.3.0 reserveHotbar - THE FEATURE, end to end: the reserved hotbar
+     * slot 9 HOLDS an item, the flow still repairs the helmet through it.
+     * Vanilla mode-2 relocates the displaced item to the first free main
+     * inventory slot (hotbar scanned first - all hotbar slots are occupied,
+     * so container slot 18 gets it); the repaired helmet comes back and the
+     * reserved slot ends EMPTY. Nothing else moves.
+     */
+    private static void scenarioReservedSlotHappy() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.slots[44] = new SimGame.Stack(777, 1, 0, 0);   // junk in reserved slot 9
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brainReserved(160, 9), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("reserved happy: flow succeeded", r != null && r.success);
+        check("reserved happy: helmet repaired and back on the body",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("reserved happy: the reserved slot 9 is EMPTY again (pure end state)",
+                game.slots[44] == null);
+        check("reserved happy: the displaced item relocated to the first free"
+                        + " main inventory slot (container slot 18)",
+                game.slots[18] != null && game.slots[18].id == 777);
+        check("reserved happy: exactly ONE relocation happened",
+                countEventsContaining(game, "relocated") == 1);
+        check("reserved happy: repair command reached the server",
+                game.serverReceived.contains("/repair hand"));
+        check("reserved happy: heal potion selected at the end", game.currentItem == 1);
+        checkSafetyRelocationAware(game, 5, 1, "reserved happy");
+        checkUntouched(game, "reserved happy");
+        game.shutdown();
+    }
+
+    /**
+     * The reserveHotbar guard: an OCCUPIED reserved slot with a COMPLETELY
+     * full inventory has nowhere to relocate the displaced item - vanilla
+     * would silently refuse the swap. The flow must refuse cleanly BEFORE
+     * pressing anything.
+     */
+    private static void scenarioReservedSlotNoRoom() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.slots[44] = new SimGame.Stack(777, 1, 0, 0);   // junk in reserved slot 9
+        for (int i = 18; i < 36; i++) game.slots[i] = new SimGame.Stack(300 + i, 1, 0, 0);
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brainReserved(160, 9), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("no room: flow failed", r != null && !r.success);
+        check("no room: the abort names the missing relocation target",
+                r != null && r.failReason != null && r.failReason.contains("nowhere to go"));
+        check("no room: NOTHING was pressed", game.digitPressesInInventory.isEmpty());
+        check("no room: no item was ever relocated",
+                !hasEventContaining(game, "relocated"));
+        check("no room: the junk stayed in the reserved slot",
+                game.slots[44] != null && game.slots[44].id == 777);
+        check("no room: armor never left the body",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("no room: no command was sent", game.serverReceived.isEmpty());
+        check("no room: the failed flow still closed its screen",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        game.shutdown();
+    }
+
+    /**
+     * The reserved slot with a REFUSING server: the swap never applies, the
+     * reserved slot still holds its previous item, and the abort must say
+     * exactly that (not the pre-4.3.0 "hotbar slot is empty" diagnosis,
+     * which is impossible in the reserved mode).
+     */
+    private static void scenarioReservedSlotRefusedSwap() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.slots[44] = new SimGame.Stack(777, 1, 0, 0);
+        game.serverMode = SimGame.ServerMode.SWAP_REFUSED;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brainReserved(160, 9), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("refused swap: flow failed", r != null && !r.success);
+        check("refused swap: the abort names the unchanged reserved slot",
+                r != null && r.failReason != null && r.failReason.contains("did not apply"));
+        check("refused swap: the digit WAS pressed (verified hover)",
+                !game.digitPressesInInventory.isEmpty());
+        check("refused swap: the reserved slot kept its item",
+                game.slots[44] != null && game.slots[44].id == 777);
+        check("refused swap: armor still on the body",
+                game.slots[5] != null && game.slots[5].damage == 200);
+        check("refused swap: no relocation happened",
+                !hasEventContaining(game, "relocated"));
+        check("refused swap: no command was sent", game.serverReceived.isEmpty());
+        check("refused swap: the failed flow still closed its screen",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        game.shutdown();
+    }
+
+    /**
      * The reply queue can carry lines that arrived while the flow was still
      * swapping (teammates, broadcasts). A success-looking line that arrives
      * BEFORE the command was sent must never confirm a repair: the queue is
@@ -1073,6 +1184,64 @@ public final class HeadlessTest {
                 new RecordingOutput(started), false);
         check("gating: perfect armor -> nothing to repair",
                 "nothing to repair".equals(reason3));
+
+        // ---- v4.3.0 reserveHotbar gating --------------------------------
+        // reserved slot 9 with an OCCUPIED slot: the flow starts with the
+        // reserved slot as staging (this is the feature - no empty slot
+        // needed), provided one other inventory slot is free
+        started.clear();
+        RepairBrain brainRes = brainReserved(160, 9);
+        RepairBrain.ItemView[] resHotbar = standardHotbarFull();
+        RepairBrain.Snapshot resSnap = snapshot(resHotbar, true);
+        String reasonRes = brainRes.requestManualRepair(resSnap,
+                new RecordingOutput(started), false);
+        check("reserve: occupied reserved slot starts the flow",
+                reasonRes == null && !started.isEmpty());
+        check("reserve: the RESERVED hotbar slot 9 used as staging",
+                !started.isEmpty() && started.get(0)[1] == 8);
+
+        // reserved slot 9 occupied + completely full inventory: clean refusal
+        // BEFORE anything happens (the displaced item has nowhere to go)
+        started.clear();
+        RepairBrain.ItemView[] mainFull = new RepairBrain.ItemView[27];
+        for (int i = 0; i < 27; i++) mainFull[i] = new RepairBrain.ItemView(400 + i, 1, 0, 0);
+        RepairBrain.Snapshot noRoom = snapshotWithMain(standardHotbarFull(), mainFull, true);
+        String reasonNoRoom = brainReserved(160, 9).requestManualRepair(noRoom,
+                new RecordingOutput(started), false);
+        check("reserve: full inventory refused with the clean reason",
+                "reserved slot no room".equals(reasonNoRoom) && started.isEmpty());
+
+        // reserved slot 9 EMPTY: pure two-way swap, starts fine even with a
+        // full hotbar
+        started.clear();
+        RepairBrain.ItemView[] resEmpty = standardHotbarFull();
+        resEmpty[8] = emptyView();
+        String reasonResEmpty = brainReserved(160, 9).requestManualRepair(
+                snapshot(resEmpty, true), new RecordingOutput(started), false);
+        check("reserve: empty reserved slot starts the flow",
+                reasonResEmpty == null && !started.isEmpty());
+
+        // reserved slot 9 occupied, one free MAIN slot: starts (relocation target)
+        started.clear();
+        RepairBrain.ItemView[] mainOneFree = new RepairBrain.ItemView[27];
+        for (int i = 0; i < 27; i++) mainOneFree[i] = new RepairBrain.ItemView(400 + i, 1, 0, 0);
+        mainOneFree[26] = emptyView();
+        String reasonResTarget = brainReserved(160, 9).requestManualRepair(
+                snapshotWithMain(standardHotbarFull(), mainOneFree, true),
+                new RecordingOutput(started), false);
+        check("reserve: one free main slot is a relocation target",
+                reasonResTarget == null && !started.isEmpty());
+    }
+
+    /** snapshot() with a custom main inventory (27 entries, 0..26). */
+    private static RepairBrain.Snapshot snapshotWithMain(RepairBrain.ItemView[] hotbar,
+                                                         RepairBrain.ItemView[] main,
+                                                         boolean damagedArmor) {
+        RepairBrain.Snapshot base = snapshot(hotbar, damagedArmor);
+        return new RepairBrain.Snapshot(base.playerActive, base.canClick, base.invScreenOpen,
+                base.selectedHotbar, hotbar, main, base.armor, base.replies,
+                base.screenClear, base.nativeAvailable, base.hotbarKeyUsable,
+                base.healPotionSlot);
     }
 
     // ------------------------------------------------------------- plumbing
@@ -1124,16 +1293,32 @@ public final class HeadlessTest {
                 "(?i)(your item in hand has been repaired|has been repaired|repaired your)");
     }
 
+    /** Standard settings with the v4.3.0 reserveHotbar slot enabled. */
+    private static RepairBrain brainReserved(int repairTimeoutTicks, int reserveSlot) {
+        return new RepairBrain(new RepairBrain.Settings(
+                true, "/repair hand",
+                "(?i)(your item in hand has been repaired|has been repaired|repaired your)",
+                standardFailurePatterns(),
+                repairTimeoutTicks, 20, 4, 1, 1,
+                false, // humanize OFF - deterministic
+                true, true, true, reserveSlot));
+    }
+
+    /** The default failurePatterns list, shared by the settings builders. */
+    private static String[] standardFailurePatterns() {
+        return new String[]{
+                "do not have permission", "don't have permission",
+                "no permission", "not permitted", "command.notpermitted",
+                "permission denied", "insufficient permission",
+                "unknown command", "invalid command", "unknown or incomplete command",
+                "must be holding", "must hold", "nothing to repair",
+                "cannot repair", "can't repair", "cannot afford", "not enough"};
+    }
+
     private static RepairBrain brainWithSuccessPattern(int repairTimeoutTicks, String pattern) {
         return new RepairBrain(new RepairBrain.Settings(
                 true, "/repair hand", pattern,
-                new String[]{
-                        "do not have permission", "don't have permission",
-                        "no permission", "not permitted", "command.notpermitted",
-                        "permission denied", "insufficient permission",
-                        "unknown command", "invalid command", "unknown or incomplete command",
-                        "must be holding", "must hold", "nothing to repair",
-                        "cannot repair", "can't repair", "cannot afford", "not enough"},
+                standardFailurePatterns(),
                 repairTimeoutTicks, 20, 4, 1, 1,
                 false, // humanize OFF - deterministic
                 true, true, true));
@@ -1208,6 +1393,35 @@ public final class HeadlessTest {
         }
     }
 
+    /**
+     * v4.3.0 reserveHotbar edition of the click-safety invariant: the digit
+     * presses still all happen over the TARGET armor slot and every swap
+     * click still targets it - but the expected number of vanilla
+     * relocations (the displaced reserved-slot item) is ALLOWED and counted,
+     * any surplus relocation is still a hard failure.
+     */
+    private static void checkSafetyRelocationAware(SimGame game, int targetSlot,
+                                                   int allowedRelocations, String tag) {
+        check(tag + ": digit keys pressed with the inventory open: "
+                + game.digitPressesInInventory.size(),
+                !game.digitPressesInInventory.isEmpty());
+        for (int[] p : game.digitPressesInInventory) {
+            check(tag + ": digit press (vk 0x" + Integer.toHexString(p[0])
+                    + ", hotbar " + p[2] + ") was over the TARGET slot " + targetSlot
+                    + " (hovered " + p[1] + ")", p[1] == targetSlot);
+        }
+        for (String e : game.events) {
+            if (e.startsWith("C0E click")) {
+                boolean okSlot = e.contains("slot=" + targetSlot + " ");
+                check(tag + ": swap only ever targeted the armor slot (\"" + e + "\")", okSlot);
+            }
+        }
+        int relocations = countEventsContaining(game, "relocated");
+        check(tag + ": exactly " + allowedRelocations + " vanilla relocation(s)"
+                        + " (found " + relocations + ")",
+                relocations == allowedRelocations);
+    }
+
     /** Only the armor slot, the staging slot and the held selection change. */
     private static void checkUntouched(SimGame game, String tag) {
         check(tag + ": chest untouched",
@@ -1241,6 +1455,23 @@ public final class HeadlessTest {
         }
         return false;
     }
+
+    /** Contains-based event lookup (vanilla relocation log lines are indented). */
+    private static boolean hasEventContaining(SimGame game, String needle) {
+        for (String e : game.events) {
+            if (e.contains(needle)) return true;
+        }
+        return false;
+    }
+
+    /** Contains-based event count (vanilla relocation log lines are indented). */
+    private static int countEventsContaining(SimGame game, String needle) {
+        int n = 0;
+        for (String e : game.events) {
+            if (e.contains(needle)) n++;
+        }
+        return n;
+ }
 
     private static int countEvents(SimGame game, String prefix) {
         int n = 0;
