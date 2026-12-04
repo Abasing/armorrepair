@@ -450,3 +450,78 @@ routes through that surface.
   chat-reply race.
 - One press = one send, per press (vanilla keybind semantics - like
   typing the command twice). The flow presses exactly once per attempt.
+
+## v4.2.1 - the live 4.2.0-17 intensive run: a silent keybind and false hover refusals (2026-12-04)
+
+The 4.2.0-17 intensive run (15 repair attempts + 5 diagnose runs, real
+Windows 10 22H2, TLauncher + OptiFine M5 + 5zig Reborn b251 +
+ModernKeyBinding 2.1.0) is the first dataset with enough repetition to
+separate layers. Its verdict, layer by layer:
+
+- THE COORDINATE PIPELINE IS PROVEN LIVE. `/armorrepair diagnose` PASS 5/5
+  (`target=936,457`, readback exact, "MC confirmed container slot 5
+  hovered"), every in-flow hover verify PASS (~60-90 ms settle),
+  `WINRECT=0,23 1920x1137 desk=0,0 1920x1200` sane on every read, helper
+  DPI `pA=1 hA=1 wA=1 matched=1`. The 4.3.0/4.1.0 root causes (potion
+  shift, garbage rect, DPI mismatch) never reappeared.
+- FAILURE A (15/15 repair flows): "the macro key press did not send
+  \"/repair hand\" - nothing was confirmed (no send recorded)". The flow
+  always reached the macro step (the "armor held" select verified - so
+  no-screen posted keys DID tick keybinds seconds earlier), only the
+  macro press was eaten between PostMessageW and `KeyBinding.onTick`.
+  OptiFine/5zig/ModernKeyBinding patch exactly that surface; the
+  environment is not debuggable from a log, and the flow must not depend
+  on it.
+- FAILURE B (~5% of hovers): "helper refused 'MHOVER 936 457': ERR MOVE
+  936 457 960 591" - and the tails are the point: `960,591` is the
+  cursor's parked pre-move position (mouseX 960 + mouseYBottomUp 568 +
+  winRect.y 23), `1293,507`/`962,594` are where the player's hand had
+  just moved it. SendInput only QUEUES the event; the immediate readback
+  sampled before the system applied it (or while the player's own mouse
+  was still moving). One refusal aborted the flow, and two rollbacks died
+  on their own refusal - CATASTROPHIC with a manual-action note.
+
+### The fixes
+
+1. Helper 4.1.1 (no wire change): the MHOVER readback polls a bounded
+   ~60 ms settle window instead of sampling exactly once. The arrival
+   requirement is unchanged - a genuinely stuck cursor still answers
+   `ERR MOVE`, now with the real post-window position.
+2. The flow re-aims and retries a refused hover (`pressVerifiedDigit`),
+   warn-logging the first refusal; refusals are counted into the abort
+   message if the deadline expires. A refusal can no longer kill a
+   rollback.
+3. The macro step gets ONE direct-mirror fallback
+   (`GamePort.directSendCommand`, McPort schedules on the client thread):
+   the exact send the tick drain makes (addToSentMessages ->
+   ClientCommandHandler gate -> sendChatMessage), re-checked against
+   `MacroSend.arrivedAfter` first, presses drained before sending, and a
+   600 ms suppression window makes the drain consume-only afterwards so
+   a straggler keybind tick cannot double-send. The next flow's macro
+   step drops a stale window. The fallback fires only when NOTHING was
+   recorded in the window - a foreign send (config reload, another
+   mod's send) still aborts unconfirmed with the full diagnostics, and
+   the verification surface (`MacroSend` exact-string + timestamp) is
+   unchanged: both paths record through the same marker.
+4. The drain now records what it sees (`notePressTicked`,
+   `notePressSwallowed(screen)`), so a persistent failure names the
+   exact stage: "macro diagnostics: N keybind press(es) seen, M
+   swallowed by an open screen (last by \"...\")" instead of a bare
+   "no send recorded".
+
+### Pinned by the headless suite (350 checks)
+
+- 7b MACRO KEYBIND SILENT: the posted macro press never ticks the
+  keybind (the live regression) - the fallback carries the flow, exactly
+  one C01, and a straggler keybind tick after the fallback must NOT
+  double-send.
+- 7c MACRO FALLBACK REFUSED: fallback refused too - clean abort, nothing
+  sent, stage diagnostics in the abort message.
+- 7d HOVER REFUSAL TRANSIENT: the first two hovers answer the live
+  "ERR MOVE <target> 960 591" text - the flow retries and completes
+  exactly like a clean run.
+- 7 MACRO PRESS SWALLOWED (re-contracted): the press ticks but the send
+  never happens - the fallback sends the identical C01 once.
+- 15 MACRO WRONG COMMAND (contract preserved): a foreign send recorded
+  in the window is never confirmed and the fallback must NOT pile a
+  second packet on top of it.

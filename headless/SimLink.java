@@ -29,6 +29,13 @@ final class SimLink implements HelperLink {
     final WinPump pump;
     /** Screen-pixel offset applied to every hover target (fault injection). */
     int hoverDriftX = 0, hoverDriftY = 0;
+    /** v4.2.1 fault: the first N hover commands answer exactly like the
+     *  live 4.2.0-17 helper ("ERR MOVE <target> 960 591" - the cursor
+     *  still parked at its pre-move position; the false readback race).
+     *  The flow must re-aim and retry instead of dying on the first
+     *  refusal (two live CATASTROPHICs came from rollbacks hitting a
+     *  refusal). */
+    int failFirstHovers = 0;
     /** 0 = never fail; otherwise throw Failure once this many commands ran. */
     int failAfterCommands = 0;
     /** When set, WINRECT reports these numbers instead of the healthy
@@ -40,6 +47,7 @@ final class SimLink implements HelperLink {
     private boolean retired;          // true once a died helper was restarted
     private int savedCursorX, savedCursorY;
     private boolean hasSavedCursor;
+    private int hoverFailuresLeft;    // counts hover commands for failFirstHovers
     /** Every command the flow sent, in order ("key 0x45", "hover 214 141", ...). */
     final List<String> sent = new ArrayList<String>();
 
@@ -96,6 +104,13 @@ final class SimLink implements HelperLink {
                 || screenY >= SimGame.DESK_Y + SimGame.DESK_H) {
             throw new Failure("helper refused 'MHOVER " + screenX + " " + screenY
                     + "': ERR SEND");
+        }
+        hoverFailuresLeft++;
+        if (failFirstHovers > 0 && hoverFailuresLeft <= failFirstHovers) {
+            // the exact shape of the live 4.2.0-17 refusal: the cursor is
+            // still parked at its pre-move position (960,591)
+            throw new Failure("helper refused 'MHOVER " + screenX + " " + screenY
+                    + "': ERR MOVE " + screenX + " " + screenY + " 960 591");
         }
         game.cursorX = screenX + hoverDriftX;
         game.cursorY = screenY + hoverDriftY;

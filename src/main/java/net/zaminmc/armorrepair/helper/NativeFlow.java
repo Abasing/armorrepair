@@ -358,13 +358,41 @@ public final class NativeFlow implements Runnable {
     private void pressVerifiedDigit(int containerSlot, int hotVk, int hotLwjgl, boolean restore)
             throws Abort, HelperLink.Failure {
         long deadline = System.currentTimeMillis() + HOVER_VERIFY_MS;
+        int hoverRefusals = 0;
+        String lastRefusal = null;
         while (true) {
             // fresh geometry on every attempt: the window may move or be
             // resized between attempts (the live 3.0.0 log showed exactly
             // that, one slot-sized drift per attempt)
             int[] target = hoverTarget(containerSlot);
             long aimAt = System.currentTimeMillis();
-            int[] arrived = link.hover(target[0], target[1]);
+            int[] arrived;
+            try {
+                arrived = link.hover(target[0], target[1]);
+            } catch (HelperLink.Failure he) {
+                // v4.2.1: a refused MHOVER is not automatically a dead
+                // helper. The live 4.2.0-17 run answered "ERR MOVE <target>
+                // <cursor>" when the cursor was still parked at its
+                // pre-move position (or where the player's own hand had
+                // just moved it) - a transient the settle window usually
+                // absorbs, and one that must never kill a rollback (it
+                // produced two CATASTROPHICs in the live run). Re-aim and
+                // re-hover within the deadline; only a persistent refusal
+                // (or a dead helper - the next command throws too) aborts.
+                hoverRefusals++;
+                lastRefusal = he.getMessage();
+                if (hoverRefusals == 1) {
+                    log("warn", "the helper refused the hover (" + he.getMessage()
+                            + ") - re-aiming and retrying");
+                }
+                sleep(20);
+                if (System.currentTimeMillis() > deadline) {
+                    throw new Abort("the helper refused the hover "
+                            + hoverRefusals + " time(s) (last: " + lastRefusal
+                            + ") - nothing was pressed, nothing was moved");
+                }
+                continue;
+            }
             diag("aim slot=" + containerSlot
                     + " targetScreen=" + target[0] + "," + target[1]
                     + " cursorReadback=" + arrived[0] + "," + arrived[1]
@@ -417,11 +445,16 @@ public final class NativeFlow implements Runnable {
                         + " settledMs=" + (System.currentTimeMillis() - aimAt)
                         + " result=FAIL (the game shows "
                         + (hovered >= 0 ? "slot " + hovered : "no slot")
-                        + " as hovered)");
+                        + " as hovered)"
+                        + (hoverRefusals > 0 ? " [" + hoverRefusals + " hover refusal(s), last: "
+                            + lastRefusal + "]" : ""));
                 throw new Abort("could not aim the cursor at the " + pieceName()
                         + " slot (the game shows " + (hovered >= 0
                                 ? "slot " + hovered : "no slot")
-                        + " as hovered) - nothing was pressed, nothing was moved");
+                        + " as hovered)"
+                        + (hoverRefusals > 0 ? " - the helper refused " + hoverRefusals
+                            + " hover(s) (last: " + lastRefusal + ")" : "")
+                        + " - nothing was pressed, nothing was moved");
             }
         }
     }
@@ -606,10 +639,21 @@ public final class NativeFlow implements Runnable {
      * handler's client-tick drain sends {@code cfg.command} exactly like a
      * chat Enter would - the GuiScreen.sendChatMessage mirror (history +
      * ClientCommandHandler gate + C01PacketChatMessage). No chat screen is
-     * opened, no text field exists, no WM_CHAR is ever typed: the whole
-     * TranslateMessage/retained-merge surface the audit pinned is off the
-     * flow's critical path (one key press is one merged key event whose
-     * synthesized character the keycode branch never reads).
+     * ever opened, no text field exists, no WM_CHAR is typed; the send
+     * is verified through the MacroSend marker.
+     *
+     * v4.2.1 DIRECT-MIRROR FALLBACK (the live 4.2.0-17 run, 15/15 flows):
+     * in some environments the posted key press never ticks the keybind at
+     * all - every other exe input works (the E/digit presses consumed by
+     * an open GUI land, the armor-held select lands), but the no-screen
+     * runTick keybind tick is eaten between PostMessage and KeyBinding
+     * (OptiFine/5zig/mkb patch this exact surface). When the verification
+     * window closes with no send, the flow asks the port for ONE direct
+     * client-thread send of the same mirror (the identical C01 packet the
+     * drain builds), re-checks arrivedAfter first and opens the drain
+     * suppression window - the packet-level verification is unchanged and
+     * the drain can never double-send. If the fallback is refused too, the
+     * flow aborts with the drain's stage diagnostics.
      *
      * The verification is the {@link MacroSend} marker: the drain records
      * every send it makes and the flow waits for a send of EXACTLY the
@@ -635,6 +679,8 @@ public final class NativeFlow implements Runnable {
         // inherent to chat-based confirmation and mitigated by the synced
         // durability check; see the successPattern config comment.)
         REPLY_QUEUE.clear();
+        MacroSend.clearSuppression();   // a stale fallback window must never
+                                        // swallow THIS flow's own press
         final String command = cfg.command;
         final long fromMs = System.currentTimeMillis();
         link.key(vk);
@@ -645,16 +691,39 @@ public final class NativeFlow implements Runnable {
             requirePlayer();
             if (MacroSend.arrivedAfter(fromMs, command)) break;
             if (System.currentTimeMillis() > deadline) {
+                // a send was already recorded in this window but does not
+                // match: the command changed under the flow (config reload)
+                // or a foreign send landed - the exact-string contract says
+                // it is NEVER confirmed and the fallback must NOT pile a
+                // second packet on top of it
+                String foreign = MacroSend.sendSince(fromMs);
+                if (foreign != null && !foreign.equals(command)) {
+                    throw new Abort("the macro key press did not send \""
+                            + command + "\" - it sent \"" + foreign
+                            + "\" instead (the command changed under the flow)"
+                            + " - nothing was confirmed - "
+                            + MacroSend.describeWindow(fromMs));
+                }
+                if (port.directSendCommand(command, fromMs)) {
+                    log("info", "the macro key press did not tick the repair-macro"
+                            + " keybind in this environment (" + MacroSend.lastSendMode()
+                            + " path) - the command went out through the vanilla"
+                            + " chat-Enter mirror directly (identical C01 packet;"
+                            + " " + MacroSend.describeWindow(fromMs) + ")");
+                    break;
+                }
                 final String recorded = MacroSend.lastRecordedCommand();
                 throw new Abort("the macro key press did not send \"" + command
                         + "\" - nothing was confirmed"
                         + (recorded == null ? " (no send recorded)"
-                            : " (last send recorded: \"" + recorded + "\")"));
+                            : " (last send recorded: \"" + recorded + "\")")
+                        + " - " + MacroSend.describeWindow(fromMs));
             }
             sleep(POLL_MS);
         }
         InputGuard.noteSentCommand(command);
-        log("debug", "command sent by one macro key press: " + command);
+        log("debug", "command sent (" + MacroSend.lastSendMode()
+                + "): " + command);
     }
 
     /**

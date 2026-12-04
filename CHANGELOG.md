@@ -3,6 +3,53 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.2.1] - unreleased
+
+THE live 4.2.0-17 intensive run (15 repair attempts on real Windows): the
+coordinate pipeline itself PASSED everywhere (`/armorrepair diagnose` PASS
+5/5, every in-flow hover verify PASS, helper DPI `pA=1 hA=1 wA=1
+matched=1`) - two OTHER layers failed, and both are fixed here.
+
+### Fixed
+
+- **The macro key press never sent the command (15/15 flows died with
+  "no send recorded")**. Every other exe input worked on that machine:
+  the E/digit presses consumed by an open GUI landed, the no-screen
+  armor-held select landed, all hovers verified - only the macro TAB
+  press, which needs the no-screen runTick keybind tick
+  (`KeyBinding.onTick`), was eaten between `PostMessageW` and the keybind
+  (OptiFine/5zig/ModernKeyBinding patch exactly that surface). The flow
+  now falls back ONCE to a direct client-thread send of the same
+  chat-Enter mirror (`GamePort.directSendCommand`): the identical C01
+  packet the tick drain builds, re-checked against the marker first, with
+  the drain-vs-fallback double-send race closed from both sides
+  (already-ticked presses drained; a bounded 600 ms suppression window
+  consumes late straggler presses; a stale window is dropped when the
+  next flow's macro step starts). A send that was already recorded in the
+  window with a DIFFERENT command (config reload) is still never
+  confirmed and never fallback-ed - the exact-string contract is intact.
+  The abort message now names the exact stage (`macro diagnostics: N
+  keybind press(es) seen, M swallowed by an open screen (last by
+  "ScreenName")`) instead of a bare "no send recorded".
+- **False `ERR MOVE` hover refusals killed whole flows** (~5% of moves;
+  two live CATASTROPHICs were rollbacks hitting a refusal):
+  `SendInput` only queues the injected absolute move - the immediate
+  `GetCursorPos` readback sampled the cursor at its pre-move position
+  ("ERR MOVE 936 457 960 591" with 960,591 exactly where it was parked,
+  or the tails 1293,507 / 962,594 where the player's own hand had just
+  moved it). Helper 4.1.1 polls a bounded ~60 ms settle window before
+  refusing (the arrival requirement itself unchanged), and the flow
+  re-aims and retries a refused hover instead of dying on the first one
+  (a refusal never kills a rollback anymore).
+
+### Added
+
+- Headless scenarios 7b/7c/7d: the live 4.2.0-17 regressions pinned -
+  the silent keybind recovered by the fallback (and a straggler keybind
+  tick afterwards must NOT double-send the C01), the fallback refused
+  (clean abort with the stage diagnostics, nothing sent), and transient
+  `ERR MOVE` refusals retried to a full success.
+
 ## [4.3.0] - unreleased
 
 THE hover-failure root cause is fixed: the aim now anchors on the LIVE

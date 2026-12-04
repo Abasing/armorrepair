@@ -302,6 +302,45 @@ public final class McPort implements GamePort {
 
     // ------------------------------------------------------------- actions
 
+    /**
+     * v4.2.1: the macro step's direct-mirror fallback - the EXACT send the
+     * tick drain makes, executed on the client thread, with the drain-vs-
+     * fallback double-send race closed on both sides (already-ticked
+     * presses are drained here; presses that tick afterwards are consumed
+     * by the drain through the suppression window).
+     */
+    @Override
+    public boolean directSendCommand(final String command, final long fromMs) {
+        return Boolean.TRUE.equals(onClientThread(new Callable<Boolean>() {
+            public Boolean call() {
+                final Minecraft mc = Minecraft.getMinecraft();
+                if (MacroSend.arrivedAfter(fromMs, command)) {
+                    return Boolean.TRUE;   // the drain sent it in the meantime
+                }
+                if (mc.thePlayer == null || mc.currentScreen != null) {
+                    MacroSend.notePressSwallowed(mc.currentScreen == null ? null
+                            : mc.currentScreen.getClass().getSimpleName());
+                    return Boolean.FALSE;  // same gate the drain applies
+                }
+                while (RepairMacro.MACRO.isPressed()) {
+                    // drain late-ticked presses so the next tick's drain
+                    // cannot double-send them after ours
+                }
+                MacroSend.noteDirectSend();
+                // the exact mirror of GuiScreen.sendChatMessage(msg, true)
+                // - the same three steps a chat Enter runs, in the same
+                // order (byte-identical to the tick drain's send)
+                mc.ingameGUI.getChatGUI().addToSentMessages(command);
+                if (net.minecraftforge.client.ClientCommandHandler.instance
+                        .executeCommand(mc.thePlayer, command) == 0) {
+                    mc.thePlayer.sendChatMessage(command);
+                }
+                MacroSend.record(command, "direct-mirror");
+                return Boolean.TRUE;
+            }
+        }, Boolean.FALSE));
+    }
+
     @Override
     public boolean emergencyCloseScreen() {
         // ONLY ever called when the helper exe is dead (the normal close is

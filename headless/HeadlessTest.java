@@ -18,10 +18,22 @@ import net.zaminmc.armorrepair.RepairBrain;
  *   5. silent server         - timeout rollback
  *   6. HOVER DRIFT           - the v3 live bug: wrong coordinates must mean
  *                              a hard abort, never a pressed digit
- *   7. MACRO PRESS SWALLOWED - the macro key press never sends (rebound
- *                              key, another mod, focus): the MacroSend
- *                              marker must catch it, NOTHING may reach the
- *                              server, clean abort + rollback
+ *   7. MACRO PRESS SWALLOWED - the macro key press ticks the keybind but
+ *                              the send never happens (another mod, focus):
+ *                              the v4.2.1 direct-mirror fallback sends the
+ *                              identical C01 once and the flow completes
+ *  7b. MACRO KEYBIND SILENT - THE LIVE 4.2.0-17 REGRESSION: the posted
+ *                              key press never ticks the keybind at all
+ *                              (15/15 flows, "no send recorded"); the
+ *                              fallback must carry the flow, and a
+ *                              straggler keybind tick afterwards must NOT
+ *                              double-send the C01
+ *  7c. MACRO FALLBACK REFUSED - the fallback is refused too: clean abort
+ *                              with the stage diagnostics, NOTHING sent
+ *  7d. HOVER REFUSAL TRANSIENT - the helper answers the live "ERR MOVE
+ *                              <target> <parked cursor>" refusal: the flow
+ *                              must re-aim and retry, never die on the
+ *                              first refusal (two live CATASTROPHICs)
  *   8. helper dies mid-flow  - restart + rollback through the exe
  *   9. player dies mid-flow  - catastrophic path with a manual-action note
  *  10. brain-level gating    - piece selection, no-empty-hotbar refusal
@@ -82,6 +94,9 @@ public final class HeadlessTest {
         scenarioSilentServer();
         scenarioHoverDrift();
         scenarioMacroSwallowed();
+        scenarioMacroKeybindNeverTicks();
+        scenarioMacroFallbackRefused();
+        scenarioHoverRefusalTransient();
         scenarioHelperDiesMidFlow();
         scenarioPlayerDiesMidFlow();
         scenarioStagingOccupiedAtPress();
@@ -447,39 +462,159 @@ public final class HeadlessTest {
     }
 
     /**
-     * THE v4.2.0 MACRO FAILURE MODE: the macro key press never results in a
-     * send (the key was rebound where the port disagrees, another mod
-     * consumes the keybind, a focus oddity) - the MacroSend marker must
-     * catch it within the verification budget and the flow must abort with
-     * NOTHING sent. Exactly what the old typed-field read-back guaranteed,
-     * one level up.
+     * THE v4.2.0 MACRO FAILURE MODE (recoverable since v4.2.1): the macro
+     * key press TICKS the keybind but the send never happens (rebound
+     * key, another mod consuming the keybind action, a focus oddity).
+     * v4.2.0 died here ("nothing was confirmed"); v4.2.1 falls back to
+     * ONE direct client-thread send of the same chat-Enter mirror -
+     * exactly one C01, verified through the same MacroSend marker, the
+     * flow completes with nothing else changed.
      */
     private static void scenarioMacroSwallowed() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
         SimLink link = new SimLink(game);
-        game.swallowMacroPress = true;   // the press ticks, the send never happens
+        game.swallowMacroPress = true;   // the press ticks, the drain never sends
         Capture cap = new Capture();
         NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
                 game.armorView(0), cap, false);
         flow.run();
         RepairBrain.NativeResult r = cap.result;
 
-        check("macro swallowed: flow failed", r != null && !r.success);
-        check("macro swallowed: the abort names the failed send",
-                r != null && r.failReason != null
-                        && r.failReason.contains("did not send")
-                        && r.failReason.contains("nothing was confirmed"));
-        check("macro swallowed: NOTHING reached the server",
-                game.serverReceived.isEmpty());
-        check("macro swallowed: the macro key press WAS attempted (the guard worked)",
-                anyStartsWith(link.sent, "key 0x9"));
-        check("macro swallowed: armor rolled back",
+        check("macro swallowed: the flow SUCCEEDS through the direct mirror",
+                r != null && r.success);
+        check("macro swallowed: exactly ONE command reached the server",
+                game.serverReceived.size() == 1
+                        && "/repair hand".equals(game.serverReceived.get(0)));
+        check("macro swallowed: the C01 went out through the direct-mirror fallback",
+                hasEvent(game, "C01 ChatMessage \"/repair hand\" (direct-mirror fallback)"));
+        check("macro swallowed: the drain itself never sent (no MACRO send event)",
+                !hasEvent(game, "MACRO send"));
+        check("macro swallowed: helmet repaired and equipped",
                 game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 200);
+                        && game.slots[5].damage == 0);
         check("macro swallowed: staging slot empty again", game.slots[44] == null);
         checkSafety(game, 5, "macro swallowed");
         checkUntouched(game, "macro swallowed");
+        game.shutdown();
+    }
+
+    /**
+     * THE LIVE 4.2.0-17 WINDOWS REGRESSION (15/15 flows died at the macro
+     * step with "no send recorded"): the posted macro key press NEVER
+     * ticks the keybind - every GUI-consumed exe input lands (E, digits),
+     * the no-screen armor-held select lands, but the macro TAB press is
+     * eaten between PostMessage and KeyBinding.onTick (OptiFine/5zig/mkb
+     * patch that exact surface). The v4.2.1 direct-mirror fallback must
+     * carry the flow - and a straggler keybind tick AFTER the fallback
+     * sent must be consumed by the drain WITHOUT a second C01.
+     */
+    private static void scenarioMacroKeybindNeverTicks() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        final SimLink link = new SimLink(game);
+        game.eatMacroKeyEvents = true;   // the posted press never ticks the keybind
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("keybind silent: the flow SUCCEEDS through the direct mirror",
+                r != null && r.success);
+        check("keybind silent: exactly ONE command reached the server",
+                game.serverReceived.size() == 1
+                        && "/repair hand".equals(game.serverReceived.get(0)));
+        check("keybind silent: the C01 went out through the direct-mirror fallback",
+                hasEvent(game, "C01 ChatMessage \"/repair hand\" (direct-mirror fallback)"));
+        check("keybind silent: the macro key press WAS posted through the exe",
+                anyStartsWith(link.sent, "key 0x9"));
+        check("keybind silent: helmet repaired and equipped",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("keybind silent: staging slot empty again", game.slots[44] == null);
+        checkSafety(game, 5, "keybind silent");
+        checkUntouched(game, "keybind silent");
+
+        // the double-send race: a straggler keybind tick after the fallback
+        // sent (the press finally landing, or the player tapping the key)
+        // must be consumed by the drain without sending again
+        game.eatMacroKeyEvents = false;
+        game.lwjglEvent(game.macroKey, true, (char) 0, false);
+        game.applyDeferredKeybinds();
+        check("keybind silent: a straggler press after the fallback does NOT double-send",
+                game.serverReceived.size() == 1);
+        game.shutdown();
+    }
+
+    /**
+     * The fallback refused too (a screen opened at send time, or the
+     * client thread is gone): the OLD contract survives - clean abort,
+     * rollback, NOTHING sent - and the abort message now carries the
+     * drain's stage diagnostics instead of a bare "no send recorded".
+     */
+    private static void scenarioMacroFallbackRefused() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        game.eatMacroKeyEvents = true;    // the posted press never ticks
+        game.refuseDirectSend = true;     // the fallback is refused too
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("fallback refused: flow failed", r != null && !r.success);
+        check("fallback refused: the abort names the failed send AND the stage diagnostics",
+                r != null && r.failReason != null
+                        && r.failReason.contains("did not send")
+                        && r.failReason.contains("nothing was confirmed")
+                        && r.failReason.contains("macro diagnostics"));
+        check("fallback refused: NOTHING reached the server",
+                game.serverReceived.isEmpty());
+        check("fallback refused: the macro key press WAS attempted through the exe",
+                anyStartsWith(link.sent, "key 0x9"));
+        check("fallback refused: armor rolled back",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("fallback refused: staging slot empty again", game.slots[44] == null);
+        checkSafety(game, 5, "fallback refused");
+        checkUntouched(game, "fallback refused");
+        game.shutdown();
+    }
+
+    /**
+     * THE LIVE 4.2.0-17 HOVER REFUSALS: the helper answered "ERR MOVE
+     * <target> <parked cursor>" ("ERR MOVE 936 457 960 591") when the
+     * readback caught the cursor before the injected move was applied or
+     * while the player's own hand was moving it - and one refusal killed
+     * the flow (two live CATASTROPHICs were rollbacks hitting a refusal).
+     * The flow must re-aim and retry: the first refusals are absorbed and
+     * the repair completes exactly as a clean run would.
+     */
+    private static void scenarioHoverRefusalTransient() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        link.failFirstHovers = 2;   // the first two hovers refuse, live-text shape
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("hover refusal: the flow SUCCEEDS (transient refusals retried)",
+                r != null && r.success);
+        check("hover refusal: exactly ONE command reached the server",
+                game.serverReceived.size() == 1
+                        && "/repair hand".equals(game.serverReceived.get(0)));
+        check("hover refusal: helmet repaired and equipped",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("hover refusal: staging slot empty again", game.slots[44] == null);
+        checkSafety(game, 5, "hover refusal");
+        checkUntouched(game, "hover refusal");
         game.shutdown();
     }
 
@@ -697,7 +832,9 @@ public final class HeadlessTest {
         game.standardBody();
         SimLink link = new SimLink(game);
         WinPump pump = link.pump;
-
+        MacroSend.clearSuppression();   // this scenario tests the DRAIN path;
+                                        // earlier scenarios' fallback windows
+                                        // must not leak into it
         // T opens the chat through runTick's post-batch keybind poll; the
         // merged key event (key 20, char 't') was consumed in-game
         pump.postKey(0x54);
@@ -820,7 +957,9 @@ public final class HeadlessTest {
         game.standardBody();
         SimLink link = new SimLink(game);
         WinPump pump = link.pump;
-
+        MacroSend.clearSuppression();   // this scenario tests the DRAIN path;
+                                        // earlier scenarios' fallback windows
+                                        // must not leak into it
         // in-game (no screen): the press ticks the keybind and the drain sends
         pump.postKey(0x09);
         check("macro: one TAB press sends /repair hand exactly once",

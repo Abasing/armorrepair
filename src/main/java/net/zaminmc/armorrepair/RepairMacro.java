@@ -81,6 +81,13 @@ public final class RepairMacro {
      * the keybind while a screen is up, but the drain must not act on a
      * stale burst either.
      *
+     * v4.2.1: every ticked press is counted and every swallowed press is
+     * recorded (with the screen that ate it) so the flow's abort message
+     * names the exact stage; and while the direct-mirror fallback's
+     * suppression window is open the drain only CONSUMES presses - a
+     * keybind press that finally ticks after the fallback sent must not
+     * produce a second C01.
+     *
      * @return true when a send happened (for the debug log)
      */
     public static boolean consumeAndSend(Minecraft mc, EntityPlayerSP player,
@@ -89,11 +96,20 @@ public final class RepairMacro {
         while (MACRO.isPressed()) {
             anyPress = true; // drain: one send per tick-burst
         }
-        if (!anyPress || command == null || command.isEmpty()) {
+        if (!anyPress) {
+            return false;
+        }
+        MacroSend.notePressTicked();
+        if (command == null || command.isEmpty()) {
             return false;
         }
         if (mc.currentScreen != null || mc.thePlayer == null) {
+            MacroSend.notePressSwallowed(mc.currentScreen == null ? null
+                    : mc.currentScreen.getClass().getSimpleName());
             return false; // in-game only - see the vanilla gating note above
+        }
+        if (MacroSend.isPressSendSuppressed()) {
+            return false; // a direct-mirror send just went out - consume only
         }
         // the exact mirror of GuiScreen.sendChatMessage(msg, true) - the
         // same three steps a chat Enter runs, in the same order

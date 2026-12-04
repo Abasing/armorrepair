@@ -171,8 +171,21 @@ final class SimGame implements GamePort {
     String macroCommand = "/repair hand";
     /** Fault: the press reaches the keybind but the send never happens
      *  (rebound key, another mod consuming the event, focus oddity) - the
-     *  flow's MacroSend verification must catch it with NOTHING sent. */
+     *  flow's MacroSend verification must catch it and the v4.2.1
+     *  direct-mirror fallback must carry the flow (exactly one C01). */
     boolean swallowMacroPress = false;
+    /** v4.2.1 fault: the posted macro key press never reaches the keybind
+     *  AT ALL - the live 4.2.0-17 Windows run (15/15 flows): every exe
+     *  input that a GUI consumes lands (E, digits), every no-screen
+     *  keybind tick the flow needs after that lands (the armor-held
+     *  select), but the macro TAB press is eaten between PostMessage and
+     *  KeyBinding.onTick (OptiFine/5zig/mkb patch that surface). The flow
+     *  must recover through the direct-mirror fallback. */
+    boolean eatMacroKeyEvents = false;
+    /** v4.2.1 fault: the direct-mirror fallback is refused too (screen
+     *  open / client thread dead) - the flow must abort cleanly with the
+     *  stage diagnostics and NOTHING may reach the server. */
+    boolean refuseDirectSend = false;
     /** Fault: the handler sends a DIFFERENT command than the flow expects
      *  (a mid-flow config reload) - the exact-string verification must
      *  refuse to confirm it. The wrong command still reaches the server
@@ -262,6 +275,9 @@ final class SimGame implements GamePort {
             return;
         }
         if (down && keycode > 0 && keycode < 256) {
+            if (eatMacroKeyEvents && keycode == macroKey) {
+                return;   // fault: the posted macro key never ticks the keybind
+            }
             keybindTicks[keycode]++;   // KeyBinding.onTick(keycode)
         }
     }
@@ -296,9 +312,17 @@ final class SimGame implements GamePort {
         }
         // ---- v4.2.0: the handler's macro drain (RepairMacro.consumeAndSend,
         // a Forge ClientTickEvent END after runTick) - the mirror of the
-        // chat-Enter send path, recorded for the flow's MacroSend check
+        // chat-Enter send path, recorded for the flow's MacroSend check.
+        // v4.2.1: the drain counts the ticked press (RepairMacro semantics)
+        // and while the direct-mirror fallback's suppression window is open
+        // it only CONSUMES presses - a late keybind tick after the fallback
+        // sent must not double-send the C01.
         if (keybindTicks[macroKey] > 0) {
             keybindTicks[macroKey] = 0;   // the drain: one send per burst
+            MacroSend.notePressTicked();
+            if (MacroSend.isPressSendSuppressed()) {
+                return;   // consume only: the fallback just sent this command
+            }
             if (swallowMacroPress) {
                 return;   // fault: the press ticked but the send never happened
             }
@@ -310,6 +334,33 @@ final class SimGame implements GamePort {
             MacroSend.record(cmd);
             serverHandle(cmd);
         }
+    }
+
+    /**
+     * v4.2.1: the GamePort.directSendCommand implementation for the sim -
+     * the same client-thread discipline the McPort production version
+     * applies: re-check arrivedAfter first (the drain may have sent in the
+     * meantime), then drain any already-ticked presses, then open the
+     * suppression window, then the exact chat-Enter mirror + record.
+     */
+    public boolean directSendCommand(String command, long fromMs) {
+        if (refuseDirectSend) {
+            return false;   // fault: the fallback is refused too
+        }
+        if (MacroSend.arrivedAfter(fromMs, command)) {
+            return true;   // the drain sent it in the meantime
+        }
+        if (!playerAlive || screen != SCREEN_NONE) {
+            MacroSend.notePressSwallowed(screen == SCREEN_NONE ? null : String.valueOf(screen));
+            return false;   // the same gate the drain applies
+        }
+        keybindTicks[macroKey] = 0;   // drain late-ticked presses
+        MacroSend.noteDirectSend();
+        events.add("C01 ChatMessage \"" + command + "\" (direct-mirror fallback)");
+        serverReceived.add(command);
+        MacroSend.record(command, "direct-mirror");
+        serverHandle(command);
+        return true;
     }
 
     /**

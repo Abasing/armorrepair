@@ -89,6 +89,34 @@ public interface GamePort {
     int macroKeyVk();
 
     /**
+     * v4.2.1 SAFETY NET for the macro step, called once when the posted
+     * macro key press produced no send within the verification window (the
+     * live 4.2.0-17 run: 15/15 flows - an environment where the posted key
+     * never ticks the keybind).
+     *
+     * Must run ON THE CLIENT THREAD and be the exact same send the tick
+     * drain makes: the GuiScreen.sendChatMessage mirror (chat history +
+     * ClientCommandHandler gate + {@code sendChatMessage} -> C01
+     * ChatMessage) - the server sees the identical packet either way, so
+     * the flow's packet-level verification ({@link MacroSend}) stays
+     * authoritative.
+     *
+     * Race discipline (all on the client thread): first re-check
+     * {@link MacroSend#arrivedAfter} (the drain may have sent in the last
+     * tick), then DRAIN any already-ticked presses (they must not
+     * double-send later), then open the suppression window via
+     * {@link MacroSend#noteDirectSend}, then send + record.
+     *
+     * @param command the exact command to send
+     * @param fromMs  the flow's press timestamp (for the arrivedAfter re-check)
+     * @return true when the command went out (directly or the drain had
+     *         already sent it); false when refused (screen open, player
+     *         gone, client thread dead) - the flow then aborts with the
+     *         drain's diagnostics
+     */
+    boolean directSendCommand(String command, long fromMs);
+
+    /**
      * First hotbar slot holding a splash potion of healing, or -1. Hotbar
      * only - inventory potions cannot be thrown mid-fight.
      */
