@@ -1,4 +1,4 @@
-# Helper protocol (v4 / 4.1.0)
+# Helper protocol (v4 / 4.1.1)
 
 Helper build 4.1.0 verifies its own DPI awareness by readback and its own
 cursor moves by reading the cursor back. The protocol gained diagnostic
@@ -6,6 +6,15 @@ fields (HELLO), virtual-desktop metrics (WINRECT) and a cursor-arrival
 readback (MHOVER); the Java parser accepts both the new and the legacy
 forms, so a mod build always works with the helper build bundled in the
 same jar.
+
+4.1.1 changes NOTHING on the wire - it changes the MHOVER readback from a
+single sample to a bounded settle poll (see the MHOVER row): SendInput only
+queues the injected event, so an immediate readback can catch the cursor at
+its pre-move position and answer a false `ERR MOVE` (the live 4.2.0-17 run:
+"ERR MOVE 936 457 960 591" with 960,591 = the parked pre-move position,
+~5% of moves, twice in a row through rollbacks). The arrival requirement
+itself is unchanged - a genuinely non-arriving move still answers
+`ERR MOVE` after the settle window.
 
 The ArmorRepairHelper exe speaks one command per line on stdin, one
 response line on stdout. The Java side (`HelperBridge`) sends, the exe
@@ -19,7 +28,7 @@ never reused.
 | `HELLO` | `OK <version> pA=<n> hA=<n> wA=<n> matched=<0\|1>` | handshake; caches the Minecraft window (pid + `LWJGL` window class). The DPI fields are the parent JVM's awareness, the helper's READBACK value and the window's effective awareness (all `0` unaware / `1` system / `2` per-monitor / `-1` query unsupported on this Windows build). `matched=1` only when the readback equals the target awareness - a called-but-ignored setter is NEVER a match. `ERR NOPID` / `ERR NOWINDOW` on failure. |
 | `PING` | `PONG` | heartbeat (the bridge pings every 5 s) |
 | `WINRECT` | `OK <x> <y> <w> <h> <mini> <vx> <vy> <vw> <vh>` | the Minecraft window's client rect: `x,y` = client origin in SCREEN coordinates, `w,h` = client size, `mini` = 1 when minimized, `vx/vy/vw/vh` = the virtual desktop metrics in the SAME awareness space (all `-1` when the helper predates 4.1.0). The read runs in the window's own DPI context when it differs from the helper's process default. |
-| `MHOVER <x> <y>` | `OK <ax> <ay> <px> <py>` / `ERR MOVE <x> <y> <ax> <ay>` | move the cursor to SCREEN coordinates `(x,y)` with `SendInput(MOUSEEVENTF_ABSOLUTE \| MOUSEEVENTF_MOVE \| MOUSEEVENTF_VIRTUALDESK)` - a REAL input event through the Windows input stack. Refuses coordinates outside the virtual desktop (`ERR SEND`). v4.1.0: after the move the cursor is READ BACK (`GetCursorPos` + `GetPhysicalCursorPos`); `OK` carries actual + physical position, `ERR MOVE` carries the requested and the actual point when the cursor did not arrive (1 px slack covers normalization rounding). |
+| `MHOVER <x> <y>` | `OK <ax> <ay> <px> <py>` / `ERR MOVE <x> <y> <ax> <ay>` | move the cursor to SCREEN coordinates `(x,y)` with `SendInput(MOUSEEVENTF_ABSOLUTE \| MOUSEEVENTF_MOVE \| MOUSEEVENTF_VIRTUALDESK)` - a REAL input event through the Windows input stack. Refuses coordinates outside the virtual desktop (`ERR SEND`). v4.1.0: after the move the cursor is READ BACK (`GetCursorPos` + `GetPhysicalCursorPos`); `OK` carries actual + physical position, `ERR MOVE` carries the requested and the actual point when the cursor did not arrive (1 px slack covers normalization rounding). v4.1.1: the readback polls a bounded settle window (~60 ms) instead of sampling exactly once - the injected move is applied by the system input processing a moment after SendInput returns, and an immediate sample can falsely see the pre-move position. |
 | `MSAVE` | `OK` | save the current cursor position (once per repair flow) |
 | `MREST` | `OK` | restore the saved cursor position (`ERR NOSAVE` when nothing was saved) |
 | `MKEY <vk> [holdMs]` | `OK` | tap a Windows virtual key: `WM_KEYDOWN` + hold (default 18 ms) + `WM_KEYUP`, posted to the Minecraft window with a proper scancode lParam |

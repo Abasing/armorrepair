@@ -114,7 +114,7 @@ typedef struct { long x, y; } POINT;
 #define SM_CXVIRTUALSCREEN 78
 #define SM_CYVIRTUALSCREEN 79
 
-static const char *HELPER_VERSION_S = "4.1.0-mock";
+static const char *HELPER_VERSION_S = "4.1.1-mock";
 static HWND g_hwnd = (HWND) 0x1234;
 static DWORD g_parentPid = 4242;
 static long g_mockCursorX = 111, g_mockCursorY = 222;
@@ -270,7 +270,7 @@ static void leaveWindowContext(void) {}
 #include <string.h>
 #include <stdarg.h>
 
-#define HELPER_VERSION_S "4.1.0"
+#define HELPER_VERSION_S "4.1.1"
 
 static DWORD g_parentPid = 0;
 static HWND  g_hwnd = NULL;      /* the Minecraft window */
@@ -586,6 +586,17 @@ static BOOL isExtendedScan(unsigned long scan) {
  * GetPhysicalCursorPos (never virtualized, the physical truth) - and the
  * actual positions are handed back to the protocol layer, which refuses
  * the move when the cursor did not reach the requested point.
+ *
+ * v4.1.1: SendInput only QUEUES the injected event - the system input
+ * processing applies the absolute move a moment later, and a readback
+ * taken on the very next instruction can still see the pre-move position.
+ * The live 4.2.0-17 run hit exactly that ~5% of the time ("ERR MOVE
+ * 936 457 960 591" with 960,591 = the cursor's parked pre-move position,
+ * sometimes twice in a row through the rollback) - a false refusal that
+ * read a real queue, not a real miss. The verification itself stays
+ * strict - the cursor MUST arrive - but the readback now polls a bounded
+ * settle window instead of sampling exactly once; a genuinely stuck
+ * cursor still answers ERR MOVE after the window.
  */
 static BOOL hoverScreenAbsolute(long sx, long sy, long *ax, long *ay,
                                 long *px, long *py) {
@@ -605,14 +616,27 @@ static BOOL hoverScreenAbsolute(long sx, long sy, long *ax, long *ay,
     in.mi.dy = (LONG) ny;
     if (SendInput(1, &in, sizeof(INPUT)) != 1) return FALSE; /* exactly one event */
 
+    /* bounded settle window: first read immediately (the fast path adds
+     * no delay at all), then re-read until the arrival is visible or the
+     * window closes. Sleep granularity is ~10-15 ms on Windows, so this
+     * caps at a handful of retries; only a genuinely non-arriving move
+     * pays the window. */
     POINT actual, physical;
-    if (GetCursorPos(&actual)) {
-        *ax = actual.x;
-        *ay = actual.y;
-    }
-    if (GetPhysicalCursorPos(&physical)) {
-        *px = physical.x;
-        *py = physical.y;
+    actual.x = actual.y = -1;
+    physical.x = physical.y = -1;
+    DWORD settleDeadline = GetTickCount() + 60;
+    for (;;) {
+        if (GetCursorPos(&actual)) {
+            *ax = actual.x;
+            *ay = actual.y;
+        }
+        if (GetPhysicalCursorPos(&physical)) {
+            *px = physical.x;
+            *py = physical.y;
+        }
+        if (labs(*ax - sx) <= 1 && labs(*ay - sy) <= 1) break; /* arrived */
+        if (GetTickCount() >= settleDeadline) break;            /* genuinely stuck */
+        Sleep(2);
     }
     return TRUE;
 }

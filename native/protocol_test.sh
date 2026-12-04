@@ -50,7 +50,7 @@ check() { # <line-no> <expected>
     fi
 }
 
-check  1 "OK 4.1.0-mock"
+check  1 "OK 4.1.1-mock"
 check  2 "PONG"
 check  3 "OK"                                   # MSAVE
 check  4 "OK 100 200 100 200"                   # MHOVER + readback (arrived exactly)
