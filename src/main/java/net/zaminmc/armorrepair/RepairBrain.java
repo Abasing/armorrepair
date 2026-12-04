@@ -260,6 +260,11 @@ public final class RepairBrain {
          * 0 = off: the staging slot must be empty (the v4.0 rule).
          */
         public final int reserveHotbarSlot;
+        /**
+         * v4.3.0 "Against The Odds": hold the piece on a failed REPAIR
+         * (command stage) instead of re-wearing it. Default true.
+         */
+        public final boolean holdOnRepairFailure;
 
         public Settings(boolean enabled, String command, String successPattern,
                         String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
@@ -268,7 +273,7 @@ public final class RepairBrain {
                         boolean preferHealPotion) {
             this(enabled, command, successPattern, failurePatterns, repairTimeoutTicks,
                     cooldownTicks, verifyDelayTicks, stepDelayTicks, settleTicks,
-                    humanize, guiAssist, exeMode, preferHealPotion, 0);
+                    humanize, guiAssist, exeMode, preferHealPotion, 0, true);
         }
 
         public Settings(boolean enabled, String command, String successPattern,
@@ -276,6 +281,18 @@ public final class RepairBrain {
                         int verifyDelayTicks, int stepDelayTicks, int settleTicks,
                         boolean humanize, boolean guiAssist, boolean exeMode,
                         boolean preferHealPotion, int reserveHotbarSlot) {
+            this(enabled, command, successPattern, failurePatterns, repairTimeoutTicks,
+                    cooldownTicks, verifyDelayTicks, stepDelayTicks, settleTicks,
+                    humanize, guiAssist, exeMode, preferHealPotion, reserveHotbarSlot,
+                    true);
+        }
+
+        public Settings(boolean enabled, String command, String successPattern,
+                        String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
+                        int verifyDelayTicks, int stepDelayTicks, int settleTicks,
+                        boolean humanize, boolean guiAssist, boolean exeMode,
+                        boolean preferHealPotion, int reserveHotbarSlot,
+                        boolean holdOnRepairFailure) {
             this.enabled = enabled;
             this.command = command;
             this.successPattern = successPattern == null ? "" : successPattern;
@@ -290,6 +307,7 @@ public final class RepairBrain {
             this.exeMode = exeMode;
             this.preferHealPotion = preferHealPotion;
             this.reserveHotbarSlot = Math.max(0, Math.min(9, reserveHotbarSlot));
+            this.holdOnRepairFailure = holdOnRepairFailure;
         }
     }
 
@@ -383,15 +401,30 @@ public final class RepairBrain {
         public final String lastReply;
         /** Extra info for the chat line (e.g. "held = heal potion slot 3"). */
         public final String note;
+        /**
+         * v4.3.0 "Against The Odds": the REPAIR failed at the command stage
+         * and the flow deliberately did NOT roll back - the piece stays in
+         * the staging hotbar slot (in hand); the brain prints the red hold
+         * line instead of "inventory restored".
+         */
+        public final boolean heldOnFailure;
 
         public NativeResult(boolean success, boolean permissionPass, boolean sawDurabilityDrop,
                             String failReason, String lastReply, String note) {
+            this(success, permissionPass, sawDurabilityDrop, failReason, lastReply, note,
+                    false);
+        }
+
+        public NativeResult(boolean success, boolean permissionPass, boolean sawDurabilityDrop,
+                            String failReason, String lastReply, String note,
+                            boolean heldOnFailure) {
             this.success = success;
             this.permissionPass = permissionPass;
             this.sawDurabilityDrop = sawDurabilityDrop;
             this.failReason = failReason;
             this.lastReply = lastReply;
             this.note = note;
+            this.heldOnFailure = heldOnFailure;
         }
     }
 
@@ -1028,13 +1061,58 @@ public final class RepairBrain {
             return;
         }
         if (failReason != null) {
-            beginRollback(out, failReason);
+            routeCommandStageFailure(out, s, failReason);
             return;
         }
         if (flowTicks > commandAt + cfg.repairTimeoutTicks) {
-            fail(out, "no server reply within " + cfg.repairTimeoutTicks + " ticks ("
-                    + (cfg.repairTimeoutTicks / 20) + "s) - no permission? command disabled? lag?");
+            String reason = "no server reply within " + cfg.repairTimeoutTicks + " ticks ("
+                    + (cfg.repairTimeoutTicks / 20) + "s) - no permission? command disabled? lag?";
+            out.log("warn", "flow failed: " + reason);
+            routeCommandStageFailure(out, s, reason);
         }
+    }
+
+    /**
+     * v4.3.0 "Against The Odds": a failure of the REPAIR ITSELF (server
+     * refusal, permission denial, timeout) after the piece is already held
+     * does NOT re-wear it - the flow keeps holding it in the staging slot
+     * and stops with one clean red chat line. Everything that failed BEFORE
+     * the command stage (hover, swap, helper) still rolls back exactly as
+     * before, and /armorrepair test still rolls back.
+     */
+    private void routeCommandStageFailure(Output out, Snapshot s, String reason) {
+        this.failReason = reason;
+        if (shouldHoldOnFailure(s)) {
+            finishHold(out);
+        } else {
+            beginRollback(out, reason);
+        }
+    }
+
+    /** True when this command-stage failure should HOLD the piece. */
+    private boolean shouldHoldOnFailure(Snapshot s) {
+        if (!cfg.holdOnRepairFailure) return false;
+        if (testActive || rollback) return false;
+        if (!armorMoved || commandAt < 0) return false;
+        // the piece must actually be sitting in the staging slot right now
+        return s.slotView(36 + hotbarE).sameType(armorSnapshot);
+    }
+
+    /**
+     * The hold exit: NO swap-back, NO held-slot restore, NO potion select -
+     * the piece stays where it is (in hand), the cooldown runs, one red
+     * chat line tells the player exactly what to do.
+     */
+    private void finishHold(Output out) {
+        closeOurScreen(null, out);
+        long dur = ticks - flowStartedAt;
+        cooldownUntil = ticks + cfg.cooldownTicks;
+        out.chatLine("fail", "Repair failed (" + PIECE_NAMES[armorIndex] + "): "
+                + failReason + " - the piece is HELD in your hand (hotbar slot "
+                + (hotbarE + 1) + "): repair it and re-equip it manually.");
+        out.log("warn", "=== repair failed at the command stage after " + dur + " ticks: "
+                + failReason + " - HOLDING the piece (no rollback; Against The Odds) ===");
+        state = S_IDLE;
     }
 
     // ---------------------------------------------------------------- verify
@@ -1277,10 +1355,19 @@ public final class RepairBrain {
         }
 
         if (!r.success) {
-            out.chatLine("fail", "Repair failed (" + PIECE_NAMES[armorIndex] + "): "
-                    + (r.failReason != null ? r.failReason : "unknown reason"));
-            if (r.note != null && r.note.startsWith("MANUAL")) {
-                out.chatLine("warn", r.note);
+            if (r.heldOnFailure) {
+                // v4.3.0 "Against The Odds": ONE clean red line - the piece
+                // is held, the player takes over from here
+                out.chatLine("fail", "Repair failed (" + PIECE_NAMES[armorIndex] + "): "
+                        + (r.failReason != null ? r.failReason : "unknown reason")
+                        + " - the piece is HELD in your hand (hotbar slot "
+                        + (hotbarE + 1) + "): repair it and re-equip it manually.");
+            } else {
+                out.chatLine("fail", "Repair failed (" + PIECE_NAMES[armorIndex] + "): "
+                        + (r.failReason != null ? r.failReason : "unknown reason"));
+                if (r.note != null && r.note.startsWith("MANUAL")) {
+                    out.chatLine("warn", r.note);
+                }
             }
             out.log("warn", "=== exe repair FAILED for the " + PIECE_NAMES[armorIndex]
                     + " after " + dur + " ticks: " + r.failReason

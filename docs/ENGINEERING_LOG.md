@@ -570,3 +570,41 @@ relocations are still asserted (the old rule); with one, exactly the
 expected relocation count is asserted
 (`checkSafetyRelocationAware`), and the digit-press-over-verified-armor-
 slot invariant is unchanged in both modes.
+
+## v4.3.0 "Against The Odds" - HOLD instead of re-wearing on a failed repair (2026-12-04)
+
+The user's request verbatim: everything worked, ONLY the repair failed -
+do NOT re-wear the damaged piece, keep holding it, one clean red chat
+line, the player takes over. The failure taxonomy that makes this
+precise:
+
+1. The HOLD path applies ONLY to the command stage - after the piece is
+   verifiably in the staging slot and held: the server refusal, the
+   permission denial, the macro send never confirmed (fallback refused /
+   foreign command), and the reply timeout. Everything BEFORE the swap
+   verified (helper death, hover/aim failures, a filled staging slot, a
+   misfire) and the RESTORE itself (swap-back refused, occupied armor
+   slot) still rolls back / escalates exactly as before.
+2. Exclusions that keep the old contracts: /armorrepair test NEVER holds
+   (the verdict needs the neutral end state - pinned by
+   scenarioTestModeStillRollsBack), a cancelled flow never holds, a
+   dead/disconnected player never holds (the catastrophic path already
+   documents "the piece is in the staging slot"), and the hold requires
+   armorInStage() to be true at failure time.
+3. Exe mode marks the stage with `commandStageActive` around phases B+C;
+   an Abort caught there runs `shouldHold` (config + not-test + not-
+   cancelled + no player-death/interrupt marker + armorInStage) and
+   returns a NativeResult with heldOnFailure=true and a "HELD: ..." note
+   - cleanupQuietly still restores the cursor and closes screens, but
+   rollback() never runs. The brain prints exactly ONE red line (no
+   MANUAL warn on top). Packet mode routes the same failures through
+   RepairBrain.routeCommandStageFailure -> finishHold.
+4. Anti-loop: a held damaged piece is NOT worn, and the manual trigger
+   only scans WORN armor - the flow cannot re-trigger on the piece it is
+   holding; the cooldown still gates the next deliberate press.
+
+Pinned by the suite (434 checks): refusal/timeout/unrelated-line/
+macro-failure scenarios assert the hold end state (piece in staging,
+armor slot empty, held slot stays, heldOnFailure carried, exactly one
+digit press); test-mode rollback pinned; the packet-mode driver runs the
+REAL brain state machine end to end for hold and for the reserved slot.

@@ -442,7 +442,7 @@ final class SimGame implements GamePort {
     }
 
     /** The fake server handles one received command line. */
-    private void serverHandle(final String line) {
+    void serverHandle(final String line) {
         final ServerMode mode = serverMode;
         final long delay = serverDelayMs;
         server.schedule(new Runnable() {
@@ -494,7 +494,7 @@ final class SimGame implements GamePort {
      * getFirstEmptyStack (hotbar scanned first) - the "sword jump". A swap
      * with an empty hotbar slot is a pure two-way exchange.
      */
-    private void swapMode2(int slotId, int hotbarIdx) {
+    void swapMode2(int slotId, int hotbarIdx) {
         Stack hotbar = slots[36 + hotbarIdx];      // itemstack7 = hotbar item
         Stack clicked = slots[slotId];             // itemstack11 = slot content
         // vanilla flag: hotbar == null || (slot.inventory == inventoryplayer

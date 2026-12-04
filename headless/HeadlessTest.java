@@ -91,7 +91,10 @@ public final class HeadlessTest {
         scenarioHappyDurabilitySync();
         scenarioPermissionDenied();
         scenarioServerRefusal();
+        scenarioTestModeStillRollsBack();
         scenarioSilentServer();
+        scenarioHoldPacketMode();
+        scenarioReservedPacketMode();
         scenarioHoverDrift();
         scenarioMacroSwallowed();
         scenarioMacroKeybindNeverTicks();
@@ -370,7 +373,10 @@ public final class HeadlessTest {
         game.serverMode = SimGame.ServerMode.PERMISSION_DENIED;
         SimLink link = new SimLink(game);
         Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
+        // v4.3.0: a permission denial in a TEST flow still rolls back (the
+        // verdict needs a neutral end state); a REAL repair would HOLD the
+        // piece (see scenarioHoldOnServerRefusal).
+        NativeFlow flow = new NativeFlow(brainTest(160), game, link, 0, 8, 0,
                 game.armorView(0), cap, false);
         flow.run();
         RepairBrain.NativeResult r = cap.result;
@@ -389,6 +395,12 @@ public final class HeadlessTest {
         game.shutdown();
     }
 
+    /**
+     * v4.3.0 "Against The Odds": a server REFUSAL at the command stage
+     * HOLDS the piece - no re-wear, no held restore, no potion select. The
+     * staging slot keeps the damaged piece, the armor slot stays empty, and
+     * the result carries heldOnFailure so the brain prints the red line.
+     */
     private static void scenarioServerRefusal() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
@@ -402,9 +414,20 @@ public final class HeadlessTest {
 
         check("refusal: flow failed", r != null && !r.success);
         check("refusal: not a permission pass", r != null && !r.permissionPass);
-        check("refusal: armor rolled back",
-                game.slots[5] != null && game.slots[5].damage == 200);
-        check("refusal: staging slot empty again", game.slots[44] == null);
+        check("refusal: HOLDING - the damaged piece stays in the staging slot",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
+        check("refusal: the armor slot is EMPTY (the piece was NOT re-worn)",
+                game.slots[5] == null);
+        check("refusal: the held slot STAYS on the staging slot",
+                game.currentItem == 8);
+        check("refusal: the result carries heldOnFailure + the HELD note",
+                r != null && r.heldOnFailure && r.note != null
+                        && r.note.startsWith("HELD"));
+        check("refusal: exactly ONE digit press (no swap-back)",
+                game.digitPressesInInventory.size() == 1);
+        check("refusal: the command reached the server",
+                game.serverReceived.contains("/repair hand"));
         checkSafety(game, 5, "refusal");
         checkUntouched(game, "refusal");
         game.shutdown();
@@ -423,11 +446,108 @@ public final class HeadlessTest {
 
         check("silent: flow failed on the timeout", r != null && !r.success
                 && r.failReason != null && r.failReason.contains("no server reply"));
-        check("silent: armor rolled back anyway",
-                game.slots[5] != null && game.slots[5].damage == 200);
-        check("silent: held slot restored", game.currentItem == 0);
+        check("silent: HOLDING the damaged piece (no re-wear)",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
+        check("silent: the armor slot is EMPTY", game.slots[5] == null);
+        check("silent: the held slot STAYS on the staging slot",
+                game.currentItem == 8);
+        check("silent: heldOnFailure carried",
+                r != null && r.heldOnFailure);
         checkSafety(game, 5, "silent");
         checkUntouched(game, "silent");
+        game.shutdown();
+    }
+
+    /**
+     * The /armorrepair test contract is UNCHANGED by the v4.3.0 hold: a
+     * test flow still rolls back on a server refusal (the verdict needs a
+     * neutral end state - a diagnostic must never leave the armor off).
+     */
+    private static void scenarioTestModeStillRollsBack() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.serverMode = SimGame.ServerMode.REFUSE;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        NativeFlow flow = new NativeFlow(brainTest(160), game, link, 0, 8, 0,
+                game.armorView(0), cap, false);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("test rollback: flow failed", r != null && !r.success);
+        check("test rollback: no permission pass", r != null && !r.permissionPass);
+        check("test rollback: NOT held - the piece is BACK ON THE BODY",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("test rollback: staging slot empty again", game.slots[44] == null);
+        check("test rollback: held slot restored", game.currentItem == 0);
+        check("test rollback: heldOnFailure NOT set", r != null && !r.heldOnFailure);
+        checkSafety(game, 5, "test rollback");
+        checkUntouched(game, "test rollback");
+        game.shutdown();
+    }
+
+    /**
+     * v4.3.0 hold, driven through the REAL RepairBrain packet-mode state
+     * machine (the legacy fallback path): a server refusal at the command
+     * stage holds the piece - exactly one swap ever clicked, no re-wear,
+     * the red hold line printed through Output.chatLine.
+     */
+    private static void scenarioHoldPacketMode() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.serverMode = SimGame.ServerMode.REFUSE;
+        PacketDriver out = new PacketDriver(game);
+        RepairBrain brain = brain(160);
+        String reason = brain.requestManualRepair(simSnapshot(game), out, false);
+        check("packet hold: flow started", reason == null);
+        runPacketFlow(brain, game, out);
+        check("packet hold: flow ended", !brain.isBusy());
+        check("packet hold: exactly ONE swap was ever clicked (no swap-back)",
+                out.swaps == 1);
+        check("packet hold: the damaged piece stays in the staging slot",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
+        check("packet hold: the armor slot is EMPTY (no re-wear)",
+                game.slots[5] == null);
+        check("packet hold: the held slot STAYS on the staging slot",
+                game.currentItem == 8);
+        check("packet hold: the red hold line was printed",
+                hasChatLine(out, "fail", "HELD in your hand"));
+        game.shutdown();
+    }
+
+    /**
+     * The v4.3.0 reserveHotbar through the REAL packet-mode brain, end to
+     * end: the occupied reserved slot is used as staging, the displaced
+     * item relocates (vanilla mode-2), the server repairs the held piece
+     * and the restore empties the reserved slot again.
+     */
+    private static void scenarioReservedPacketMode() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.slots[44] = new SimGame.Stack(777, 1, 0, 0);   // junk in reserved slot 9
+        PacketDriver out = new PacketDriver(game);
+        RepairBrain brain = brainReservedPacket(160, 9);
+        String reason = brain.requestManualRepair(simSnapshot(game), out, false);
+        check("packet reserve: flow started", reason == null);
+        runPacketFlow(brain, game, out);
+        check("packet reserve: flow ended", !brain.isBusy());
+        check("packet reserve: exactly TWO swaps (unequip + re-equip)",
+                out.swaps == 2);
+        check("packet reserve: the helmet is repaired and back on the body",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("packet reserve: the reserved slot is EMPTY again",
+                game.slots[44] == null);
+        check("packet reserve: the displaced item relocated to container slot 18",
+                game.slots[18] != null && game.slots[18].id == 777);
+        check("packet reserve: heal potion selected at the end",
+                game.currentItem == 1);
+        check("packet reserve: the success line was printed",
+                hasChatLine(out, "success", "Repaired helmet"));
+        checkUntouched(game, "packet reserve");
         game.shutdown();
     }
 
@@ -578,10 +698,15 @@ public final class HeadlessTest {
                 game.serverReceived.isEmpty());
         check("fallback refused: the macro key press WAS attempted through the exe",
                 anyStartsWith(link.sent, "key 0x9"));
-        check("fallback refused: armor rolled back",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 200);
-        check("fallback refused: staging slot empty again", game.slots[44] == null);
+        check("fallback refused: HOLDING - the piece stays in the staging slot",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
+        check("fallback refused: the armor slot is EMPTY (no re-wear)",
+                game.slots[5] == null);
+        check("fallback refused: the held slot STAYS on the staging slot",
+                game.currentItem == 8);
+        check("fallback refused: heldOnFailure carried",
+                r != null && r.heldOnFailure);
         checkSafety(game, 5, "fallback refused");
         checkUntouched(game, "fallback refused");
         game.shutdown();
@@ -903,10 +1028,12 @@ public final class HeadlessTest {
         check("unrelated line: flow FAILED (no false success)", r != null && !r.success);
         check("unrelated line: the failure is the timeout, not the success path",
                 r != null && r.failReason != null && r.failReason.contains("no server reply"));
-        check("unrelated line: the armor rolled back damaged",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 200);
-        check("unrelated line: staging slot empty again", game.slots[44] == null);
+        check("unrelated line: HOLDING the damaged piece (no re-wear)",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
+        check("unrelated line: the armor slot is EMPTY", game.slots[5] == null);
+        check("unrelated line: the held slot STAYS on the staging slot",
+                game.currentItem == 8);
         check("unrelated line: the command was sent exactly ONCE (no duplicate retries)",
                 game.serverReceived.size() == 1 && "/repair hand".equals(game.serverReceived.get(0)));
         checkSafety(game, 5, "unrelated line");
@@ -1046,10 +1173,15 @@ public final class HeadlessTest {
                         && "/repair all".equals(game.serverReceived.get(0)));
         check("wrong command: no /repair hand was ever sent by this flow",
                 !game.serverReceived.contains("/repair hand"));
-        check("wrong command: armor rolled back (unconfirmed send = rollback)",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 200);
-        check("wrong command: held slot restored", game.currentItem == 0);
+        check("wrong command: HOLDING - the piece stays in the staging slot",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
+        check("wrong command: the armor slot is EMPTY (no re-wear)",
+                game.slots[5] == null);
+        check("wrong command: the held slot STAYS on the staging slot",
+                game.currentItem == 8);
+        check("wrong command: heldOnFailure carried",
+                r != null && r.heldOnFailure);
         checkSafety(game, 5, "wrong command");
         checkUntouched(game, "wrong command");
         game.shutdown();
@@ -1287,10 +1419,148 @@ public final class HeadlessTest {
         }
     }
 
+    /**
+     * Drives the REAL RepairBrain packet-mode state machine against the
+     * SimGame inventory: clickSwap applies the vanilla mode-2 swap
+     * (SimGame.swapMode2, transcribed 1:1 from the decompiled source),
+     * setHeld changes the selection, sendChat reaches the fake server.
+     * The chat lines (kind + text) are recorded for the hold assertions.
+     */
+    private static final class PacketDriver implements RepairBrain.Output {
+        final SimGame game;
+        final List<String> chat = new ArrayList<String>();
+        int swaps = 0;
+
+        PacketDriver(SimGame game) {
+            this.game = game;
+        }
+
+        public void clickSwap(int containerSlot, int hotbarIndex) {
+            swaps++;
+            game.swapMode2(containerSlot, hotbarIndex);
+            game.events.add("packet C0E click window=0 slot=" + containerSlot
+                    + " button=" + hotbarIndex + " mode=2");
+        }
+
+        public void setHeld(int hotbarIndex) {
+            game.currentItem = hotbarIndex;
+        }
+
+        public void sendChat(String message) {
+            game.serverReceived.add(message);
+            game.serverHandle(message);
+        }
+
+        public void openInventory() {
+            game.screen = GamePort.SCREEN_INVENTORY;
+        }
+
+        public void closeInventory() {
+            game.screen = GamePort.SCREEN_NONE;
+        }
+
+        public boolean startNativeFlow(int armorIndex, int hotbarE, RepairBrain.Snapshot s) {
+            return false; // packet mode never hands off to the exe
+        }
+
+        public void cancelNativeFlow() {
+        }
+
+        public void chatLine(String kind, String message) {
+            chat.add(kind + ": " + message);
+        }
+
+        public void log(String level, String message) {
+        }
+
+        public void testLine(String kind, String message) {
+            chat.add("test/" + kind + ": " + message);
+        }
+    }
+
+    /** True when the driver recorded a chatLine of `kind` containing `needle`. */
+    private static boolean hasChatLine(PacketDriver out, String kind, String needle) {
+        for (String line : out.chat) {
+            if (line.startsWith(kind + ": ") && line.contains(needle)) return true;
+        }
+        return false;
+    }
+
+    /** A Snapshot view of the SimGame state (server-synced, like McPort). */
+    private static RepairBrain.Snapshot simSnapshot(SimGame game) {
+        RepairBrain.ItemView[] hotbar = new RepairBrain.ItemView[9];
+        for (int i = 0; i < 9; i++) hotbar[i] = game.hotbarView(i);
+        RepairBrain.ItemView[] main = new RepairBrain.ItemView[27];
+        for (int i = 0; i < 27; i++) {
+            SimGame.Stack s = game.slots[9 + i];
+            main[i] = s == null ? new RepairBrain.ItemView(-1, 0, 0, 0) : s.view();
+        }
+        RepairBrain.ItemView[] armor = new RepairBrain.ItemView[4];
+        for (int i = 0; i < 4; i++) armor[3 - i] = game.armorView(i); // 0=helmet..3=boots
+        List<String> replies = new ArrayList<String>();
+        String raw;
+        while ((raw = NativeFlow.REPLY_QUEUE.poll()) != null) {
+            replies.add(raw);
+        }
+        boolean[] keyUsable = new boolean[9];
+        for (int i = 0; i < 9; i++) keyUsable[i] = true;
+        int heal = -1;
+        for (int i = 0; i < 9; i++) {
+            if (game.slots[36 + i] != null && game.slots[36 + i].id == SimGame.POTION) {
+                heal = i;
+                break;
+            }
+        }
+        int kind = game.screenKind();
+        return new RepairBrain.Snapshot(game.playerActive(),
+                kind != GamePort.SCREEN_OTHER && kind != GamePort.SCREEN_CHAT,
+                kind == GamePort.SCREEN_INVENTORY,
+                game.heldSlot(), hotbar, main, armor,
+                replies.toArray(new String[replies.size()]),
+                kind == GamePort.SCREEN_NONE, false, keyUsable, heal);
+    }
+
+    /** Ticks the brain until the flow ends (bounded - failures must end too). */
+    private static void runPacketFlow(RepairBrain brain, SimGame game, PacketDriver out)
+            throws Exception {
+        for (int t = 0; t < 400 && brain.isBusy(); t++) {
+            brain.tick(simSnapshot(game), out);
+            Thread.sleep(10);   // the fake server replies after ~40 ms real time
+        }
+    }
+
     /** Standard settings (humanize OFF for deterministic timing). */
     private static RepairBrain brain(int repairTimeoutTicks) {
         return brainWithSuccessPattern(repairTimeoutTicks,
                 "(?i)(your item in hand has been repaired|has been repaired|repaired your)");
+    }
+
+    /**
+     * A brain with /armorrepair test ARMED (brain.isTestRunning() = true):
+     * beginTest starts the flow machinery (exe handoff recorded by a
+     * RecordingOutput, brain parked in S_NATIVE) so a NativeFlow built on
+     * this brain takes the test-mode paths - the rollback-on-verdict
+     * contract, no hold.
+     */
+    private static RepairBrain brainTest(int repairTimeoutTicks) {
+        RepairBrain b = brain(repairTimeoutTicks);
+        String err = b.beginTest(snapshot(standardHotbar(), true),
+                new RecordingOutput(new ArrayList<int[]>()));
+        check("brainTest: the test flow armed", err == null);
+        return b;
+    }
+
+    /** Packet-mode brain (exeMode OFF) with the reserved slot enabled. */
+    private static RepairBrain brainReservedPacket(int repairTimeoutTicks, int reserveSlot) {
+        return new RepairBrain(new RepairBrain.Settings(
+                true, "/repair hand",
+                "(?i)(your item in hand has been repaired|has been repaired|repaired your)",
+                standardFailurePatterns(),
+                repairTimeoutTicks, 20, 4, 1, 1,
+                false, // humanize OFF - deterministic
+                true,  // guiAssist
+                false, // exeMode OFF - the packet path
+                true, reserveSlot));
     }
 
     /** Standard settings with the v4.3.0 reserveHotbar slot enabled. */

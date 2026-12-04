@@ -158,6 +158,34 @@ Live verification checklist (enable with debug on for the narrative):
    the reserved swap must behave identically (the aim reads the LIVE
    guiLeft/guiTop).
 
+## 4d. "Against The Odds" - hold on a failed repair (v4.3.0): /armorrepair hold
+
+Default ON. When a repair flow works up to the command stage but the
+REPAIR itself does not happen (server refusal, permission denial, the
+macro send never confirmed, or no reply within the timeout), the flow
+does NOT put the damaged piece back on the body. It keeps holding it in
+the staging hotbar slot, prints ONE clean red chat line with the reason
+and the slot, restores the cursor and stops - you repair and re-equip
+manually from that point. Failures BEFORE the command stage (helper
+death, hover/swap problems) still roll back, and /armorrepair test still
+rolls back for its verdict.
+
+Live verification checklist:
+
+1. `/armorrepair hold` - confirms the feature is on (green "enabled").
+2. Trigger a repair while the account lacks the repair permission (or
+   with an intentionally wrong `command` in the config, e.g. `/repairx`
+   - the server answers "unknown command"). Expected: the piece lands in
+   the staging slot, stays HELD there, the armor slot stays EMPTY and the
+   red line names the reason and the slot.
+3. Repair the held piece by hand (your usual command), wear it manually -
+   nothing else of the flow interferes.
+4. `/armorrepair hold off` - a failing repair rolls back onto the body
+   again (the pre-4.3.0 behaviour).
+5. `/armorrepair test` with hold ON and a refusing server: the verdict is
+   FAIL and the piece is rolled back onto the body (a test never leaves
+   the armor off).
+
 ## 5. Evidence to capture
 
 The simulator cannot produce any of this - that is the point.

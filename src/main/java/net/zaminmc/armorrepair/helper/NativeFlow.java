@@ -238,36 +238,49 @@ public final class NativeFlow implements Runnable {
         swapWithArmorSlot(false, hotVk, hotLwjgl);
 
         // ---- phase B: select the piece, send the command (one macro press)
-        if (heldNow() != hotbarE) {
-            link.key(hotVk); // no screen open: vanilla hotbar select + C09
-            final int expect = hotbarE;
-            waitFor("armor held", ACTION_WAIT_MS, new Condition() {
-                public boolean holds() {
-                    return heldNow() == expect;
-                }
-            });
-        }
-        macroRepairCommand();
-
         // ---- phase C: wait for the server to confirm the repair -----------
-        long timeoutMs = Math.max(20, cfg.repairTimeoutTicks) * 50L;
-        long enterAt = System.currentTimeMillis();
-        while (true) {
-            checkCancelled();
-            requirePlayer();
-            pollReplies();
-            if (failReason != null) throw new Abort(failReason);
-            if (repairConfirmed(beforeDamage)) break;
-            try {
-                Thread.sleep(POLL_MS);
-            } catch (InterruptedException e) {
-                throw new Abort("interrupted while waiting for the server reply");
+        // v4.3.0 "Against The Odds": a failure HERE - and only here - holds
+        // the piece instead of rolling back (the player repairs and re-equips
+        // manually). Everything before the command stage still rolls back.
+        commandStageActive = true;
+        try {
+            if (heldNow() != hotbarE) {
+                link.key(hotVk); // no screen open: vanilla hotbar select + C09
+                final int expect = hotbarE;
+                waitFor("armor held", ACTION_WAIT_MS, new Condition() {
+                    public boolean holds() {
+                        return heldNow() == expect;
+                    }
+                });
             }
-            if (System.currentTimeMillis() - enterAt > timeoutMs) {
-                throw new Abort("no server reply within " + cfg.repairTimeoutTicks
-                        + " ticks - no permission? command disabled? lag?");
+            macroRepairCommand();
+
+            long timeoutMs = Math.max(20, cfg.repairTimeoutTicks) * 50L;
+            long enterAt = System.currentTimeMillis();
+            while (true) {
+                checkCancelled();
+                requirePlayer();
+                pollReplies();
+                if (failReason != null) throw new Abort(failReason);
+                if (repairConfirmed(beforeDamage)) break;
+                try {
+                    Thread.sleep(POLL_MS);
+                } catch (InterruptedException e) {
+                    throw new Abort("interrupted while waiting for the server reply");
+                }
+                if (System.currentTimeMillis() - enterAt > timeoutMs) {
+                    throw new Abort("no server reply within " + cfg.repairTimeoutTicks
+                            + " ticks - no permission? command disabled? lag?");
+                }
             }
+        } catch (Abort a) {
+            commandStageActive = false;
+            if (shouldHold(a)) {
+                return heldOnFailure(a);
+            }
+            throw a;
         }
+        commandStageActive = false;
         int afterDamage = currentDamage();
         if (afterDamage < beforeDamage) sawDurabilityDrop = true;
 
@@ -839,6 +852,44 @@ public final class NativeFlow implements Runnable {
         }
     }
 
+    // ------------------------------------------------------- hold on failure
+
+    /** True while the flow is inside the command stage (phase B + C). */
+    private boolean commandStageActive;
+
+    /**
+     * v4.3.0 "Against The Odds" gate: hold ONLY a genuine repair failure
+     * while the piece is staged. Never for test flows (they roll back for
+     * the verdict), never for cancellations, never when the player is gone
+     * (nothing meaningful can be held) - and only while the piece actually
+     * sits in the staging slot.
+     */
+    private boolean shouldHold(Abort a) {
+        if (!cfg.holdOnRepairFailure) return false;
+        if (brain.isTestRunning() || cancelled.get()) return false;
+        String m = a.getMessage();
+        if (m == null) return false;
+        if (m.contains("player inactive") || m.contains("cancelled by the host")
+                || m.contains("interrupted")) {
+            return false;
+        }
+        return armorInStage();
+    }
+
+    /**
+     * The hold exit: the piece STAYS in the staging hotbar slot, the cursor
+     * is restored and the screen closed (cleanupQuietly) - but NO swap-back,
+     * NO held-slot restore, NO potion select. One red chat line follows.
+     */
+    private RepairBrain.NativeResult heldOnFailure(Abort a) {
+        log("warn", "EXE flow: the repair failed at the command stage ("
+                + a.getMessage() + ") - HOLDING the " + pieceName() + " in hotbar "
+                + (hotbarE + 1) + " (no rollback; Against The Odds)");
+        return result(false, permissionDenied, a.getMessage(),
+                "HELD: the " + pieceName() + " stays in hotbar " + (hotbarE + 1)
+                        + " - repair it and re-equip it manually", true);
+    }
+
     // -------------------------------------------------------------- rollback
 
     private RepairBrain.NativeResult rollback(Abort a) {
@@ -1053,8 +1104,14 @@ public final class NativeFlow implements Runnable {
 
     private RepairBrain.NativeResult result(boolean success, boolean permissionPass,
                                             String failReason, String note) {
+        return result(success, permissionPass, failReason, note, false);
+    }
+
+    private RepairBrain.NativeResult result(boolean success, boolean permissionPass,
+                                            String failReason, String note,
+                                            boolean heldOnFailure) {
         return new RepairBrain.NativeResult(success, permissionPass, sawDurabilityDrop,
-                failReason, lastReply, note);
+                failReason, lastReply, note, heldOnFailure);
     }
 
     private static void log(String level, String message) {

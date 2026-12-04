@@ -7,6 +7,27 @@ All notable changes to ArmorRepair are documented here. The format follows
 
 ### Added
 
+- **"Against The Odds" - hold the piece when the REPAIR itself fails**
+  (`/armorrepair hold [on|off]`, config `holdOnRepairFailure`, default
+  ON): when the flow worked up to the command stage but the repair did
+  not happen - the server refused the command, denied the permission,
+  the macro send was never confirmed, or no reply arrived within the
+  timeout - the flow does NOT re-wear the damaged piece anymore. It
+  keeps HOLDING it in the staging hotbar slot (no swap-back, no held
+  restore, no potion select), prints ONE clean red chat line naming the
+  reason and the exact slot ("Repair failed (helmet): ... - the piece is
+  HELD in your hand (hotbar slot 9): repair it and re-equip it
+  manually."), restores the player's cursor and stops; the cooldown runs
+  as usual. Failures BEFORE the command stage (helper death, hover/swap
+  problems, a filled staging slot) still roll back exactly as before,
+  `/armorrepair test` still rolls back for its verdict, and a dead or
+  disconnected player still goes through the catastrophic path. Pinning:
+  the refusal/timeout/unrelated-line/macro-failure scenarios now assert
+  the hold end state, a new test-mode scenario pins the preserved
+  rollback, and two new packet-mode scenarios drive the REAL brain
+  state machine end to end (hold on refusal; the reserved slot through
+  the packet path) - suite grows to 434 checks.
+
 - **reserveHotbar** (`/armorrepair reserve [1-9|off]`, config
   `reserveHotbarSlot`, default off): reserve ONE hotbar slot as the
   dedicated staging slot for the armor piece. With `reserve 9` the flow

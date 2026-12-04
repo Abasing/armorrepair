@@ -68,6 +68,16 @@ public final class ArmorRepairConfig {
      * /armorrepair reserve [1-9|off].
      */
     public static int reserveHotbarSlot = 0;
+    /**
+     * v4.3.0 "Against The Odds": when everything worked but the REPAIR
+     * itself failed (the server refused the command, denied permission or
+     * never replied), the flow does NOT re-wear the damaged piece - it
+     * keeps holding it in the staging hotbar slot, prints ONE clean red
+     * chat line, and stops. The player repairs and re-equips manually from
+     * that point. Default ON (it only changes the failure path; /armorrepair
+     * test still rolls back). Toggle with /armorrepair hold [on|off].
+     */
+    public static boolean holdOnRepairFailure = true;
     /** After a successful repair select the first hotbar splash potion of
      *  healing; fall back to the previously held slot. */
     public static boolean preferHealPotion = true;
@@ -155,6 +165,16 @@ public final class ArmorRepairConfig {
                         + "with a full inventory. Set at runtime with\n"
                         + "/armorrepair reserve [1-9|off]."),
                 0, 9);
+        holdOnRepairFailure = c.getBoolean("holdOnRepairFailure", "general",
+                holdOnRepairFailure,
+                "v4.3.0 'Against The Odds': when the flow worked up to the repair command\n"
+                        + "but the REPAIR itself failed (server refusal, permission denial,\n"
+                        + "no reply within the timeout), the piece is NOT re-worn - the flow\n"
+                        + "keeps HOLDING it in the staging hotbar slot, prints one clean red\n"
+                        + "chat line and stops; you repair and re-equip manually from there.\n"
+                        + "Earlier failures (helper death, hover/swap problems) still roll\n"
+                        + "back exactly as before, and /armorrepair test still rolls back.\n"
+                        + "Toggle at runtime with /armorrepair hold [on|off].");
         preferHealPotion = c.getBoolean("preferHealPotion", "general", preferHealPotion,
                 "After a SUCCESSFUL repair, select the first hotbar slot holding a SPLASH\n"
                         + "potion of healing (only hotbar slots count - potions in the main\n"
@@ -252,6 +272,19 @@ public final class ArmorRepairConfig {
         }
     }
 
+    /**
+     * Runtime toggle for /armorrepair hold [on|off]: the v4.3.0
+     * hold-on-repair-failure behaviour, persisted to the config file.
+     */
+    public static void setHoldOnFailure(boolean on) {
+        holdOnRepairFailure = on;
+        if (cached != null) {
+            cached.get("general", "holdOnRepairFailure", true,
+                    "hold the piece on a failed repair (Against The Odds)").set(on);
+            cached.save();
+        }
+    }
+
     /** True when the external helper exe mode is selected. */
     public static boolean exeMode() {
         return "exe".equalsIgnoreCase(inputMode);
@@ -265,7 +298,7 @@ public final class ArmorRepairConfig {
         return new RepairBrain.Settings(enabled, command, successPattern, failurePatterns,
                 repairTimeoutTicks, cooldownTicks, verifyDelayTicks, stepDelayTicks,
                 settleTicks, humanize, guiAssist, exeMode(), preferHealPotion,
-                reserveHotbarSlot);
+                reserveHotbarSlot, holdOnRepairFailure);
     }
 
     public static String summary() {
@@ -273,6 +306,7 @@ public final class ArmorRepairConfig {
                 + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
                 + "t guiAssist=" + guiAssist + " preferHealPotion=" + preferHealPotion
                 + " reserve=" + (reserveHotbarSlot > 0 ? "hotbar " + reserveHotbarSlot : "off")
+                + " holdOnFailure=" + holdOnRepairFailure
                 + " guardInput=" + guardInput + " doublePress=" + requireDoublePress
                 + " debug=" + debug;
     }
