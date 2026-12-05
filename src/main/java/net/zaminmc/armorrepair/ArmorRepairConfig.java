@@ -103,6 +103,11 @@ public final class ArmorRepairConfig {
      *  only ever active during a flow - normal screens are untouched). */
     public static boolean guardInput = true;
 
+    // ---- v4.4.0: the AimHelper (the aim-assist feature) --------------------
+    /** Whether the aim assist starts enabled (toggle in game with G,
+     *  /aimhelper on|off). */
+    public static boolean aimAssistEnabled = false;
+
     private static File configFile;
     /** The game's config directory (v4.1.0: the helper exe unpacks into
      *  <configDir>/armorrepair/ instead of a temp dir). */
@@ -236,6 +241,9 @@ public final class ArmorRepairConfig {
                         + "can never drop or relocate items mid-flow. The block is only ever\n"
                         + "active while a flow runs; screens you open yourself are untouched.\n"
                         + "The helper's own key presses are exempted.");
+        aimAssistEnabled = c.getBoolean("enabled", "aimhelper", aimAssistEnabled,
+                "v4.4.0: whether the AimHelper (the aim-assist feature) starts enabled.\n"
+                        + "Toggle in game with G or /aimhelper on|off.");
         successPattern = c.getString("successPattern", "detection", successPattern,
                 "Unused since v4.2.2 (kept for compatibility): the hold-only flow sends\n"
                 + "no command, so no server reply is matched.");
@@ -273,6 +281,9 @@ public final class ArmorRepairConfig {
         chatNotifications = c.getBoolean("chatNotifications", "debug", chatNotifications,
                 "Show minimal colored one-liners in the chat: repair success/failure and\n"
                 + "helper problems. Everything else goes to the console.");
+        // v4.4.0: the AimHelper's settings and ignore list live in the same
+        // file, in the "aimhelper" category
+        net.zaminmc.armorrepair.aim.AimHelper.config.load(c);
         if (c.hasChanged()) c.save();
     }
 
@@ -325,6 +336,27 @@ public final class ArmorRepairConfig {
     /** True when the external helper exe mode is selected. */
     public static boolean exeMode() {
         return "exe".equalsIgnoreCase(inputMode);
+    }
+
+    /**
+     * The live Forge Configuration for the AimHelper's saves (null before
+     * init - every caller guards it).
+     */
+    public static Configuration getConfigFile() {
+        return cached;
+    }
+
+    /**
+     * v4.4.0 runtime switch for the aim assist (G key, /aimhelper on|off):
+     * persisted to the config file immediately.
+     */
+    public static void setAimAssistEnabled(boolean on) {
+        aimAssistEnabled = on;
+        if (cached != null) {
+            cached.get("aimhelper", "enabled", false,
+                    "whether the aim assist starts enabled").set(on);
+            cached.save();
+        }
     }
 
     private static int clamp(int v, int min, int max) {

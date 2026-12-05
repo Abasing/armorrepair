@@ -107,6 +107,11 @@ public class ArmorRepair {
             // would; v4.2.2: the player's own manual repair key
             RepairMacro.register();
 
+            // v4.4.0: the AimHelper - the standalone aim-assist feature in
+            // this mod (toggle G, GUI H, /aimhelper add|remove <player> to
+            // never target a player; every setting is persisted)
+            net.zaminmc.armorrepair.aim.AimHelper.register();
+
             // v3.0.0: own the external helper exe for the whole session. It is
             // started in the background (non-blocking) and dies automatically
             // when Minecraft exits (shutdown hook + stdin EOF + pid watch in
