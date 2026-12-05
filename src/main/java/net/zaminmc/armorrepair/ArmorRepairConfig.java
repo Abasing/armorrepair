@@ -78,6 +78,10 @@ public final class ArmorRepairConfig {
     /** v4.3.0: after an automatic flow that ended WITHOUT a confirmed repair,
      *  wait this many ticks before the next automatic one. */
     public static int autoRetryTicks = 600;    // 30 s
+    /** v4.3.0: when the player is calm, hold-and-drop ONE empty glass bottle
+     *  from the hotbar (the leftover of a drunk potion). Water bottles are
+     *  potion items and are never touched. */
+    public static boolean dropEmptyBottles = true;
 
     /** "exe" = external helper drives the game (default, Abaser-style);
      *  "packet" = legacy mod-side clicks. */
@@ -197,6 +201,13 @@ public final class ArmorRepairConfig {
                 "v4.3.0: after an automatic flow that ended WITHOUT a confirmed repair,\n"
                         + "wait this many ticks before the next automatic one (default 600 =\n"
                         + "30 s) - so a fight never turns into a swap/hold/timeout loop."), 0, 12000);
+        dropEmptyBottles = c.getBoolean("dropEmptyBottles", "general", dropEmptyBottles,
+                "v4.3.0: when you are calm (no attacks, item uses or damage for a couple\n"
+                        + "of seconds), the mod holds ONE empty glass bottle from the hotbar\n"
+                        + "and drops it - the leftover of a drunk potion, without you ever\n"
+                        + "opening the inventory. One bottle per drop, your held item is\n"
+                        + "restored right after. Potions are NEVER dropped (a water bottle is\n"
+                        + "a potion item, not a bottle). Set false to keep the bottles.");
         preferHealPotion = c.getBoolean("preferHealPotion", "general", preferHealPotion,
                 "Unused since v4.2.2 (kept for compatibility): the hold-only flow ends\n"
                         + "with the piece HELD in the staging slot and never selects a potion.");
@@ -287,7 +298,7 @@ public final class ArmorRepairConfig {
                 repairTimeoutTicks, cooldownTicks, verifyDelayTicks, stepDelayTicks,
                 settleTicks, humanize, guiAssist, exeMode(), preferHealPotion,
                 Math.max(1, Math.min(9, repairSlot)) - 1, autoWearBack, repairWaitTicks,
-                wearBackOnTimeout, autoRepairBelow, autoRetryTicks);
+                wearBackOnTimeout, autoRepairBelow, autoRetryTicks, dropEmptyBottles);
     }
 
     public static String summary() {
@@ -298,6 +309,6 @@ public final class ArmorRepairConfig {
                 + " repairSlot=" + repairSlot + " autoWearBack=" + autoWearBack
                 + " repairWait=" + repairWaitTicks + "t wearBackOnTimeout=" + wearBackOnTimeout
                 + " autoBelow=" + autoRepairBelow + "% autoRetry=" + autoRetryTicks + "t"
-                + " debug=" + debug;
+                + " dropEmptyBottles=" + dropEmptyBottles + " debug=" + debug;
     }
 }

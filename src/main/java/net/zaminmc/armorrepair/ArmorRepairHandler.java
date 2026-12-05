@@ -22,6 +22,7 @@ import net.minecraftforge.client.event.ClientChatReceivedEvent;
 import net.minecraftforge.client.event.GuiOpenEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
+import net.zaminmc.armorrepair.helper.BottleDropFlow;
 import net.zaminmc.armorrepair.helper.DiagnoseFlow;
 import net.zaminmc.armorrepair.helper.GuardedScreens;
 import net.zaminmc.armorrepair.helper.HelperBridge;
@@ -75,8 +76,18 @@ public class ArmorRepairHandler {
     /** The running /armorrepair diagnose flow (at most one at a time). */
     private final AtomicReference<DiagnoseFlow> activeDiagnose =
             new AtomicReference<DiagnoseFlow>();
+    /** The running exe bottle drop (at most one at a time). */
+    private final AtomicReference<BottleDropFlow> activeDrop =
+            new AtomicReference<BottleDropFlow>();
     /** Finished native result, applied on the next client tick. */
     private volatile RepairBrain.NativeResult pendingNativeResult;
+    /** Finished exe bottle-drop result, applied on the next client tick. */
+    private volatile RepairBrain.NativeResult pendingDropResult;
+
+    /** Client-tick counter for the combat-calm gate (ticksSinceCombat). */
+    private long clientTicks;
+    /** Last tick the player attacked, used an item or took damage. */
+    private long lastCombatTick = Long.MIN_VALUE;
 
     public ArmorRepairHandler() {
         this.brain = new RepairBrain(ArmorRepairConfig.buildSettings());
@@ -178,6 +189,7 @@ public class ArmorRepairHandler {
         if (player == null || mc.theWorld == null) {
             return; // between worlds; the brain keeps its state
         }
+        clientTicks++;
 
         if (lastPlayer != player) {
             if (brain.isBusy()) {
@@ -186,7 +198,9 @@ public class ArmorRepairHandler {
             }
             cancelNativeFlow();
             cancelDiagnoseFlow();
+            cancelDropFlow();
             pendingNativeResult = null;
+            pendingDropResult = null;
             brain.abort();
             lastPlayer = player;
             synchronized (pendingReplies) {
@@ -232,9 +246,18 @@ public class ArmorRepairHandler {
             pendingNativeResult = null;
             activeFlow.set(null);
         }
+        // ... and a finished exe bottle drop
+        RepairBrain.NativeResult dropResult = pendingDropResult;
+        if (dropResult != null) {
+            pendingDropResult = null;
+            activeDrop.set(null);
+        }
 
         RepairBrain.Snapshot snapshot = buildSnapshot(mc, player);
         OutputAdapter adapter = new OutputAdapter(mc, player);
+        if (dropResult != null) {
+            brain.applyNativeDropResult(dropResult, snapshot, adapter);
+        }
         if (nativeResult != null) {
             brain.applyNativeResult(nativeResult, snapshot, adapter);
         }
@@ -339,9 +362,39 @@ public class ArmorRepairHandler {
         }
         int healPotionSlot = scanHealPotionSlot(player);
 
+        // ---- v4.3.0: empty bottle + combat-calm reads ----------------------
+        int bottleSlot = scanBottleSlot(player);
+        // combat = attacking, using an item (potions, eating, blocking) or
+        // taking damage - any of these within the last ticks keeps the
+        // bottle drop off (it swaps the held item and must not fight the
+        // player's spam clicking for the hand)
+        if (mc.gameSettings.keyBindAttack.isKeyDown()
+                || mc.gameSettings.keyBindUseItem.isKeyDown()
+                || player.hurtTime > 0) {
+            lastCombatTick = clientTicks;
+        }
+        int ticksSinceCombat = lastCombatTick == Long.MIN_VALUE
+                ? Integer.MAX_VALUE : (int) (clientTicks - lastCombatTick);
+
         return new RepairBrain.Snapshot(playerActive, canClick, invScreenOpen,
                 player.inventory.currentItem, hotbar, main, armor, replies,
-                screenClear, nativeAvailable, keyUsable, healPotionSlot);
+                screenClear, nativeAvailable, keyUsable, healPotionSlot,
+                bottleSlot, ticksSinceCombat);
+    }
+
+    /** First hotbar slot holding an EMPTY glass bottle (-1 = none). Only the
+     *  bare bottle item counts - a water bottle is a potion item and is
+     *  never dropped by the mod. */
+    private static int scanBottleSlot(EntityPlayerSP player) {
+        try {
+            for (int i = 0; i < 9; i++) {
+                ItemStack s = player.inventory.mainInventory[i];
+                if (s == null) continue;
+                if (s.getItem() == net.minecraft.init.Items.glass_bottle) return i;
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
     }
 
     /** First hotbar slot with a splash potion of healing (-1 = none). */
@@ -392,6 +445,11 @@ public class ArmorRepairHandler {
 
     private void cancelDiagnoseFlow() {
         DiagnoseFlow flow = activeDiagnose.getAndSet(null);
+        if (flow != null) flow.cancel();
+    }
+
+    private void cancelDropFlow() {
+        BottleDropFlow flow = activeDrop.getAndSet(null);
         if (flow != null) flow.cancel();
     }
 
@@ -467,6 +525,40 @@ public class ArmorRepairHandler {
         @Override
         public void cancelNativeFlow() {
             ArmorRepairHandler.this.cancelNativeFlow();
+        }
+
+        @Override
+        public boolean startNativeDrop(int bottleSlot, RepairBrain.ItemView bottleView,
+                                       int originalHeld, RepairBrain.Snapshot snapshotAtStart) {
+            if (!HelperBridge.isWindows()) return false;
+            if (activeDrop.get() != null || activeFlow.get() != null) return false;
+            BottleDropFlow flow = new BottleDropFlow(bottleSlot, bottleView, originalHeld,
+                    new BottleDropFlow.Listener() {
+                        public void onDropFinished(RepairBrain.NativeResult result) {
+                            pendingDropResult = result;
+                        }
+                    });
+            if (!activeDrop.compareAndSet(null, flow)) return false;
+            nativeExecutor.execute(flow);
+            return true;
+        }
+
+        @Override
+        public void cancelNativeDrop() {
+            ArmorRepairHandler.this.cancelDropFlow();
+        }
+
+        @Override
+        public void dropHeldItem() {
+            // EXACTLY the vanilla runTick Q path: EntityPlayerSP.dropOneItem
+            // sends C07PacketPlayerDigging(DROP_ITEM) and spawns the local
+            // EntityItem - the same packet and the same drop a real key press
+            // produces. One item per call (no Ctrl).
+            player.dropOneItem(false);
+            if (ArmorRepairConfig.debug) {
+                ArmorRepair.LOGGER.info("[drop] C07PacketPlayerDigging(DROP_ITEM) - one item "
+                        + "of the held stack dropped");
+            }
         }
 
         @Override

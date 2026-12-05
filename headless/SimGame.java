@@ -146,8 +146,11 @@ final class SimGame implements GamePort {
     }
 
     // helmet id 1, chestplate 2, leggings 3, boots 4 (fake ids; armor slots
-    // 5..8 accept exactly their own type), splash heal potion id 5
-    static final int HELMET = 1, CHEST = 2, LEGS = 3, BOOTS = 4, POTION = 5;
+    // 5..8 accept exactly their own type), splash heal potion id 5,
+    // EMPTY GLASS BOTTLE id 6 (what a drunk potion leaves in the hotbar -
+    // a WATER bottle is a potion item (id 5) with damage 0 and is NEVER a
+    // bottle - the drop op must never touch it)
+    static final int HELMET = 1, CHEST = 2, LEGS = 3, BOOTS = 4, POTION = 5, BOTTLE = 6;
     static final int[] ARMOR_IDS = {HELMET, CHEST, LEGS, BOOTS};
 
     // ---------------------------------------------------------------- state
@@ -165,6 +168,8 @@ final class SimGame implements GamePort {
     int chatKey = 20;
     /** v4.2.0: the repair MACRO keybind (the handler's client-tick drain). */
     int macroKey = 15;
+    /** v4.3.0: the drop keybind (default Q = LWJGL 16, one item per press). */
+    int dropKey = 16;
 
     /** The command the simulated handler sends on a macro press (the
      *  handler reads cfg.command - the same string every test uses). */
@@ -314,6 +319,22 @@ final class SimGame implements GamePort {
                 currentItem = i;
                 events.add("C09 held " + i);
                 if (onHeldChange != null) onHeldChange.run();
+            }
+        }
+        // ---- v4.3.0: the drop key (vanilla runTick: while
+        // keyBindDrop.isPressed() thePlayer.dropOneItem(isCtrlKeyDown()) -
+        // in-game only, one item per press, whole stack with Ctrl)
+        if (keybindTicks[dropKey] > 0) {
+            keybindTicks[dropKey] = 0;
+            Stack held = slots[36 + currentItem];
+            if (held != null) {
+                // vanilla Q: ONE item leaves the held stack (a new Stack object -
+                // Stack.count is final, the sim replaces the stack like the
+                // server's WindowItems sync would)
+                slots[36 + currentItem] = held.count > 1
+                        ? new Stack(held.id, held.count - 1, held.damage, held.maxDamage)
+                        : null;
+                events.add("C07 DROP_ITEM (slot " + (36 + currentItem) + ", one item)");
             }
         }
         // ---- v4.2.0: the handler's macro drain (RepairMacro.consumeAndSend,
@@ -703,6 +724,11 @@ final class SimGame implements GamePort {
     @Override
     public int inventoryKeyLwjgl() {
         return inventoryKey;
+    }
+
+    @Override
+    public int dropKeyVk() {
+        return WinKeys.map(dropKey);
     }
 
     @Override

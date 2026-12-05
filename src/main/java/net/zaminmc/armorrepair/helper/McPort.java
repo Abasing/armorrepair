@@ -274,6 +274,15 @@ public final class McPort implements GamePort {
     }
 
     @Override
+    public int dropKeyVk() {
+        try {
+            return WinKeys.map(Minecraft.getMinecraft().gameSettings.keyBindDrop.getKeyCode());
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    @Override
     public int macroKeyVk() {
         try {
             return WinKeys.map(RepairMacro.MACRO.getKeyCode());

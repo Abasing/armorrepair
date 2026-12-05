@@ -82,6 +82,12 @@ public interface GamePort {
     int inventoryKeyLwjgl();
 
     /**
+     * v4.3.0: Windows VK of the DROP keybind (default Q - the vanilla
+     * "drop one item" key the bottle drop presses). -1 when mouse-bound.
+     */
+    int dropKeyVk();
+
+    /**
      * Windows VK of the repair MACRO keybind (v4.2.0: the one key press
      * that sends the repair command - the flow taps it through the exe and
      * verifies the send through {@link MacroSend}). -1 when mouse-bound.

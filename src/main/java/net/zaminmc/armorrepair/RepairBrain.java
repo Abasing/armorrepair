@@ -134,12 +134,26 @@ public final class RepairBrain {
         public final boolean[] hotbarKeyUsable;
         /** v3.0.0: first hotbar slot with a splash potion of healing, -1 = none. */
         public final int healPotionSlot;
+        /**
+         * v4.3.0: first hotbar slot holding an EMPTY glass bottle (the
+         * leftover of a drunk potion), -1 = none. A WATER bottle is a
+         * potion item, never a bottle - the host computes this so the
+         * pure brain never needs Minecraft item knowledge.
+         */
+        public final int bottleSlot;
+        /**
+         * v4.3.0: ticks since the player last attacked/used an item/was
+         * hurt (Integer.MAX_VALUE when never). The bottle drop only runs
+         * when the player is calm - it swaps the held item and must never
+         * fight the player's spam clicking for the hand.
+         */
+        public final int ticksSinceCombat;
 
         public Snapshot(boolean playerActive, boolean canClick, boolean invScreenOpen,
                         int selectedHotbar,
                         ItemView[] hotbar, ItemView[] main, ItemView[] armor, String[] replies) {
             this(playerActive, canClick, invScreenOpen, selectedHotbar, hotbar, main, armor,
-                    replies, false, false, null, -1);
+                    replies, false, false, null, -1, -1, Integer.MAX_VALUE);
         }
 
         public Snapshot(boolean playerActive, boolean canClick, boolean invScreenOpen,
@@ -147,6 +161,17 @@ public final class RepairBrain {
                         ItemView[] hotbar, ItemView[] main, ItemView[] armor, String[] replies,
                         boolean screenClear, boolean nativeAvailable,
                         boolean[] hotbarKeyUsable, int healPotionSlot) {
+            this(playerActive, canClick, invScreenOpen, selectedHotbar, hotbar, main, armor,
+                    replies, screenClear, nativeAvailable, hotbarKeyUsable, healPotionSlot,
+                    -1, Integer.MAX_VALUE);
+        }
+
+        public Snapshot(boolean playerActive, boolean canClick, boolean invScreenOpen,
+                        int selectedHotbar,
+                        ItemView[] hotbar, ItemView[] main, ItemView[] armor, String[] replies,
+                        boolean screenClear, boolean nativeAvailable,
+                        boolean[] hotbarKeyUsable, int healPotionSlot,
+                        int bottleSlot, int ticksSinceCombat) {
             this.playerActive = playerActive;
             this.canClick = canClick;
             this.invScreenOpen = invScreenOpen;
@@ -159,6 +184,8 @@ public final class RepairBrain {
             this.nativeAvailable = nativeAvailable;
             this.hotbarKeyUsable = hotbarKeyUsable;
             this.healPotionSlot = healPotionSlot;
+            this.bottleSlot = bottleSlot;
+            this.ticksSinceCombat = ticksSinceCombat;
         }
 
         /** View of a container slot in 5..44 (armor, main inventory + hotbar). */
@@ -177,6 +204,13 @@ public final class RepairBrain {
 
         /** Select a hotbar slot as the held item (currentItem + C09 packet). */
         void setHeld(int hotbarIndex);
+
+        /**
+         * v4.3.0: drop ONE item of the held stack - exactly the vanilla Q
+         * press (EntityPlayerSP.dropOneItem(false), the C07 DROP_ITEM packet
+         * + the local EntityItem, the same code a real key press runs).
+         */
+        void dropHeldItem();
 
         /** Send a chat message (the repair command). */
         void sendChat(String message);
@@ -201,8 +235,22 @@ public final class RepairBrain {
         boolean startNativeFlow(int armorIndex, int hotbarE, int fallbackSlot,
                                 ItemView displacedView, Snapshot snapshotAtStart);
 
+        /**
+         * v4.3.0: launch the external-exe BOTTLE DROP on the background
+         * executor: select the bottle slot with a real key press, press the
+         * drop key (one item), select the previous held slot again. The mod
+         * verifies every step through the port - the exe only ever posts
+         * keys. Returns false when the helper could not be started (the
+         * brain falls back to the packet-mode drop).
+         */
+        boolean startNativeDrop(int bottleSlot, ItemView bottleView, int originalHeld,
+                                Snapshot snapshotAtStart);
+
         /** v3.0.0: cancel a running native flow (world/player changed). */
         void cancelNativeFlow();
+
+        /** v4.3.0: cancel a running exe bottle drop (world/player changed). */
+        void cancelNativeDrop();
 
         /**
          * v3.0.0 minimal chat notification (kind "success"/"fail"/"warn").
@@ -305,6 +353,13 @@ public final class RepairBrain {
          * (protects against a swap/hold/timeout loop mid-fight).
          */
         public final int autoRetryTicks;
+        /**
+         * v4.3.0: when the player is calm (no attacks, item uses or damage
+         * for a couple of seconds), hold-and-drop ONE empty glass bottle
+         * from the hotbar - the leftover of a drunk potion. Never touches
+         * potions (a water bottle is a potion item, not a bottle).
+         */
+        public final boolean dropEmptyBottles;
 
         public Settings(boolean enabled, String command, String successPattern,
                         String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
@@ -312,7 +367,7 @@ public final class RepairBrain {
                         boolean humanize, boolean guiAssist, boolean exeMode,
                         boolean preferHealPotion, int repairSlotIndex, boolean autoWearBack,
                         int repairWaitTicks, boolean wearBackOnTimeout,
-                        int autoRepairBelowPct, int autoRetryTicks) {
+                        int autoRepairBelowPct, int autoRetryTicks, boolean dropEmptyBottles) {
             this.enabled = enabled;
             this.command = command;
             this.successPattern = successPattern == null ? "" : successPattern;
@@ -332,6 +387,7 @@ public final class RepairBrain {
             this.wearBackOnTimeout = wearBackOnTimeout;
             this.autoRepairBelowPct = Math.max(0, Math.min(99, autoRepairBelowPct));
             this.autoRetryTicks = Math.max(0, autoRetryTicks);
+            this.dropEmptyBottles = dropEmptyBottles;
         }
     }
 
@@ -342,7 +398,9 @@ public final class RepairBrain {
             S_PAUSED = 4,
             S_NATIVE = 5, // v3.0.0: the external exe runs the flow
             S_WATCH = 6,  // v4.3.0: piece held, watching for the repair
-            S_RELOCATE = 7; // v4.3.0: move the staging slot's occupier away first
+            S_RELOCATE = 7, // v4.3.0: move the staging slot's occupier away first
+            S_BOTTLE = 8,   // v4.3.0: packet-mode bottle drop op
+            S_DROP = 9;     // v4.3.0: exe-mode bottle drop op (waiting for the result)
 
     private final Settings cfg;
     private final Pattern successRegex;
@@ -419,6 +477,18 @@ public final class RepairBrain {
     /** The displaced stack could not be returned to the staging slot. */
     private boolean chatDisplacedLeft;
 
+    // ---- v4.3.0 bottle drop -------------------------------------------------
+    /** The hotbar slot holding the empty bottle being dropped. */
+    private int bottleSlot = -1;
+    /** The verified bottle stack (id/count) at op start. */
+    private ItemView bottleView;
+    /** The held slot to restore after the drop. */
+    private int bottleHeldRestore = -1;
+    /** True once the op changed the held slot (for the abort restore). */
+    private boolean bottleHeldChanged;
+    /** Tick at which the running exe drop started (hard cap guard). */
+    private long dropStartedAt = -1;
+
     // ---- v3.0.0 native (exe) flow ------------------------------------------
     /** Tick at which the running native flow started (hard cap guard). */
     private long nativeStartedAt = -1;
@@ -473,6 +543,8 @@ public final class RepairBrain {
             case S_NATIVE: return "NATIVE(exe flow running)";
             case S_WATCH: return "WATCH(piece held, waiting for the repair)";
             case S_RELOCATE: return "RELOCATE(step " + step + ")";
+            case S_BOTTLE: return "BOTTLE(step " + step + ")";
+            case S_DROP: return "DROP(exe bottle drop running)";
             default: return "?";
         }
     }
@@ -767,6 +839,16 @@ public final class RepairBrain {
             return;
         }
 
+        // ---- v4.3.0: the exe bottle drop runs on its own executor; the
+        // brain only guards (same discipline as the repair flow's NATIVE)
+        if (state == S_DROP) {
+            if (ticks - dropStartedAt > 600) { // 30s: the op has its own timeouts
+                out.cancelNativeDrop();
+                reset("the bottle drop did not finish within 30s - dropped", out);
+            }
+            return;
+        }
+
         // The hold-only flow (v4.2.2) reads no server replies - the command stage that consumed them is gone - so chat lines are ignored here.
 
         if (!s.canClick) {
@@ -790,6 +872,7 @@ public final class RepairBrain {
         flowTicks++;
 
         switch (state) {
+            case S_BOTTLE: stepBottle(s, out); break;
             case S_RELOCATE: stepRelocate(s, out); break;
             case S_MOVE: stepMove(s, out); break;
             case S_VERIFY_MOVE: stepVerifyMove(s, out); break;
@@ -810,6 +893,9 @@ public final class RepairBrain {
         if (!pendingManual) {
             // v4.3.0: the automatic trigger - only in a fully idle brain
             requestAutoRepair(s, out);
+            if (state == S_IDLE) {
+                requestBottleDrop(s, out);
+            }
             return;
         }
         if (isBusy()) return; // a flow started another way - drop the queue
@@ -829,6 +915,127 @@ public final class RepairBrain {
 
     private static String pct(ItemView v) {
         return String.valueOf(Math.max(0, (v.maxDamage - v.damage) * 100 / Math.max(1, v.maxDamage)));
+    }
+
+    // ---------------------------------------------------------- bottle drop
+
+    /** The player must be this calm (ticks without attack/use/damage) before
+     *  the bottle drop may touch the held slot. */
+    public static final int COMBAT_CALM_TICKS = 40; // 2 s
+
+    /**
+     * v4.3.0: hold-and-drop ONE empty glass bottle from the hotbar - the
+     * leftover of a drunk potion. Gated hard: idle brain, cooldown passed,
+     * and the player CALM (no attacks, item uses or damage for
+     * {@link #COMBAT_CALM_TICKS}) - the op swaps the held item and must
+     * never fight spam clicking for the hand. Exe mode presses real keys
+     * through the helper (with a clear screen); the packet path sends the
+     * vanilla C09 + C07 the same way a real key press does. A failed
+     * attempt quiets down for 5 s instead of retrying every tick.
+     */
+    private void requestBottleDrop(Snapshot s, Output out) {
+        if (!cfg.dropEmptyBottles || s.bottleSlot < 0) return;
+        if (ticks < cooldownUntil) return;
+        if (!s.playerActive) return;
+        if (s.ticksSinceCombat < COMBAT_CALM_TICKS) return;
+        // a real drop-key press only acts in-game (vanilla runTick never
+        // polls the drop key while a screen is open) - never drop from a GUI
+        if (!s.screenClear) return;
+        ItemView bottle = s.hotbar[s.bottleSlot];
+        if (bottle == null || !bottle.isPresent()) return;
+        bottleSlot = s.bottleSlot;
+        bottleView = bottle;
+        bottleHeldRestore = s.selectedHotbar;
+        bottleHeldChanged = false;
+        if (cfg.exeMode && s.nativeAvailable) {
+            if (out.startNativeDrop(bottleSlot, bottleView, bottleHeldRestore, s)) {
+                dropStartedAt = ticks;
+                state = S_DROP;
+                out.log("debug", "bottle drop: exe op started (slot " + (bottleSlot + 1)
+                        + ", " + bottle + ")");
+                return;
+            }
+            out.log("warn", "helper exe could not be started - falling back to the "
+                    + "packet-mode bottle drop");
+        }
+        state = S_BOTTLE;
+        step = 0;
+        waitUntil = flowTicks;
+        out.log("debug", "bottle drop: packet op started (slot " + (bottleSlot + 1)
+                + ", " + bottle + ")");
+    }
+
+    /** Packet-mode bottle drop: verified select -> verified drop -> restore. */
+    private void stepBottle(Snapshot s, Output out) {
+        if (flowTicks < waitUntil) return;
+        switch (step) {
+            case 0: // re-verified at action time + select the bottle slot
+                if (s.hotbar[bottleSlot] == null || !s.hotbar[bottleSlot].sameType(bottleView)) {
+                    abortBottle(out, "the bottle is no longer in hotbar slot "
+                            + (bottleSlot + 1));
+                    return;
+                }
+                if (s.selectedHotbar != bottleSlot) {
+                    out.setHeld(bottleSlot);
+                    bottleHeldChanged = true;
+                }
+                step = 1;
+                waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
+                return;
+            case 1: // the held stack must BE the bottle, then one item is dropped
+                if (s.selectedHotbar != bottleSlot
+                        || s.hotbar[bottleSlot] == null
+                        || !s.hotbar[bottleSlot].sameType(bottleView)) {
+                    abortBottle(out, "the held item is not the bottle anymore");
+                    return;
+                }
+                out.log("info", "drop: pressing the drop key once over the empty bottle in "
+                        + "slot " + (bottleSlot + 1) + " [vanilla Q: C07 DROP_ITEM]");
+                out.dropHeldItem();
+                step = 2;
+                waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
+                return;
+            case 2: { // verify the count dropped, then restore the held slot
+                ItemView now = s.hotbar[bottleSlot];
+                int nowCount = now != null && now.isPresent() ? now.count : 0;
+                if (nowCount >= bottleView.count) {
+                    abortBottle(out, "the bottle count did not drop - nothing was lost");
+                    return;
+                }
+                out.log("info", "drop confirmed: the bottle is gone from slot "
+                        + (bottleSlot + 1));
+                if (bottleHeldRestore >= 0 && bottleHeldRestore != bottleSlot
+                        && s.selectedHotbar != bottleHeldRestore) {
+                    out.setHeld(bottleHeldRestore);
+                }
+                finishBottle(out);
+                return;
+            }
+            default:
+                reset("bottle step overflow", out);
+        }
+    }
+
+    private void finishBottle(Output out) {
+        cooldownUntil = ticks + cfg.cooldownTicks;
+        out.chatLine("info", "dropped the empty bottle from hotbar slot " + (bottleSlot + 1));
+        out.log("info", "=== bottle drop DONE (slot " + (bottleSlot + 1) + ") ===");
+        bottleSlot = -1;
+        bottleView = null;
+        state = S_IDLE;
+    }
+
+    /** Quiet abort: no chat line (a missed bottle is harmless), 5 s backoff. */
+    private void abortBottle(Output out, String reason) {
+        out.log("warn", "bottle drop aborted: " + reason);
+        if (bottleHeldChanged && bottleHeldRestore >= 0) {
+            out.log("info", "bottle drop: restoring the held slot to " + bottleHeldRestore);
+            out.setHeld(bottleHeldRestore);
+        }
+        cooldownUntil = ticks + 100;
+        bottleSlot = -1;
+        bottleView = null;
+        state = S_IDLE;
     }
 
     private void startFlow(int armorIndex, int stagingSlot, int fallback,
@@ -1445,6 +1652,33 @@ public final class RepairBrain {
             out.log("info", "=== exe flow DONE: " + r.note + " (flow " + dur + " ticks) ===");
         }
 
+        state = S_IDLE;
+    }
+
+    /**
+     * v4.3.0: apply the outcome of an external-exe bottle drop. Called by
+     * the host on the CLIENT thread (the drop finished on its executor).
+     */
+    public void applyNativeDropResult(NativeResult r, Snapshot s, Output out) {
+        if (state != S_DROP || r == null) {
+            return; // stale result (the op was already cancelled/reset)
+        }
+        if (r.success) {
+            out.chatLine("info", r.note != null ? r.note
+                    : "dropped the empty bottle from hotbar slot " + (bottleSlot + 1));
+            out.log("info", "=== exe bottle drop DONE: " + r.note + " ===");
+        } else {
+            out.log("warn", "=== exe bottle drop FAILED: " + r.failReason + " ===");
+            if (r.note != null && r.note.startsWith("MANUAL")) {
+                out.chatLine("warn", r.note);
+            } else {
+                out.chatLine("warn", "bottle drop failed - the empty bottle stays in slot "
+                        + (bottleSlot + 1));
+            }
+        }
+        cooldownUntil = ticks + cfg.cooldownTicks;
+        bottleSlot = -1;
+        bottleView = null;
         state = S_IDLE;
     }
 

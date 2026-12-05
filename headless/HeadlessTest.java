@@ -91,6 +91,9 @@ public final class HeadlessTest {
         scenarioPacketRepairAndWearBack();
         scenarioPacketTimeout();
         scenarioBrainSlotGating();
+        scenarioPacketBottleDrop();
+        scenarioExeBottleDrop();
+        scenarioBrainBottleGating();
 
         System.out.println();
         for (String f : failureLines) {
@@ -1079,6 +1082,145 @@ public final class HeadlessTest {
                 "busy".equals(r3) && autoStarts.isEmpty());
     }
 
+    /**
+     * THE v4.3.0 BOTTLE DROP, packet mode: an empty glass bottle sits in the
+     * hotbar (the leftover of a drunk potion); when the player is calm the
+     * brain selects that slot, presses the drop key ONCE (the vanilla C07)
+     * and restores the held slot - no inventory screen, no clicks, and the
+     * splash potion in slot 2 is NEVER touched (a water bottle is a potion
+     * item, not a bottle).
+     */
+    private static void scenarioPacketBottleDrop() {
+        PacketSim sim = new PacketSim();
+        sim.hotbar[5] = new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0);
+        sim.bottleSlot = 5;
+        sim.ticksSinceCombat = 1000;   // calm for 50 s
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, false,
+                60, true, 0, 600, true);
+        for (int i = 0; i < 60 && sim.dropped == 0; i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        // let the verify + held-restore steps land before asserting
+        for (int i = 0; i < 20 && brain.isBusy(); i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        check("bottle drop: the brain returned to IDLE", !brain.isBusy());
+        check("bottle drop: exactly ONE drop-key action", sim.dropped == 1);
+        check("bottle drop: the bottle is gone from the hotbar",
+                sim.hotbar[5] != null && sim.hotbar[5].id == -1);
+        check("bottle drop: the sword is the held item again", sim.currentItem == 0);
+        check("bottle drop: the splash potion was NEVER touched",
+                sim.hotbar[1] != null && sim.hotbar[1].id == SimGame.POTION);
+        check("bottle drop: no inventory clicks (a pure Q drop)", sim.swapClicks.isEmpty());
+        check("bottle drop: the info line was printed",
+                sim.chatKinds.contains("info")
+                        && sim.chatMessages.toString().contains("dropped the empty bottle"));
+        check("bottle drop: the brain NEVER called sendChat", sim.sentChats.isEmpty());
+
+        // a second bottle after the cooldown: one per pass
+        sim.hotbar[5] = new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0);
+        sim.bottleSlot = 5;
+        for (int i = 0; i < 120 && sim.dropped == 1; i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        for (int i = 0; i < 20 && brain.isBusy(); i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        check("bottle drop: the next bottle is dropped after the cooldown",
+                sim.dropped == 2 && sim.hotbar[5] != null && sim.hotbar[5].id == -1);
+    }
+
+    /**
+     * THE v4.3.0 EXE BOTTLE DROP, end to end against the simulator: the real
+     * {@link BottleDropFlow} selects the bottle slot with a real key press,
+     * presses Q (the vanilla drop path), verifies the drop and restores the
+     * held slot. No screen is ever opened and no command is ever sent.
+     */
+    private static void scenarioExeBottleDrop() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.slots[41] = new SimGame.Stack(SimGame.BOTTLE, 1, 0, 0);  // hotbar slot 6
+        SimLink link = new SimLink(game);
+        final RepairBrain.NativeResult[] cap = new RepairBrain.NativeResult[1];
+        BottleDropFlow flow = new BottleDropFlow(game, link, 5,
+                new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0), 0,
+                new BottleDropFlow.Listener() {
+                    public void onDropFinished(RepairBrain.NativeResult r) {
+                        cap[0] = r;
+                    }
+                });
+        flow.run();
+        RepairBrain.NativeResult r = cap[0];
+
+        check("exe bottle drop: success", r != null && r.success);
+        check("exe bottle drop: the note names the slot",
+                r != null && r.note != null && r.note.contains("slot 6"));
+        check("exe bottle drop: the bottle is gone from the hotbar", game.slots[41] == null);
+        check("exe bottle drop: the sword is the held item again", game.currentItem == 0);
+        check("exe bottle drop: exactly one C07 drop (the vanilla Q path)",
+                countEvents(game, "C07 DROP_ITEM") == 1);
+        check("exe bottle drop: no screen was ever opened",
+                !hasEvent(game, "C16 OPEN_INVENTORY"));
+        check("exe bottle drop: no command was ever sent",
+                game.serverReceived.isEmpty() && !hasEvent(game, "C01 ChatMessage"));
+        check("exe bottle drop: the potion was never touched",
+                game.slots[37] != null && game.slots[37].id == SimGame.POTION);
+        game.shutdown();
+    }
+
+    /**
+     * The bottle-drop gates: a recent attack/use keeps the op off (it swaps
+     * the held item - it must never fight spam clicking for the hand), no
+     * bottle means no op, and the config switch turns the feature off.
+     */
+    private static void scenarioBrainBottleGating() {
+        // recent combat: the op must not start
+        PacketSim combat = new PacketSim();
+        combat.hotbar[5] = new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0);
+        combat.bottleSlot = 5;
+        combat.ticksSinceCombat = 5;   // attacked 1/4 s ago
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, false,
+                60, true, 0, 600, true);
+        runIdleTicks(brain, combat, 40);
+        check("bottle gating: a recent attack keeps the drop off",
+                combat.dropped == 0 && !brain.isBusy());
+
+        // calm, but the config is off: no op
+        PacketSim quiet = new PacketSim();
+        quiet.hotbar[5] = new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0);
+        quiet.bottleSlot = 5;
+        quiet.ticksSinceCombat = 1000;
+        RepairBrain brainOff = brainFull(160, "(?i)(has been repaired)", 8, false,
+                60, true, 0, 600, false);
+        runIdleTicks(brainOff, quiet, 40);
+        check("bottle gating: dropEmptyBottles=false keeps the bottles",
+                quiet.dropped == 0 && quiet.hotbar[5].id == SimGame.BOTTLE);
+
+        // calm + enabled, but no bottle in the hotbar: no op, no chat noise
+        PacketSim none = new PacketSim();
+        none.bottleSlot = -1;
+        none.ticksSinceCombat = 1000;
+        RepairBrain brain3 = brainFull(160, "(?i)(has been repaired)", 8, false,
+                60, true, 0, 600, true);
+        runIdleTicks(brain3, none, 40);
+        check("bottle gating: no bottle - no op, no chat noise",
+                none.dropped == 0 && none.chatKinds.isEmpty());
+
+        // the repair flow has priority: a busy brain never starts a drop
+        PacketSim busy = new PacketSim();
+        busy.hotbar[5] = new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0);
+        busy.bottleSlot = 5;
+        busy.ticksSinceCombat = 1000;
+        RepairBrain brain4 = brainFull(160, "(?i)(has been repaired)", 8, false,
+                60, true, 0, 600, true);
+        brain4.requestManualRepair(busy.snapshot(), busy, false);
+        check("bottle gating: the brain is busy with the repair flow", brain4.isBusy());
+        runPacketTicks(brain4, busy, 60);   // the hold completes (autoWearBack off)
+        check("bottle gating: the repair hold ran, no drop happened during it",
+                busy.hotbar[8] != null && busy.hotbar[8].id == SimGame.HELMET
+                        && busy.dropped == 0);
+    }
+
     /** Snapshot with a custom helmet damage (for the auto-trigger thresholds). */
     private static RepairBrain.Snapshot snapshotWithHelmetDamage(RepairBrain.ItemView[] hotbar,
                                                                  int damage, int maxDamage) {
@@ -1133,6 +1275,17 @@ public final class HeadlessTest {
         public void cancelNativeFlow() {
         }
 
+        public boolean startNativeDrop(int bottleSlot, RepairBrain.ItemView bottleView,
+                                       int originalHeld, RepairBrain.Snapshot s) {
+            return false;   // no exe drop in the recording world
+        }
+
+        public void cancelNativeDrop() {
+        }
+
+        public void dropHeldItem() {
+        }
+
         public void chatLine(String kind, String message) {
             chats.add(message);
         }
@@ -1172,6 +1325,10 @@ public final class HeadlessTest {
         int currentItem = 0;
         boolean invOpen = false;
         boolean rejectSwap = false;
+        int dropped = 0;
+        /** v4.3.0: the snapshot's empty-bottle slot and combat-calm state. */
+        int bottleSlot = -1;
+        int ticksSinceCombat = Integer.MAX_VALUE;
         final List<int[]> swapClicks = new ArrayList<int[]>();
         final List<String> sentChats = new ArrayList<String>();
         final List<String> chatKinds = new ArrayList<String>();
@@ -1190,13 +1347,33 @@ public final class HeadlessTest {
             for (int i = 0; i < 9; i++) keyUsable[i] = true;
             return new RepairBrain.Snapshot(true, true, invOpen, currentItem,
                     hotbar, main, armor, new String[0],
-                    !invOpen, false, keyUsable, 1);
+                    !invOpen, false, keyUsable, 1, bottleSlot, ticksSinceCombat);
         }
 
         public boolean startNativeFlow(int armorIndex, int hotbarE, int fallbackSlot,
                                        RepairBrain.ItemView displacedView,
                                        RepairBrain.Snapshot s) {
             return false;   // no helper in the packet world
+        }
+
+        public boolean startNativeDrop(int bottleSlot, RepairBrain.ItemView bottleView,
+                                       int originalHeld, RepairBrain.Snapshot s) {
+            return false;   // the exe bottle drop is tested separately
+        }
+
+        public void cancelNativeDrop() {
+        }
+
+        public void dropHeldItem() {
+            dropped++;
+            // the vanilla Q path: one item of the HELD stack
+            RepairBrain.ItemView held = hotbar[currentItem];
+            if (held != null && held.isPresent()) {
+                hotbar[currentItem] = held.count > 1
+                        ? new RepairBrain.ItemView(held.id, held.count - 1, held.damage,
+                            held.maxDamage)
+                        : emptyView();
+            }
         }
 
         public void cancelNativeFlow() {
@@ -1254,6 +1431,17 @@ public final class HeadlessTest {
         }
     }
 
+    /**
+     * Drives ticks while the brain is IDLE too - the automatic triggers
+     * (auto repair, bottle drop) only ever fire from the idle path, so the
+     * busy-only loop would skip them entirely.
+     */
+    private static void runIdleTicks(RepairBrain brain, PacketSim sim, int maxTicks) {
+        for (int i = 0; i < maxTicks; i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+    }
+
     /** Standard settings (humanize OFF for deterministic timing). */
     private static RepairBrain brain(int repairTimeoutTicks) {
         return brainWithSuccessPattern(repairTimeoutTicks,
@@ -1266,13 +1454,22 @@ public final class HeadlessTest {
      * scenarios keep their exact behaviour; the v4.3.0 scenarios opt in.
      */
     private static RepairBrain brainWithSuccessPattern(int repairTimeoutTicks, String pattern) {
-        return brainFull(repairTimeoutTicks, pattern, 8, false, 60, true, 0, 600);
+        return brainFull(repairTimeoutTicks, pattern, 8, false, 60, true, 0, 600, false);
     }
 
     private static RepairBrain brainFull(int repairTimeoutTicks, String pattern,
                                          int repairSlotIndex, boolean autoWearBack,
                                          int repairWaitTicks, boolean wearBackOnTimeout,
                                          int autoRepairBelowPct, int autoRetryTicks) {
+        return brainFull(repairTimeoutTicks, pattern, repairSlotIndex, autoWearBack,
+                repairWaitTicks, wearBackOnTimeout, autoRepairBelowPct, autoRetryTicks, false);
+    }
+
+    private static RepairBrain brainFull(int repairTimeoutTicks, String pattern,
+                                         int repairSlotIndex, boolean autoWearBack,
+                                         int repairWaitTicks, boolean wearBackOnTimeout,
+                                         int autoRepairBelowPct, int autoRetryTicks,
+                                         boolean dropEmptyBottles) {
         return new RepairBrain(new RepairBrain.Settings(
                 true, "/repair hand", pattern,
                 new String[]{
@@ -1286,7 +1483,7 @@ public final class HeadlessTest {
                 false, // humanize OFF - deterministic
                 true, true, true,
                 repairSlotIndex, autoWearBack, repairWaitTicks, wearBackOnTimeout,
-                autoRepairBelowPct, autoRetryTicks));
+                autoRepairBelowPct, autoRetryTicks, dropEmptyBottles));
     }
 
     private static RepairBrain.ItemView emptyView() {
