@@ -58,7 +58,10 @@ public final class ArmorRepairConfig {
     /** v4.3.0: the staging hotbar slot (1-9 as shown in game, default 3).
      *  The flow swaps the piece into THIS slot; when it holds an item, that
      *  item first moves to the last empty hotbar slot (announced in chat)
-     *  and comes back after the re-equip. */
+     *  and comes back after the re-equip. With NO empty hotbar slot the
+     *  piece is swapped directly with the occupier (v4.3.1) - vanilla puts
+     *  the occupier into the first free inventory slot and the outcome line
+     *  names where it went. */
     public static int repairSlot = 3;
     /** v4.3.0: after the hold, watch the piece's durability and re-equip it
      *  automatically when the repair lands. false = the v4.2.2 hold-only
@@ -170,8 +173,9 @@ public final class ArmorRepairConfig {
                         + "default 3). The most damaged piece is swapped into THIS slot and\n"
                         + "held; when it holds an item, that item first moves to the last\n"
                         + "empty hotbar slot (announced in chat, and returned after the\n"
-                        + "re-equip) - items never get relocated by the vanilla 'first free\n"
-                        + "slot' jump."), 1, 9);
+                        + "re-equip). With no empty hotbar slot the piece is swapped directly\n"
+                        + "with the occupier (v4.3.1) - vanilla relocates it to the first free\n"
+                        + "inventory slot and the outcome line names where it went."), 1, 9);
         autoWearBack = c.getBoolean("autoWearBack", "general", autoWearBack,
                 "v4.3.0: after the piece is held, the mod watches its durability; the\n"
                         + "moment your repair (macro key or chat) lands, the piece is swapped\n"

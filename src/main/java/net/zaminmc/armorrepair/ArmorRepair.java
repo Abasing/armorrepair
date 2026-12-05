@@ -12,7 +12,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * ArmorRepair v4.3.0 - client-side armor repair for Forge 1.8.9.
+ * ArmorRepair v4.3.1 - client-side armor repair for Forge 1.8.9.
  *
  * Press the repair keybind (default Y, rebindable) or run /armorrepair
  * repair and exactly ONE flow runs - on the equipped piece with the LOWEST
@@ -20,7 +20,11 @@ import org.apache.logging.log4j.Logger;
  *   1. swap the piece into the configured repair slot (default hotbar
  *      slot 3); when that slot holds an item, the item first moves to the
  *      last empty hotbar slot (announced in chat) and returns after the
- *      re-equip - never the vanilla first-free-slot jump,
+ *      re-equip - and when NO empty hotbar slot exists, the piece is
+ *      swapped DIRECTLY with the occupier through the same number-key swap
+ *      (v4.3.1: no empty-slot requirement - vanilla relocates the occupier
+ *      to the first free inventory slot and the outcome line names where
+ *      it went),
  *   2. select that hotbar slot so the piece is HELD in your hand,
  *   3. WATCH the piece's synced durability: the repair is YOUR macro key
  *      press (default TAB, the exact chat-Enter packet) - the flow itself
@@ -63,7 +67,7 @@ import org.apache.logging.log4j.Logger;
 public class ArmorRepair {
     public static final String MODID = "armorrepair";
     public static final String NAME = "ArmorRepair";
-    public static final String VERSION = "4.3.0";
+    public static final String VERSION = "4.3.1";
 
     public static final Logger LOGGER = LogManager.getLogger(NAME);
 

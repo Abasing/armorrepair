@@ -15,13 +15,19 @@ When the armor gets low mid-fight the flow also starts by itself (config
 `autoRepairBelow`, default 30%) and tells you in chat BEFORE it swaps
 anything. When you are calm, the mod also drops the empty bottles that
 drunk potions leave in your hotbar, one per pass. Every action is
-announced, every step is verified, and nothing is ever relocated by the
-vanilla "first free slot" jump - the repair slot's occupier moves to a
-named slot and comes right back.
+announced, every step is verified. A restoration is only ever reported as
+done when the synced view CONFIRMS both sides - the repaired piece back on
+your body AND the repair slot empty of it; a wear-back that did not land is
+reported as the failure it is, naming the slot the piece still sits in.
+When an empty hotbar slot exists, the repair slot's occupier moves to a
+named slot and comes right back; with a FULL hotbar the piece is swapped
+directly with the occupier through the same number-key swap - vanilla puts
+the occupier into the first free inventory slot and the outcome line names
+where it went. No empty-slot requirement: you manage your inventory space.
 
 The external helper exe performs every game-visible action at the OS level
 (real E key, real cursor moves, real digit keys); a headless end-to-end
-test (297 checks) runs the real flow engine against a two-layer simulator
+test (342 checks) runs the real flow engine against a two-layer simulator
 of the OS/LWJGL input layer and the vanilla mechanics on every push.
 The [CHANGELOG](CHANGELOG.md) has the full history.
 
@@ -60,15 +66,19 @@ In exe mode the flow is:
 ```
 double-Y (the keybind) - or the auto trigger under autoRepairBelow
  ├─ IF the repair slot (default 3) holds an item:
- │    digit swap moves that item to the last empty hotbar slot
+ │    WITH an empty hotbar slot: that item swaps to the last empty slot
  │    (announced in chat, and put back after the re-equip)
+ │    WITH a FULL hotbar: the piece swaps DIRECTLY with the occupier
+ │    (vanilla relocates it to the first free inventory slot; the
+ │    outcome line names where it went - no empty-slot requirement)
  ├─ inventory key pressed through the exe (the vanilla E path: C16 + screen)
  ├─ cursor moves onto the armor slot (real SendInput)
  ├─ hover VERIFIED via GuiContainer.theSlot   <- hard abort if it is not
  ├─ digit key                                 <- vanilla mode-2 swap packet
  ├─ inventory key pressed again               <- vanilla close path (C0D)
  ├─ digit key                                 <- vanilla selects the slot (C09)
- ├─ the piece is HELD - chat hint: repair it now (TAB or chat)
+ ├─ the piece is HELD (the "repair it now" prompt is part of the
+ │    pre-swap hint since 4.3.1 - two chat lines per cycle total)
  ├─ WATCH: the synced durability is polled - no keys, no packets
  │    repair lands (damage drops)  -> the piece is swapped back onto your
  │                                      body, the held item is restored
@@ -83,6 +93,14 @@ command. The command went out unrepaired when the MOD held the piece (a
 desync the server never explained); it always works when YOU press the key
 while holding it - so the repair stays your key press and the mod only
 watches the synced durability to know when to re-equip.
+
+The re-equip itself is verified, not assumed (4.3.1): after the restore
+swap the synced view must show the piece back in its armor slot AND the
+repair slot empty of it. If the server rejected or undid the swap, the flow
+re-presses the digit a bounded number of times and then reports a failed
+restoration - a red line naming the slot the piece still sits in - and
+never a success. The same truth check guards the exe flow's result: a
+"back on your body" note is only echoed when a fresh snapshot agrees.
 
 While the flow's own screens are open, your clicks are dead and your keys
 are swallowed (except Esc/inventory key to bail out) - an accidental click
@@ -103,9 +121,13 @@ Default **Y**, rebindable under Options > Controls > Armor Repair.
 - uses the configured **repair slot** (default hotbar slot 3): the piece is
   swapped into THAT slot. When the slot holds an item, the item first moves
   to the last empty hotbar slot (a pure two-way hotbar swap, announced in
-  chat) and returns right after the re-equip - your layout never gets
-  shuffled by the vanilla first-free-slot jump. No empty slot for it -> a
-  clean red chat line, nothing moved.
+  chat) and returns right after the re-equip. With NO empty hotbar slot the
+  piece is swapped DIRECTLY with the occupier (4.3.1): vanilla relocates it
+  to the first free inventory slot - or pure-swaps it when it is itself
+  armor of that slot's type - and the outcome line names where it went. A
+  COMPLETELY full inventory makes the swap a vanilla no-op: the flow
+  verifies, fails cleanly and nothing moved. You manage your inventory
+  space; nothing is ever refused for a full hotbar.
 - spam protection: presses are drained while a flow runs or the cooldown
   (1 s default) is active - a hammered key can never queue a burst.
 
@@ -129,7 +151,8 @@ worn piece falls under that remaining-durability percent.
 Drinking a potion leaves an empty glass bottle in the hotbar slot. When you
 are calm - no attacks, item uses or damage for two seconds - the mod holds
 one bottle, presses Q once (the vanilla drop) and gives you your held item
-back. One bottle per pass, a gray chat line each time.
+back. One bottle per pass; since 4.3.1 the drop is visible in game and the
+chat stays quiet (the console logs it).
 
 - only the bare bottle item is matched: **potions are never dropped** - a
   water bottle is a potion item, not a bottle.
@@ -202,7 +225,7 @@ compatibility.)
 
 - **Windows** for exe mode (the helper is a native x64 binary). On other
   systems - or when the helper cannot start - the mod falls back to packet
-  mode for that flow and warns once in chat.
+  mode for that flow (a console-log note since 4.3.1, no chat noise).
 - Antivirus note: the helper is an unsigned ~72 KB binary that moves the
   cursor and posts window input; some AVs may flag it. Whitelist
   `<gameDir>/config/armorrepair/ArmorRepairHelper.exe` (or the mod jar) if

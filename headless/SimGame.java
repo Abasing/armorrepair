@@ -49,8 +49,10 @@ import net.zaminmc.armorrepair.RepairBrain;
  *   - Container.slotClick mode 2 (verified line by line): the clicked stack
  *     goes to the hotbar slot; when the displaced hotbar item cannot enter
  *     the clicked slot it is RELOCATED through getFirstEmptyStack (hotbar
- *     scanned FIRST) - the v1.x "sword jump"; a swap with an empty hotbar
- *     slot is a pure two-way exchange.
+ *     scanned FIRST) - the v1.x "sword jump"; a same-type armor piece over
+ *     an armor slot PURE-SWAPS (the slots are InventoryPlayer-backed in
+ *     1.8.9); a swap with an empty hotbar slot is a pure two-way exchange;
+ *     a non-empty digit slot with NO free inventory slot is a clean no-op.
  *   - GuiChat: ESC closes without sending; Enter sends the trimmed field
  *     as C01 when non-empty and closes; typed characters append to the
  *     field.
@@ -532,19 +534,24 @@ final class SimGame implements GamePort {
      * source: the clicked stack is COPIED to the hotbar slot first; the
      * displaced hotbar item goes INTO the clicked slot only when
      * `slot.inventory == inventoryplayer && slot.isItemValid(item)` (the
-     * decompiled `flag`) - and SlotArmor's inventory is the armorInventory
-     * ARRAY, not the InventoryPlayer, so for armor slots (5-8) the shortcut
-     * NEVER applies: ANY non-null hotbar item is relocated through
-     * getFirstEmptyStack (hotbar scanned first) - the "sword jump". A swap
-     * with an empty hotbar slot is a pure two-way exchange.
+     * decompiled `flag`). v4.3.1 CORRECTION: ContainerPlayer builds the four
+     * armor slots as `new Slot(inventoryplayer, ...)` with an isItemValid
+     * override - they ARE InventoryPlayer-backed, so the flag shortcut
+     * applies to them: a same-type armor piece in the digit slot PURE-SWAPS
+     * with the armor slot; any other stack (and anything over the crafting
+     * slots, which are craftMatrix-backed) is RELOCATED through
+     * addItemStackToInventory - getFirstEmptyStack, hotbar scanned first
+     * (the "sword jump"). A swap with an empty hotbar slot is a pure two-way
+     * exchange; with a non-empty digit slot and NO free inventory slot the
+     * click is a clean NO-OP (nothing moves anywhere).
      */
     private void swapMode2(int slotId, int hotbarIdx) {
         Stack hotbar = slots[36 + hotbarIdx];      // itemstack7 = hotbar item
         Stack clicked = slots[slotId];             // itemstack11 = slot content
         // vanilla flag: hotbar == null || (slot.inventory == inventoryplayer
-        // && slot.isItemValid(hotbar)) - armor slots are array-backed, so the
-        // isItemValid shortcut only applies to the player's own non-armor slots
-        boolean slotPlayerOwned = slotId < 5 || slotId > 8;
+        // && slot.isItemValid(hotbar)) - slots 5-44 (armor + main + hotbar)
+        // are InventoryPlayer-backed in window 0; crafting slots 0-4 are not
+        boolean slotPlayerOwned = slotId >= 5;
         boolean hotbarValidForSlot = slotPlayerOwned && isValidForSlot(slotId, hotbar);
         boolean flag = hotbar == null || hotbarValidForSlot;
         int firstEmptyMain = -1;              // mainInventory index, 0-8 = hotbar

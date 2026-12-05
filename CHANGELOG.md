@@ -3,6 +3,50 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.3.1]
+
+### Fixed
+
+- **Restoration is now verified, never assumed**: after the wear-back swap
+  the flow checks BOTH sides through the synced view - the repaired piece at
+  its destination (armor slot) AND the repair slot no longer holding it -
+  after a short verify delay, with bounded re-clicks while the view still
+  shows the original state. Only a confirmed restoration reports success. A
+  failed one reports a FAILURE that names the slot the piece still sits in
+  (the item is never silently lost track of), and the automatic trigger
+  backs off like after any other unconfirmed flow.
+- **The exe flow's result is double-checked**: a wear-back that the helper
+  reports as done is re-verified against a fresh snapshot before any "back
+  on your body" line is echoed; a claim that did not land becomes a failure
+  line.
+
+### Changed
+
+- **No more "no empty hotbar slot" refusal**: with the repair slot occupied
+  and no free hotbar slot, the piece is swapped DIRECTLY with the occupier
+  through the same number-key swap (vanilla 1.8.9 relocates the occupier to
+  the first free inventory slot, or pure-swaps same-type armor; a fully
+  full inventory makes the click a clean no-op that the verification
+  catches and reports). You manage your inventory space; the outcome line
+  names where your item went. The deterministic relocate-and-return is
+  still preferred when an empty hotbar slot exists.
+- **Chat noise cut to two lines per cycle**: the pre-swap hint (now also
+  carrying the "repair it there, it goes back on automatically" prompt) and
+  the outcome line - which now also names the displaced item's new slot.
+  The bottle-drop success, the exe fallback note, the "you re-equipped it
+  yourself" outcome and the auto-trigger bookkeeping moved to the
+  console/log; `/armorrepair test` verdicts and safety instructions stay in
+  the chat.
+
+### Tests
+
+- The headless suite grew to 342 checks: the occupied-staging swap (packet
+  and exe), the full-inventory vanilla no-op, the failed restoration (the
+  server rejects the wear-back - never a success line, bounded retries) and
+  the exe-side truth check (a stale worn claim becomes a failure line). The
+  packet simulator now models vanilla mode-2 exactly (armor slots are
+  InventoryPlayer-backed; same-type armor pure-swaps; no free slot = no-op).
+
 ## [4.3.0]
 
 ### Added

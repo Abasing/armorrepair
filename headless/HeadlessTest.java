@@ -91,6 +91,11 @@ public final class HeadlessTest {
         scenarioPacketRepairAndWearBack();
         scenarioPacketTimeout();
         scenarioBrainSlotGating();
+        scenarioPacketOccupiedSwap();
+        scenarioPacketFullInventoryNoOp();
+        scenarioPacketRestoreFailure();
+        scenarioExeOccupiedSwap();
+        scenarioBrainExeTruthCheck();
         scenarioPacketBottleDrop();
         scenarioExeBottleDrop();
         scenarioBrainBottleGating();
@@ -470,7 +475,8 @@ public final class HeadlessTest {
 
         check("staging occupied: flow failed", r != null && !r.success);
         check("staging occupied: the abort names the filled staging slot",
-                r != null && r.failReason != null && r.failReason.contains("no longer empty"));
+                r != null && r.failReason != null
+                        && r.failReason.contains("no longer the expected staging state"));
         check("staging occupied: NOTHING was pressed",
                 game.digitPressesInInventory.isEmpty());
         check("staging occupied: the foreign pickup was NOT displaced",
@@ -730,13 +736,15 @@ public final class HeadlessTest {
         check("gating: the EMPTY hotbar slot used as staging",
                 !started.isEmpty() && started.get(0)[1] == 8);
 
-        // full hotbar: clean refusal BEFORE anything is clicked
+        // full hotbar: v4.3.1 does NOT refuse - the flow starts with the
+        // direct occupied-swap plan (fallbackSlot = -1)
         started.clear();
         RepairBrain brain2 = brain(160);
         RepairBrain.Snapshot full = snapshot(standardHotbarFull(), true);
         String reason2 = brain2.requestManualRepair(full, new RecordingOutput(started), false);
-        check("gating: full hotbar refused with the clean reason",
-                "no empty hotbar slot".equals(reason2) && started.isEmpty());
+        check("gating: full hotbar starts the direct occupied swap",
+                reason2 == null && started.size() == 1
+                        && started.get(0)[1] == 8 && started.get(0)[2] == -1);
 
         // everything at 100%: nothing to repair
         RepairBrain.ItemView[] perfect = new RepairBrain.ItemView[9];
@@ -1045,12 +1053,18 @@ public final class HeadlessTest {
         check("slot gating: an empty configured slot needs no relocation",
                 !started.isEmpty() && started.get(0)[1] == 8 && started.get(0)[2] == -1);
 
-        // full hotbar: the staging slot is occupied and no fallback exists
+        // full hotbar: the staging slot is occupied and no empty hotbar slot
+        // exists - v4.3.1 NO LONGER REFUSES: the flow swaps the armor
+        // DIRECTLY with the occupied staging slot (fallbackSlot = -1, the
+        // displaced stack view travels along for the locate announcement)
+        started.clear();
         RepairBrain brain3 = brainFull(160, "(?i)(has been repaired)", 2, false, 60, true, 0, 600);
         String reason3 = brain3.requestManualRepair(snapshot(standardHotbarFull(), true),
                 new RecordingOutput(started), false);
-        check("slot gating: occupied staging slot + full hotbar refused cleanly",
-                "no empty hotbar slot".equals(reason3));
+        check("slot gating: occupied staging slot + full hotbar starts the direct swap",
+                reason3 == null && started.size() == 1);
+        check("slot gating: the direct swap targets the staging slot with no fallback",
+                !started.isEmpty() && started.get(0)[1] == 2 && started.get(0)[2] == -1);
 
         // ---- the automatic trigger -------------------------------------
         // helmet at 33% (200/300) with autoRepairBelow=30: NOT triggered
@@ -1083,6 +1097,244 @@ public final class HeadlessTest {
     }
 
     /**
+     * v4.3.1 THE OCCUPIED-STAGING SWAP, packet mode: the configured staging
+     * slot holds a junk stack, the hotbar is FULL (no empty slot anywhere)
+     * and the main inventory has room. The flow swaps the armor DIRECTLY
+     * with the occupier through the same number-key swap - vanilla 1.8.9
+     * relocates the occupier to the first free inventory slot - the repair
+     * lands, the wear-back is verified on BOTH sides (the body holds the
+     * piece AND the repair slot no longer does) and the outcome line says
+     * where the displaced stack went. Two chat lines for the whole cycle.
+     */
+    private static void scenarioPacketOccupiedSwap() {
+        PacketSim sim = new PacketSim();
+        sim.hotbar[8] = new RepairBrain.ItemView(58, 3, 0, 0);   // fill the last empty slot
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 2, true, 100, true, 0, 600);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("occupied swap: flow started (no empty-slot refusal)",
+                reason == null && brain.isBusy());
+        check("occupied swap: the pre-swap hint names the occupier and the free slot",
+                sim.chatMessages.size() == 1 && sim.chatMessages.get(0).contains("item 52")
+                        && sim.chatMessages.get(0).contains("free inventory slot"));
+        runPacketTicks(brain, sim, 60);   // swap + hold + enter WATCH
+        check("occupied swap: the helmet is HELD in the staging slot",
+                sim.hotbar[2] != null && sim.hotbar[2].id == SimGame.HELMET);
+        check("occupied swap: the junk stack was relocated into the main inventory",
+                sim.main[0] != null && sim.main[0].id == 52);
+        check("occupied swap: the armor slot is empty",
+                sim.armor[3] == null || !sim.armor[3].isPresent());
+        // the repair lands (the server's durability sync)
+        sim.hotbar[2] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        runPacketTicks(brain, sim, 200);
+        check("occupied swap: the brain returned to IDLE", !brain.isBusy());
+        check("occupied swap: two armor-slot swap clicks (unequip + restore)",
+                sim.swapClicks.size() == 2 && sim.swapClicks.get(0)[0] == 5
+                        && sim.swapClicks.get(0)[1] == 2
+                        && sim.swapClicks.get(1)[0] == 5 && sim.swapClicks.get(1)[1] == 2);
+        check("occupied swap: the helmet is back on the body REPAIRED",
+                sim.armor[3] != null && sim.armor[3].id == SimGame.HELMET
+                        && sim.armor[3].damage == 0);
+        check("occupied swap: the staging slot is empty (VERIFIED restoration)",
+                sim.hotbar[2] != null && !sim.hotbar[2].isPresent());
+        check("occupied swap: the junk stack STAYS put (the player manages the space)",
+                sim.main[0] != null && sim.main[0].id == 52);
+        check("occupied swap: the sword is the held item again", sim.currentItem == 0);
+        check("occupied swap: exactly TWO chat lines for the whole cycle (hint + outcome)",
+                sim.chatMessages.size() == 2);
+        check("occupied swap: the success line reports the repair AND the junk location",
+                sim.chatKinds.contains("success")
+                        && sim.chatMessages.get(1).contains("repaired")
+                        && sim.chatMessages.get(1).contains("main inventory"));
+        check("occupied swap: the brain NEVER called sendChat", sim.sentChats.isEmpty());
+    }
+
+    /**
+     * v4.3.1 the vanilla NO-OP case, packet mode: the staging slot is
+     * occupied and the ENTIRE inventory (hotbar + main) is full - vanilla
+     * mode-2 cannot displace the occupier, so the swap is a clean no-op.
+     * The flow must fail WITHOUT moving anything anywhere and say so.
+     */
+    private static void scenarioPacketFullInventoryNoOp() {
+        PacketSim sim = new PacketSim();
+        sim.hotbar[8] = new RepairBrain.ItemView(58, 3, 0, 0);      // full hotbar
+        for (int m = 0; m < 27; m++) sim.main[m] = new RepairBrain.ItemView(300 + m, 1, 0, 0);
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 2, false, 60, true, 0, 600);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("full inventory: flow started", reason == null && brain.isBusy());
+        runPacketTicks(brain, sim, 120);
+        check("full inventory: the brain returned to IDLE", !brain.isBusy());
+        // NOTHING moved anywhere - the vanilla no-op is clean
+        check("full inventory: the helmet is still on the body",
+                sim.armor[3] != null && sim.armor[3].id == SimGame.HELMET
+                        && sim.armor[3].damage == 200);
+        check("full inventory: the junk stack is still in the staging slot",
+                sim.hotbar[2] != null && sim.hotbar[2].id == 52);
+        check("full inventory: every other slot untouched",
+                sim.main[0].id == 300 && sim.main[26].id == 326
+                        && sim.hotbar[0].id == 99 && sim.hotbar[8].id == 58);
+        check("full inventory: only ONE swap click was attempted (no blind retries)",
+                sim.swapClicks.size() == 1);
+        check("full inventory: the failure line was printed (never a success)",
+                sim.chatKinds.contains("fail") && !sim.chatKinds.contains("success"));
+        check("full inventory: the brain NEVER called sendChat", sim.sentChats.isEmpty());
+    }
+
+    /**
+     * v4.3.1 THE FAILED RESTORATION, packet mode: the restore swap is
+     * rejected by the server after the repair landed. The flow retries a
+     * BOUNDED number of times, then reports a FAILED restoration - the
+     * piece is still sitting in the repair slot, the outcome line is a
+     * failure that names that slot (NEVER a success), and the item stays
+     * tracked exactly where it is.
+     */
+    private static void scenarioPacketRestoreFailure() {
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 100, true, 0, 600);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("restore failure: flow started", reason == null && brain.isBusy());
+        runPacketTicks(brain, sim, 60);   // swap + hold + enter WATCH
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);   // the repair lands
+        sim.rejectAfter = 1;   // the server rejects every click AFTER the unequip
+        runPacketTicks(brain, sim, 300);
+        check("restore failure: the brain returned to IDLE", !brain.isBusy());
+        check("restore failure: the repaired piece is STILL in the repair slot",
+                sim.hotbar[8] != null && sim.hotbar[8].id == SimGame.HELMET
+                        && sim.hotbar[8].damage == 0);
+        check("restore failure: the armor slot is empty (the piece never landed)",
+                sim.armor[3] == null || !sim.armor[3].isPresent());
+        check("restore failure: bounded swap attempts (1 unequip + 3 restore, no loop)",
+                sim.swapClicks.size() == 4);
+        check("restore failure: the outcome is a FAIL line naming the slot (never success)",
+                sim.chatKinds.contains("fail") && !sim.chatKinds.contains("success")
+                        && sim.chatMessages.toString().contains("restoration FAILED")
+                        && sim.chatMessages.toString().contains("hotbar slot 9"));
+        check("restore failure: the held slot was still handed back",
+                sim.currentItem == 0);
+        check("restore failure: the brain NEVER called sendChat", sim.sentChats.isEmpty());
+    }
+
+    /**
+     * v4.3.1 THE OCCUPIED-STAGING SWAP, exe mode end to end: the hotbar is
+     * FULL (no fallback slot), the staging slot holds junk. The real
+     * {@link NativeFlow} swaps the armor directly with the occupier - the
+     * simulator's faithful mode-2 relocates the junk into the main
+     * inventory - the repair lands, the wear-back is verified on the body
+     * and the result carries worn=true for the brain's own truth check.
+     */
+    private static void scenarioExeOccupiedSwap() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.slots[44] = new SimGame.Stack(58, 3, 0, 0);   // fill the last empty hotbar slot
+        SimLink link = new SimLink(game);
+        game.onHeldChange = () -> {
+            if (game.currentItem == 2 && game.slots[38] != null
+                    && game.slots[38].id == SimGame.HELMET
+                    && game.slots[38].damage == 200) {
+                game.scheduleServerRepair(100);
+            }
+        };
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 2, true, 60, true, 0, 600);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 2, -1,
+                new RepairBrain.ItemView(52, 3, 0, 0), 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("exe occupied swap: success", r != null && r.success);
+        check("exe occupied swap: the note reports the repair and the re-equip",
+                r != null && r.note != null && r.note.contains("repaired")
+                        && r.note.contains("back on your body"));
+        check("exe occupied swap: worn=true (the flow VERIFIED the re-equip)",
+                r != null && r.worn);
+        check("exe occupied swap: the helmet is back in its armor slot REPAIRED",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("exe occupied swap: the staging slot is empty again", game.slots[38] == null);
+        check("exe occupied swap: the junk stack was relocated to the main inventory (slot 18)",
+                game.slots[18] != null && game.slots[18].id == 52);
+        check("exe occupied swap: the sword is the held item again", game.currentItem == 0);
+        check("exe occupied swap: no command was sent", !hasEvent(game, "C01 ChatMessage"));
+        check("exe occupied swap: every digit was pressed over the armor slot",
+                digitPressesAllOver(game, new int[]{5}));
+        check("exe occupied swap: no screen left open",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        game.shutdown();
+    }
+
+    /**
+     * v4.3.1 THE EXE-SIDE TRUTH CHECK: the flow reports worn=true, but the
+     * brain verifies against the FRESH synced snapshot before echoing any
+     * "back on your body" line. A wear-back that did not land (the piece
+     * still in the staging slot) is reported as the failed restoration it
+     * is; a verified one keeps its success line.
+     */
+    private static void scenarioBrainExeTruthCheck() {
+        // (a) the flow CLAIMS a re-equip but the piece is still in staging
+        final List<int[]> started = new ArrayList<int[]>();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true, 0, 600);
+        RecordingOutput out = new RecordingOutput(started);
+        brain.requestManualRepair(snapshot(standardHotbar(), true), out, false);
+        check("exe truth check: the flow is running (exe handoff)", brain.isBusy());
+
+        RepairBrain.ItemView[] hotbarStale = standardHotbar();
+        hotbarStale[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);  // still held
+        RepairBrain.Snapshot stale = snapshotWithArmor(emptyArmorSlot(),
+                hotbarStale, 8);
+        brain.applyNativeResult(new RepairBrain.NativeResult(true, null,
+                "helmet repaired (100% left) - back on your body", false, true),
+                stale, out);
+        check("exe truth check: the stale worn claim becomes a FAILED restoration",
+                out.chats.toString().contains("restoration FAILED")
+                        && out.chats.toString().contains("hotbar slot 9"));
+        check("exe truth check: no success line was printed",
+                !out.chats.toString().contains("- back on your body"));
+
+        // (b) the honest result: the piece IS on the body - the success line
+        final List<int[]> started2 = new ArrayList<int[]>();
+        RepairBrain brain2 = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true, 0, 600);
+        RecordingOutput out2 = new RecordingOutput(started2);
+        brain2.requestManualRepair(snapshot(standardHotbar(), true), out2, false);
+        RepairBrain.Snapshot ok = snapshotWithArmor(repairedArmorSlot(),
+                standardHotbar(), 0);
+        brain2.applyNativeResult(new RepairBrain.NativeResult(true, null,
+                "helmet repaired (100% left) - back on your body", false, true),
+                ok, out2);
+        check("exe truth check: the verified re-equip keeps its success line",
+                out2.chats.toString().contains("back on your body")
+                        && !out2.chats.toString().contains("restoration FAILED"));
+    }
+
+    /** Armor array with an EMPTY helmet slot (boots-first: index 3 = helmet). */
+    private static RepairBrain.ItemView[] emptyArmorSlot() {
+        RepairBrain.ItemView[] armor = new RepairBrain.ItemView[4];
+        armor[3] = emptyView();
+        armor[2] = new RepairBrain.ItemView(SimGame.CHEST, 1, 100, 500);
+        armor[1] = new RepairBrain.ItemView(SimGame.LEGS, 1, 50, 450);
+        armor[0] = new RepairBrain.ItemView(SimGame.BOOTS, 1, 0, 400);
+        return armor;
+    }
+
+    /** Armor array with a REPAIRED helmet slot (boots-first: index 3 = helmet). */
+    private static RepairBrain.ItemView[] repairedArmorSlot() {
+        RepairBrain.ItemView[] armor = emptyArmorSlot();
+        armor[3] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        return armor;
+    }
+
+    /** Snapshot with custom armor arrays and the held slot. */
+    private static RepairBrain.Snapshot snapshotWithArmor(RepairBrain.ItemView[] armor,
+                                                          RepairBrain.ItemView[] hotbar,
+                                                          int held) {
+        RepairBrain.ItemView[] main = new RepairBrain.ItemView[27];
+        for (int i = 0; i < 27; i++) main[i] = emptyView();
+        boolean[] keyUsable = new boolean[9];
+        for (int i = 0; i < 9; i++) keyUsable[i] = true;
+        return new RepairBrain.Snapshot(true, true, false, held, hotbar, main, armor,
+                new String[0], true, true, keyUsable, 1);
+    }
+
+    /**
      * THE v4.3.0 BOTTLE DROP, packet mode: an empty glass bottle sits in the
      * hotbar (the leftover of a drunk potion); when the player is calm the
      * brain selects that slot, presses the drop key ONCE (the vanilla C07)
@@ -1112,9 +1364,10 @@ public final class HeadlessTest {
         check("bottle drop: the splash potion was NEVER touched",
                 sim.hotbar[1] != null && sim.hotbar[1].id == SimGame.POTION);
         check("bottle drop: no inventory clicks (a pure Q drop)", sim.swapClicks.isEmpty());
-        check("bottle drop: the info line was printed",
-                sim.chatKinds.contains("info")
-                        && sim.chatMessages.toString().contains("dropped the empty bottle"));
+        // v4.3.1: the drop itself is visible in game - the success line lives
+        // in the log/console only, the chat stays quiet
+        check("bottle drop: the chat stays quiet (console-only success)",
+                sim.chatKinds.isEmpty());
         check("bottle drop: the brain NEVER called sendChat", sim.sentChats.isEmpty());
 
         // a second bottle after the cooldown: one per pass
@@ -1325,6 +1578,8 @@ public final class HeadlessTest {
         int currentItem = 0;
         boolean invOpen = false;
         boolean rejectSwap = false;
+        /** v4.3.1: reject every click AFTER this many recorded clicks (-1 = never). */
+        int rejectAfter = -1;
         int dropped = 0;
         /** v4.3.0: the snapshot's empty-bottle slot and combat-calm state. */
         int bottleSlot = -1;
@@ -1381,19 +1636,78 @@ public final class HeadlessTest {
 
         public void clickSwap(int containerSlot, int hotbarIndex) {
             swapClicks.add(new int[]{containerSlot, hotbarIndex});
-            if (rejectSwap) return;   // the server drops the click
+            if (rejectSwap || (rejectAfter >= 0 && swapClicks.size() > rejectAfter)) {
+                return;   // the server drops the click
+            }
             if (containerSlot >= 5 && containerSlot <= 8) {
-                RepairBrain.ItemView tmp = armor[8 - containerSlot];
-                armor[8 - containerSlot] = hotbar[hotbarIndex];
-                hotbar[hotbarIndex] = tmp;
+                // v4.3.1 FAITHFUL vanilla mode-2 vs an ARMOR slot: the digit
+                // slot receives the body stack first; the displaced digit
+                // stack goes INTO the armor slot only when it IS the slot's
+                // armor type (ContainerPlayer's armor slots are
+                // InventoryPlayer-backed in 1.8.9), otherwise it is
+                // relocated to the first free inventory slot (hotbar scanned
+                // first); with NO free slot anywhere the click is a clean
+                // no-op - nothing moves anywhere
+                int armorIdx = 8 - containerSlot;
+                int expectedId = armorExpectedId(containerSlot);
+                RepairBrain.ItemView body = armor[armorIdx];
+                RepairBrain.ItemView digit = hotbar[hotbarIndex];
+                boolean digitEmpty = digit == null || !digit.isPresent();
+                boolean digitValid = !digitEmpty && digit.id == expectedId;
+                boolean flag = digitEmpty || digitValid;
+                int free = -1;
+                if (!flag) {
+                    free = firstEmptyInventory();
+                    flag = free >= 0;   // vanilla: flag |= k1 > -1 - a free slot RAISES the flag
+                }
+                if (body.isPresent() && flag) {
+                    hotbar[hotbarIndex] = body;                       // body stack -> digit slot
+                    if (digitValid || digitEmpty) {
+                        armor[armorIdx] = digitEmpty ? emptyView() : digit;   // pure swap
+                    } else if (free >= 0) {
+                        placeAt(free, digit);                         // relocate the displaced
+                        armor[armorIdx] = emptyView();                // body emptied
+                    }
+                } else if (!body.isPresent() && !digitEmpty && digitValid) {
+                    armor[armorIdx] = digit;                          // the re-equip
+                    hotbar[hotbarIndex] = emptyView();
+                }
+                // else: the vanilla no-op - nothing moves
             } else if (containerSlot >= 36 && containerSlot <= 44) {
-                // v4.3.0: hotbar<->hotbar mode-2 swap (the staging slot's
-                // stack relocation) - a pure two-way exchange
+                // hotbar<->hotbar mode-2 swap - a pure two-way exchange (both
+                // sides are InventoryPlayer slots that accept everything)
                 int from = containerSlot - 36;
                 RepairBrain.ItemView tmp = hotbar[from];
                 hotbar[from] = hotbar[hotbarIndex];
                 hotbar[hotbarIndex] = tmp;
             }
+        }
+
+        /** The item id an armor container slot accepts (5 helmet .. 8 boots). */
+        private static int armorExpectedId(int containerSlot) {
+            switch (containerSlot) {
+                case 5: return SimGame.HELMET;
+                case 6: return SimGame.CHEST;
+                case 7: return SimGame.LEGS;
+                default: return SimGame.BOOTS;
+            }
+        }
+
+        /** mainInventory index of the first free slot (0-8 hotbar, 9-35 main), -1 = full. */
+        private int firstEmptyInventory() {
+            for (int i = 0; i < 9; i++) {
+                if (hotbar[i] == null || !hotbar[i].isPresent()) return i;
+            }
+            for (int m = 0; m < 27; m++) {
+                if (main[m] == null || !main[m].isPresent()) return 9 + m;
+            }
+            return -1;
+        }
+
+        /** Writes an ItemView into mainInventory index space (0-8 hotbar, 9-35 main). */
+        private void placeAt(int mainIndex, RepairBrain.ItemView stack) {
+            if (mainIndex < 9) hotbar[mainIndex] = stack;
+            else main[mainIndex - 9] = stack;
         }
 
         public void setHeld(int hotbarIndex) {

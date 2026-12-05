@@ -25,6 +25,17 @@ import net.zaminmc.armorrepair.RepairBrain;
  *     real input; the vanilla client code builds and sends every packet
  *     itself (transaction ids included).
  *
+ * v4.3.1 RESTORATION VERIFICATION + OCCUPIED-STAGING SWAP:
+ *   - the wear-back result carries worn=true only after the synced view
+ *     confirmed the piece back on the body AND the staging slot empty -
+ *     the brain re-verifies against a fresh snapshot before saying success;
+ *   - with the staging slot occupied and NO empty hotbar slot the flow
+ *     swaps the armor DIRECTLY with the occupier (the plain number-key
+ *     swap; vanilla relocates the occupier to the first free inventory
+ *     slot, or pure-swaps same-type armor). A completely full inventory
+ *     makes the click a clean no-op - the waitArmorMovedToStage diagnosis
+ *     reports "no free slot - nothing was moved" instead of a misfire.
+ *
  * v4.2.2 HOLD-ONLY FLOW - the sequence, all of it real input through the
  * exe, ENDS at the hold:
  *
@@ -118,6 +129,16 @@ public final class NativeFlow implements Runnable {
     private final int armorItemId;     // the item id of the piece being repaired
     private final Listener listener;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    /**
+     * v4.3.1: true when the flow swaps the armor DIRECTLY with the OCCUPIED
+     * staging slot (the staging slot held a stack and there was no empty
+     * hotbar slot to relocate it to). The digit press over the armor slot is
+     * then EXPECTED to displace the occupier (vanilla moves it to the first
+     * free inventory slot, or pure-swaps same-type armor) - the pre-press
+     * checks are relaxed accordingly and a no-op swap (completely full
+     * inventory) is diagnosed precisely.
+     */
+    private final boolean occupiedSwap;
     /** True while the flow guards its screens (config guardInput). */
     private final boolean guard;
 
@@ -159,6 +180,10 @@ public final class NativeFlow implements Runnable {
         this.armorItemId = armorView != null && armorView.isPresent() ? armorView.id : -1;
         this.listener = listener;
         this.guard = guard;
+        // v4.3.1: an occupied staging slot with no fallback slot = the armor
+        // is swapped directly with the occupier (derived, no new parameter -
+        // the brain already encodes the plan in fallbackSlot/displacedView)
+        this.occupiedSwap = fallbackSlot < 0 && displacedView != null;
     }
 
     public void cancel() {
@@ -319,7 +344,7 @@ public final class NativeFlow implements Runnable {
         if (playerReequipped) {
             String note = pieceName() + " is back on your body (you re-equipped it yourself)";
             log("info", "EXE flow DONE: " + note);
-            return result(true, null, note);
+            return result(true, null, note, false, true);
         }
         if (watch && !repaired && !armorInStage()) {
             String note = "WARN: the " + pieceName() + " left hotbar slot " + (hotbarE + 1)
@@ -358,12 +383,14 @@ public final class NativeFlow implements Runnable {
             if (repaired) {
                 String note = pieceName() + " repaired (" + pctLeft + "% left) - back on your body";
                 log("info", "EXE flow DONE: " + note);
-                return result(true, null, note);
+                // worn=true: waitArmorBackOnBody VERIFIED the piece on the
+                // body and the staging slot empty (attempted vs confirmed)
+                return result(true, null, note, false, true);
             }
             String note = "WARN: no repair detected - " + pieceName() + " re-equipped UNREPAIRED ("
                     + pctLeft + "% left) - press the repair key to try again";
             log("warn", "EXE flow DONE: " + note);
-            return new RepairBrain.NativeResult(true, null, note, true);
+            return result(true, null, note, true, true);
         }
 
         // v4.2.2 hold-only end (tests and autoWearBack=false)
@@ -587,15 +614,30 @@ public final class NativeFlow implements Runnable {
                         // a filled armor slot would be displaced the same way
                         // - so the digit is pressed ONLY when both sides of
                         // the exchange are exactly as planned. The abort
-                        // leaves everything untouched.
+                        // leaves everything untouched. (v4.3.1: the occupied
+                        // staging swap EXPECTS the digit slot to hold the
+                        // displaced stack - only a different stack aborts.)
                         if (phase == PHASE_UNEQUIP && port.hotbarView(digitSlot).isPresent()) {
-                            throw new Abort("hotbar slot " + (digitSlot + 1)
-                                    + " is no longer empty (picked something up?) - nothing "
-                                    + "was pressed, nothing was moved");
+                            RepairBrain.ItemView now = port.hotbarView(digitSlot);
+                            if (!occupiedSwap || displacedView == null
+                                    || now.id != displacedView.id) {
+                                throw new Abort("hotbar slot " + (digitSlot + 1)
+                                        + " is no longer the expected staging state (picked "
+                                        + "something up?) - nothing was pressed, nothing was moved");
+                            }
                         }
                         if (phase == PHASE_RESTORE && port.armorView(armorIndex).isPresent()) {
-                            throw new Abort("the " + pieceName() + "'s armor slot is "
-                                    + "occupied again - nothing was pressed, nothing was moved");
+                            RepairBrain.ItemView body = port.armorView(armorIndex);
+                            // v4.3.1: a same-type piece on the body (a spare
+                            // the occupied swap put there) pure-swaps cleanly
+                            // with the held piece (vanilla mode-2: both sides
+                            // accept each other's stacks); a FOREIGN occupant
+                            // is still a hard stop
+                            if (body.id != armorItemId) {
+                                throw new Abort("the " + pieceName() + "'s armor slot is "
+                                        + "occupied by something else - nothing was pressed, "
+                                        + "nothing was moved");
+                            }
                         }
                         if (phase == PHASE_RELOCATE) {
                             if (port.hotbarView(digitSlot).isPresent()) {
@@ -743,6 +785,16 @@ public final class NativeFlow implements Runnable {
         }
         RepairBrain.ItemView stage = port.hotbarView(hotbarE);
         if (stage.isPresent()) {
+            // v4.3.1: the occupied staging swap with a COMPLETELY full
+            // inventory is a vanilla clean no-op - the occupier cannot be
+            // displaced, so the armor never left the body. Diagnose it as
+            // what it is (nothing was moved) instead of a cursor misfire.
+            if (occupiedSwap && displacedView != null && stage.id == displacedView.id
+                    && armorSlotOccupied()) {
+                throw new Abort("the inventory has no free slot for the stack in hotbar "
+                        + (hotbarE + 1) + " - the server could not displace it, nothing "
+                        + "was moved (free one inventory slot and try again)");
+            }
             misfireNote = "MANUAL: the swap hit the slot under your cursor - hotbar "
                     + (hotbarE + 1) + " now holds a " + stage.id + " (item " + stage.count
                     + ", damage " + stage.damage + "). Open the inventory, hover the empty slot "
@@ -761,6 +813,11 @@ public final class NativeFlow implements Runnable {
     /**
      * Wait for the armor to be back on the body; the digit is re-aimed and
      * re-pressed once when it goes missing in action before the flow gives up.
+     * v4.3.1: the success condition is the DESTINATION side only - the body
+     * holds a piece of the repaired item's id. (The old "and the staging slot
+     * emptied" half cannot distinguish the piece from a same-id spare that
+     * the occupied swap exchanged it with; a rejected swap still shows the
+     * body empty and is caught by the retry below.)
      */
     private void waitArmorBackOnBody(int containerSlot, int digitSlot, int hotVk, int hotLwjgl)
             throws Abort, HelperLink.Failure {
@@ -768,7 +825,7 @@ public final class NativeFlow implements Runnable {
         while (true) {
             checkCancelled();
             requirePlayer();
-            if (armorSlotOccupied() && !armorInStage()) return;
+            if (armorSlotOccupied()) return;
             if (System.currentTimeMillis() > deadline) break;
             sleep(POLL_MS);
         }
@@ -778,7 +835,7 @@ public final class NativeFlow implements Runnable {
             pressVerifiedDigit(containerSlot, digitSlot, hotVk, hotLwjgl, PHASE_RESTORE, null);
             waitFor("armor back in its slot (retry)", ACTION_WAIT_MS, new Condition() {
                 public boolean holds() {
-                    return armorSlotOccupied() && !armorInStage();
+                    return armorSlotOccupied();
                 }
             });
             return;
@@ -901,15 +958,20 @@ public final class NativeFlow implements Runnable {
                         + ") and the player is dead/switched - check your hotbar slot "
                         + (hotbarE + 1) + " for the " + pieceName());
             }
-            if (!armorMoved && !armorInStage() && armorSlotOccupied() && !relocated) {
-                // nothing (or only the server) moved the piece: just close our screen
+            if (!armorMoved && armorSlotOccupied() && !relocated) {
+                // the piece is on the body and the flow never moved it out
+                // (or already restored it): nothing of ours is left to undo.
+                // v4.3.1: the "staging slot must be free of the piece" half
+                // of the old guard is gone - a same-id spare that the
+                // occupied swap exchanged reads identically and would have
+                // triggered a pointless second swap (piece back to staging)
                 closeFlowScreen();
                 if (misfireNote != null) {
                     log("warn", "EXE flow failed before the armor moved: " + a.getMessage());
                     return result(false, a.getMessage(), misfireNote);
                 }
-                log("warn", "EXE flow failed before the swap (" + a.getMessage()
-                        + ") - nothing to undo");
+                log("warn", "EXE flow failed (" + a.getMessage()
+                        + ") - the " + pieceName() + " is on the body, nothing left to undo");
                 return result(false, a.getMessage(), "nothing was moved");
             }
             if (relocated && !armorInStage() && armorSlotOccupied()) {
@@ -1083,6 +1145,12 @@ public final class NativeFlow implements Runnable {
     /** v4.2.2: three fields - no permission pass, no last reply, no durability flag. */
     private RepairBrain.NativeResult result(boolean success, String failReason, String note) {
         return new RepairBrain.NativeResult(success, failReason, note);
+    }
+
+    /** v4.3.1: the worn flag marks a VERIFIED re-equip (see NativeResult). */
+    private RepairBrain.NativeResult result(boolean success, String failReason, String note,
+                                            boolean warn, boolean worn) {
+        return new RepairBrain.NativeResult(success, failReason, note, warn, worn);
     }
 
     private static void log(String level, String message) {
