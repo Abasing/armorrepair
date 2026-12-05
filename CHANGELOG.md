@@ -3,6 +3,45 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.4.0]
+
+### Added
+
+- **Three repair modes** (`/armorrepair mode`, config `mode`):
+  - **manual** (default) - the repair key stages + holds the most damaged
+    piece; YOU repair it with the macro key and the piece goes back on when
+    the damage drops. No command is ever sent by the flow.
+  - **semi** - the key stages + holds the piece, then the flow sends the
+    repair command TWICE itself (the exact chat-Enter packet; in exe mode
+    as two real macro-key presses) and wears the piece back when the repair
+    lands. When the first send already repaired the piece, the second one
+    is skipped.
+  - **full** - like semi, and the flow also starts itself when armor falls
+    under `autoRepairBelow` percent (full mode only - manual and semi never
+    trigger themselves).
+- **The AimHelper** - the aim-assist feature is now built into the mod (one
+  jar instead of two): toggle key G, settings GUI key H, and a player
+  ignore list - `/aimhelper add|remove <player-name>` - so the assist never
+  targets that player. Every setting, the enabled state and the ignore
+  list are persisted to the config (category `aimhelper`); the GUI's Apply
+  button saves too.
+- **Input QoL guards** (each switchable, `/armorrepair qol`):
+  - the chat opens on the SECOND T press inside a short window - a single
+    accidental press opens nothing (the slash key and command links are
+    untouched);
+  - chests, trapped chests and ender chests open on the SECOND right-click
+    - an accidental right-click never exposes the chest (sneak-clicks and
+    held-button repeats keep their vanilla behaviour);
+  - the cinematic (smooth) camera is forced back off the moment anything
+    turns it on.
+
+### Changed
+
+- The wear-back watch is always part of the flow now (the old
+  `autoWearBack=false` hold-only option is gone - all three modes end with
+  the piece back on your body). `autoRepairBelow` only applies in full
+  mode. `wearBackOnTimeout` and the verified restoration are unchanged.
+
 ## [4.3.1]
 
 ### Fixed

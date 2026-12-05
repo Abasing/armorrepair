@@ -3,38 +3,56 @@
 [![build](https://github.com/Abasing/armorrepair/actions/workflows/build.yml/badge.svg)](https://github.com/Abasing/armorrepair/actions/workflows/build.yml)
 [![release](https://github.com/Abasing/armorrepair/actions/workflows/release.yml/badge.svg)](https://github.com/Abasing/armorrepair/actions/workflows/release.yml)
 
-Client-side armor repair keybind for Forge 1.8.9. Press the repair key
-(default **Y**, twice - see the double-press safety) and the mod moves
-exactly ONE armor piece - the most damaged one you are wearing - into your
-repair slot (default hotbar slot **3**) and puts it in your hand. Repair it
-with the macro key (default **TAB**) and the mod puts it back on your body
-by itself. No repair command is ever sent by the flow - the repair is your
-own key press, exactly like typing it into the chat yourself.
+Client-side armor repair for Forge 1.8.9 with three modes - pick one with
+`/armorrepair mode manual|semi|full`:
 
-When the armor gets low mid-fight the flow also starts by itself (config
-`autoRepairBelow`, default 30%) and tells you in chat BEFORE it swaps
-anything. When you are calm, the mod also drops the empty bottles that
-drunk potions leave in your hotbar, one per pass. Every action is
-announced, every step is verified. A restoration is only ever reported as
-done when the synced view CONFIRMS both sides - the repaired piece back on
-your body AND the repair slot empty of it; a wear-back that did not land is
-reported as the failure it is, naming the slot the piece still sits in.
-When an empty hotbar slot exists, the repair slot's occupier moves to a
-named slot and comes right back; with a FULL hotbar the piece is swapped
-directly with the occupier through the same number-key swap - vanilla puts
-the occupier into the first free inventory slot and the outcome line names
-where it went. No empty-slot requirement: you manage your inventory space.
+- **manual** (default) - press the repair key (default **Y**, twice - see the
+  double-press safety) and the mod moves exactly ONE armor piece - the most
+  damaged one you are wearing - into your repair slot (default hotbar slot
+  **3**) and puts it in your hand. Repair it with the macro key (default
+  **TAB**) and the mod puts it back on your body by itself. No command is
+  ever sent by the flow - the repair is your own key press.
+- **semi** - the key stages and holds the piece, then the flow sends the
+  repair command TWICE itself (the exact chat-Enter packet; the second send
+  catches the race where the first one repairs nothing) and wears the piece
+  back when the damage drops.
+- **full** - like semi, and the flow also starts itself when armor gets low
+  (`autoRepairBelow`, default 30%), with a chat hint BEFORE it swaps anything.
+
+When you are calm, the mod also drops the empty bottles that drunk potions
+leave in your hotbar, one per pass. Every action is announced, every step is
+verified. A restoration is only ever reported as done when the synced view
+CONFIRMS both sides - the repaired piece back on your body AND the repair
+slot empty of it; a wear-back that did not land is reported as the failure
+it is, naming the slot the piece still sits in. When an empty hotbar slot
+exists, the repair slot's occupier moves to a named slot and comes right
+back; with a FULL hotbar the piece is swapped directly with the occupier
+through the same number-key swap - vanilla puts the occupier into the first
+free inventory slot and the outcome line names where it went. No empty-slot
+requirement: you manage your inventory space.
+
+The jar also carries two extras, so one mod does everything:
+
+- **AimHelper** - the standalone aim-assist feature (toggle key **G**, GUI
+  key **H**, `/aimhelper add|remove <player-name>` to never target a player).
+  Every setting and the ignore list are saved to the config.
+- **input QoL** - the chat opens on a double-tap of **T**, chests and ender
+  chests open on a double right-click, and the cinematic camera never turns
+  on by accident. Each guard is switchable.
 
 The external helper exe performs every game-visible action at the OS level
 (real E key, real cursor moves, real digit keys); a headless end-to-end
-test (342 checks) runs the real flow engine against a two-layer simulator
+test (378 checks) runs the real flow engine against a two-layer simulator
 of the OS/LWJGL input layer and the vanilla mechanics on every push.
 The [CHANGELOG](CHANGELOG.md) has the full history.
 
 - [How it works](#how-it-works)
+- [The repair modes](#the-repair-modes)
 - [The repair keybind](#the-repair-keybind)
-- [The automatic repair](#the-automatic-repair)
+- [The repair macro key](#the-repair-macro-key)
 - [The empty-bottle drop](#the-empty-bottle-drop)
+- [The AimHelper](#the-aimhelper)
+- [Input QoL](#input-qol)
 - [Commands](#commands)
 - [Config](#config)
 - [Building](#building)
@@ -77,9 +95,12 @@ double-Y (the keybind) - or the auto trigger under autoRepairBelow
  ├─ digit key                                 <- vanilla mode-2 swap packet
  ├─ inventory key pressed again               <- vanilla close path (C0D)
  ├─ digit key                                 <- vanilla selects the slot (C09)
- ├─ the piece is HELD (the "repair it now" prompt is part of the
- │    pre-swap hint since 4.3.1 - two chat lines per cycle total)
- ├─ WATCH: the synced durability is polled - no keys, no packets
+ ├─ the piece is HELD
+ ├─ manual mode:  nothing is sent - YOU press the macro key (TAB)
+ ├─ semi/full:    the flow sends the repair command TWICE itself
+ │    (exe mode: two real macro-key presses through the helper;
+ │     packet mode: the exact chat-Enter packet, twice)
+ ├─ WATCH: the synced durability is polled - no clicks, no packets
  │    repair lands (damage drops)  -> the piece is swapped back onto your
  │                                      body, the held item is restored
  │    10 s without a repair        -> the piece is re-equipped UNREPAIRED
@@ -88,11 +109,14 @@ double-Y (the keybind) - or the auto trigger under autoRepairBelow
  └─ the repair slot's item returns to its slot, your cursor is restored
 ```
 
-The 4.2.1 lesson still stands: the flow itself never sends the repair
-command. The command went out unrepaired when the MOD held the piece (a
-desync the server never explained); it always works when YOU press the key
-while holding it - so the repair stays your key press and the mod only
-watches the synced durability to know when to re-equip.
+The 4.2.1 lesson, updated for 4.4.0: a command sent in the SAME packet
+batch as the held-item change repaired nothing (the ghost-item desync).
+Manual mode therefore never sends - the repair is your key press, timed by
+you. Semi and full mode send through the macro-key path with a 0.75 s gap
+between the two sends: the first send may land as the ghost no-op, the
+second one - against the settled sync - repairs, and the flow SKIPS it
+when the first already worked. The watch still verifies the repair by the
+durability itself: no drop, no re-equip-with-repair claim.
 
 The re-equip itself is verified, not assumed (4.3.1): after the restore
 swap the synced view must show the piece back in its armor slot AND the
@@ -131,15 +155,31 @@ Default **Y**, rebindable under Options > Controls > Armor Repair.
 - spam protection: presses are drained while a flow runs or the cooldown
   (1 s default) is active - a hammered key can never queue a burst.
 
-## The automatic repair
+## The repair modes
+
+`/armorrepair mode manual|semi|full` (or the `mode` config key):
+
+- **manual** - Y stages + holds; YOU repair (macro key or chat); the piece
+  goes back on when the damage drops. The flow never sends a command.
+- **semi** - Y stages + holds; the flow then sends `command` (default
+  `/repair hand`) TWICE itself and the piece goes back on when the repair
+  lands. If the first send already repaired the piece (the damage drops
+  during the 0.75 s gap), the second send is skipped.
+- **full** - like semi, plus the automatic trigger below.
+
+All three wear the piece back the same verified way; the differences are
+only who triggers the flow and who sends the command.
+
+## The automatic repair (full mode)
 
 Fights are when you cannot watch durability bars, so the flow can start
 itself: `autoRepairBelow` (default **30**) triggers it when the most damaged
-worn piece falls under that remaining-durability percent.
+worn piece falls under that remaining-durability percent. FULL mode only -
+manual and semi never trigger themselves.
 
 - a yellow chat hint names the piece and the slot BEFORE anything is
   swapped ("auto: chestplate (27% left) - swapping it into hotbar slot 3").
-- everything else is the same flow: swap, hold, your TAB repair, automatic
+- everything else is the same flow: swap, hold, the double send, automatic
   re-equip (or the clear "re-equipped UNREPAIRED" warning on timeout).
 - after an automatic run that ended WITHOUT a confirmed repair, the trigger
   backs off for `autoRetryTicks` (default 30 s) so a fight never turns into
@@ -160,16 +200,53 @@ chat stays quiet (the console logs it).
   the drop: if you moved things mid-drop, the op aborts with nothing lost.
 - off when you set `dropEmptyBottles: false`.
 
+## The AimHelper
+
+The standalone aim-assist feature ships inside this mod - one jar, no
+second install. The aim behaviour is the original one, unchanged: toggle
+key **G**, settings GUI key **H**, and while it is enabled the closest
+living target inside the FOV and range (mobs, players or both) is aimed at
+with the configured strength while you attack (or always, with
+`requireClick` off).
+
+- **player ignore list**: `/aimhelper add <player-name>` - the assist will
+  never target that player; `/aimhelper remove <player-name>` takes them
+  off. `/aimhelper list` shows the list, `/aimhelper status` the summary.
+- **persistence**: every setting, the enabled state and the ignore list
+  live in `config/armorrepair.cfg` (category `aimhelper`) and survive
+  restarts. The GUI's Apply button saves too.
+- `/aimhelper on|off` enables or disables it (same as the G key).
+
+## Input QoL
+
+Three small guards around the vanilla input paths, all on by default and
+switchable with `/armorrepair qol chat|chests|cinematic on|off`:
+
+- **double-tap chat** (`doubleTapChat`): the chat opens on the SECOND T
+  press inside a short window - a single accidental press mid-fight opens
+  nothing. The slash key, clickable command links and every other chat
+  source keep working on the first press.
+- **double-click chests** (`doubleTapChests`): chests, trapped chests and
+  ender chests open on the SECOND right-click inside the window - an
+  accidental right-click while PvPing can never expose your chest
+  inventory. Sneak-clicks (placing blocks against a chest) work on the
+  first click, and holding the button never counts.
+- **cinematic camera block** (`blockCinematic`): the cinematic (smooth)
+  camera is forced back off the moment anything turns it on - the
+  smooth-camera key and other mods included. Set it false when you actually
+  want cinematic mode.
+
 ## The repair macro key
 
 Default **TAB**, rebindable under Options > Controls > Armor Repair (the
-same category). A real press - yours, while YOU hold the piece - sends the
-configured command (`command`, default `/repair hand`) IMMEDIATELY, exactly
-like typing it into the chat and pressing Enter:
-same packet (`C01PacketChatMessage`), built by the same vanilla code path
-(Forge's `GuiScreen.sendChatMessage`), with the command in your chat
-up-arrow history. No chat screen is opened, nothing is typed, nothing can
-be mis-typed or duplicated.
+same category). A real press sends the configured command (`command`,
+default `/repair hand`) IMMEDIATELY, exactly like typing it into the chat
+and pressing Enter: same packet (`C01PacketChatMessage`), built by the same
+vanilla code path (Forge's `GuiScreen.sendChatMessage`), with the command
+in your chat up-arrow history. No chat screen is opened, nothing is typed,
+nothing can be mis-typed or duplicated. In manual mode the press is yours
+(while YOU hold the piece); in semi/full mode the flow taps this same key
+itself through the helper exe, twice.
 
 - vanilla gating applies: while ANY screen is open the key is swallowed by
   that screen (Minecraft never ticks keybinds then) - the send can only
@@ -187,6 +264,8 @@ be mis-typed or duplicated.
 | --- | --- |
 | `status` | state, keybind, input mode, helper exe, cooldown, config summary |
 | `repair` | trigger ONE flow now - the same thing the keybind does |
+| `mode` | show or switch the repair mode: `manual` / `semi` / `full` (persisted) |
+| `qol` | show or toggle the input QoL guards: `chat`, `chests`, `cinematic` (persisted) |
 | `debug [on\|off]` | toggle the verbose console narrative (default off, persisted) |
 | `safety [on\|off]` | toggle the double-press requirement (default on, persisted) |
 | `on` / `off` | enable/disable the keybind and `/armorrepair repair` |
@@ -194,6 +273,9 @@ be mis-typed or duplicated.
 | `diagnose` | cursor-only diagnostic: moves the REAL Windows cursor to the helmet slot and reports the whole coordinate chain in the log under `[AR-DIAG]` - NEVER presses a digit, swaps an item or sends a command (nothing can be repaired or moved) |
 | `reload` | re-read `config/armorrepair.cfg` |
 | `restart` | restart the helper exe |
+
+`/aimhelper` (the aim assist): `add` / `remove <player-name>` (ignore
+list), `list`, `on` / `off`, `status`.
 
 ## Config
 
@@ -203,19 +285,26 @@ shown by `/armorrepair status`. Highlights:
 | key | default | meaning |
 | --- | --- | --- |
 | `inputMode` | `exe` | `exe` = external helper (recommended), `packet` = legacy |
-| `command` | `/repair hand` | the command the macro key press sends while the piece is held |
+| `mode` | `manual` | the repair mode: `manual`, `semi` (double send) or `full` (auto trigger + double send) |
+| `command` | `/repair hand` | the command the macro key press sends (semi/full: sent twice by the flow) |
 | `cooldownTicks` | `20` | anti-spam cooldown after every flow |
 | `requireDoublePress` | `true` | the repair key must be pressed twice (safety) |
 | `repairSlot` | `3` | the hotbar slot the repair flow uses (1-9) |
-| `autoWearBack` | `true` | re-equip the piece when your repair lands (false = hold-only) |
 | `repairWaitTicks` | `200` | how long the wear-back watch waits (10 s) |
 | `wearBackOnTimeout` | `true` | re-equip unrepaired on timeout (with a warning) |
-| `autoRepairBelow` | `30` | auto-trigger the flow under this durability percent (0 = off) |
+| `autoRepairBelow` | `30` | auto-trigger the flow under this durability percent (full mode; 0 = off) |
 | `autoRetryTicks` | `600` | backoff after an auto run without a confirmed repair |
 | `dropEmptyBottles` | `true` | hold-and-drop empty potion bottles when you are calm |
 | `guardInput` | `true` | block your clicks/keys on the flow's screens |
+| `doubleTapChat` | `true` | the chat opens on the second T press |
+| `doubleTapChests` | `true` | chests/ender chests open on the second right-click |
+| `blockCinematic` | `true` | the cinematic camera is forced off whenever something turns it on |
 | `debug` | `false` | verbose console narrative (`/armorrepair debug` toggles) |
 | `guiAssist` | `true` | packet-mode only: open the inventory screen around clicks |
+
+The `aimhelper` category holds the aim assist (strength, distance, FOV,
+mob/player targeting, smooth aim, `enabled`, `ignoredPlayers`) - all also
+reachable through the GUI (H) and `/aimhelper`.
 
 (`successPattern` / `failurePatterns` / `repairTimeoutTicks` /
 `preferHealPotion` are unused since v4.2.2 and kept for config
@@ -251,7 +340,7 @@ Rebuild it from `native/ArmorRepairHelper.c` when the protocol changes:
 x86_64-w64-mingw32-clang -O2 -Wall -Wextra -static \
     -o ArmorRepairHelper.exe native/ArmorRepairHelper.c -luser32
 bash native/protocol_test.sh        # protocol regression test (mock build)
-bash headless/run.sh                # headless END-TO-END test (297 checks:
+bash headless/run.sh                # headless END-TO-END test (378 checks:
                                     #   the real flow engine vs the simulator)
 ```
 
