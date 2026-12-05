@@ -99,6 +99,11 @@ public final class HeadlessTest {
         scenarioPacketBottleDrop();
         scenarioExeBottleDrop();
         scenarioBrainBottleGating();
+        scenarioPacketSemiDoubleSend();
+        scenarioPacketSemiFirstSendRepairs();
+        scenarioPacketFullAutoTrigger();
+        scenarioExeSemiAutoSend();
+        scenarioExeSemiDoubleTapTimeout();
 
         System.out.println();
         for (String f : failureLines) {
@@ -1066,9 +1071,10 @@ public final class HeadlessTest {
         check("slot gating: the direct swap targets the staging slot with no fallback",
                 !started.isEmpty() && started.get(0)[1] == 2 && started.get(0)[2] == -1);
 
-        // ---- the automatic trigger -------------------------------------
-        // helmet at 33% (200/300) with autoRepairBelow=30: NOT triggered
-        RepairBrain auto = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true, 30, 600);
+        // ---- the automatic trigger (v4.4.0: FULL mode only) --------------
+        // manual/semi NEVER trigger themselves - even below the threshold
+        RepairBrain auto = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true, 30, 600,
+                false, RepairBrain.MODE_FULL);
         List<int[]> autoStarts = new ArrayList<int[]>();
         RecordingOutput autoOut = new RecordingOutput(autoStarts);
         String r1 = auto.requestAutoRepair(snapshot(standardHotbar(), true), autoOut);
@@ -1474,6 +1480,177 @@ public final class HeadlessTest {
                         && busy.dropped == 0);
     }
 
+    /**
+     * v4.4.0 SEMI mode, packet path: the brain stages + holds the piece and
+     * then sends the repair command TWICE itself (the S_SEND phase), then
+     * watches the durability and wears the piece back when the repair lands.
+     * Every send goes out through the chat-Enter mirror with the piece still
+     * verified in the staging slot.
+     */
+    private static void scenarioPacketSemiDoubleSend() {
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 200, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("semi: flow started", reason == null && brain.isBusy());
+        runPacketTicks(brain, sim, 60);   // swap + hold + both sends + enter WATCH
+        check("semi: the piece is HELD in the staging slot",
+                sim.hotbar[8] != null && sim.hotbar[8].id == SimGame.HELMET
+                        && sim.hotbar[8].damage == 200);
+        check("semi: the repair command was sent EXACTLY TWICE",
+                sim.sentChats.size() == 2
+                        && "/repair hand".equals(sim.sentChats.get(0))
+                        && "/repair hand".equals(sim.sentChats.get(1)));
+        check("semi: the brain is watching after the sends", brain.isBusy());
+        // the repair lands (the server's durability sync after the command)
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        runPacketTicks(brain, sim, 400);
+        check("semi: the brain returned to IDLE", !brain.isBusy());
+        check("semi: no THIRD send happened", sim.sentChats.size() == 2);
+        check("semi: two armor-slot swap clicks (unequip + restore)",
+                sim.swapClicks.size() == 2 && sim.swapClicks.get(1)[0] == 5);
+        check("semi: the helmet is back on the body REPAIRED",
+                sim.armor[3] != null && sim.armor[3].id == SimGame.HELMET
+                        && sim.armor[3].damage == 0);
+        check("semi: the staging slot is empty", sim.hotbar[8].id == -1);
+        check("semi: the success line reports the repair",
+                sim.chatKinds.contains("success")
+                        && sim.chatMessages.toString().contains("repaired"));
+    }
+
+    /**
+     * v4.4.0: the FIRST send already repaired the piece during the gap -
+     * the second send is skipped (never a wasted command), the flow goes
+     * straight to the verified wear-back.
+     */
+    private static void scenarioPacketSemiFirstSendRepairs() {
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 200, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        brain.requestManualRepair(sim.snapshot(), sim, false);
+        // tick until the FIRST send happened, but not past the send gap
+        for (int i = 0; i < 60 && sim.sentChats.isEmpty(); i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        check("semi gap: the first send went out", sim.sentChats.size() == 1);
+        // the server repaired the held piece before the gap ended
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        runPacketTicks(brain, sim, 400);
+        check("semi gap: the second send was SKIPPED", sim.sentChats.size() == 1);
+        check("semi gap: the helmet is back on the body REPAIRED",
+                sim.armor[3] != null && sim.armor[3].id == SimGame.HELMET
+                        && sim.armor[3].damage == 0);
+        check("semi gap: the brain returned to IDLE", !brain.isBusy());
+    }
+
+    /**
+     * v4.4.0 FULL mode, packet path: the durability trigger starts the flow
+     * ITSELF below the threshold, the double send repairs, the verified
+     * wear-back finishes - all without any key press. A manual/semi brain
+     * NEVER triggers itself.
+     */
+    private static void scenarioPacketFullAutoTrigger() {
+        // manual mode: the auto trigger is dead even below the threshold
+        PacketSim manual = new PacketSim();
+        RepairBrain manualBrain = brainFull(160, "(?i)(has been repaired)", 8, true, 200,
+                true, 30, 600, false, RepairBrain.MODE_MANUAL);
+        manual.armor[3] = new RepairBrain.ItemView(SimGame.HELMET, 1, 225, 300);
+        runIdleTicks(manualBrain, manual, 100);
+        check("full auto: manual mode NEVER triggers itself",
+                !manualBrain.isBusy() && manual.sentChats.isEmpty()
+                        && manual.armor[3].damage == 225);
+
+        // full mode: below 30% the flow starts itself and double-sends
+        PacketSim sim = new PacketSim();
+        sim.armor[3] = new RepairBrain.ItemView(SimGame.HELMET, 1, 225, 300);
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 200, true,
+                30, 600, false, RepairBrain.MODE_FULL);
+        runIdleTicks(brain, sim, 40);   // auto start + swap + hold + both sends
+        check("full auto: the flow started by itself (idle -> busy)", brain.isBusy());
+        check("full auto: the pre-swap hint says 'auto:' and names the piece",
+                sim.chatMessages.toString().contains("auto:")
+                        && sim.chatMessages.toString().contains("helmet"));
+        check("full auto: the repair command was sent TWICE", sim.sentChats.size() == 2);
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        runPacketTicks(brain, sim, 400);
+        check("full auto: the brain returned to IDLE", !brain.isBusy());
+        check("full auto: the helmet is back on the body REPAIRED",
+                sim.armor[3] != null && sim.armor[3].id == SimGame.HELMET
+                        && sim.armor[3].damage == 0);
+        check("full auto: no third send", sim.sentChats.size() == 2);
+    }
+
+    /**
+     * v4.4.0 SEMI mode through the REAL exe engine: after the hold the flow
+     * taps the MACRO key itself through the helper. The sim's server
+     * repairs the held piece on the first command, so the flow's gap poll
+     * sees the damage drop and SKIPS the second tap - one C01, one server
+     * repair, the verified wear-back.
+     */
+    private static void scenarioExeSemiAutoSend() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, -1, null, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("exe semi: success", r != null && r.success);
+        check("exe semi: the note reports the repair and the re-equip",
+                r != null && r.note != null && r.note.contains("repaired")
+                        && r.note.contains("back on your body"));
+        check("exe semi: the flow tapped the macro key (one command repaired it)",
+                countEvents(game, "C01 ChatMessage") == 1);
+        check("exe semi: the second tap was skipped",
+                countEvents(game, "MACRO send") == 1);
+        check("exe semi: the server repaired the held helmet once",
+                countEvents(game, "SERVER repaired held (slot 44)") == 1);
+        check("exe semi: the helmet is back in its armor slot REPAIRED",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("exe semi: the staging slot is empty again", game.slots[44] == null);
+        check("exe semi: the sword is the held item again", game.currentItem == 0);
+        check("exe semi: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
+        check("exe semi: no input guard left active", !InputGuard.isActive());
+        game.shutdown();
+    }
+
+    /**
+     * v4.4.0 SEMI mode, silent server: the first command repairs nothing
+     * (the ghost-item race), so the flow taps the macro key a SECOND time
+     * after the gap - the double-tap is the point - and the watch then
+     * times out and wears the piece back UNREPAIRED with the warning.
+     */
+    private static void scenarioExeSemiDoubleTapTimeout() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.serverMode = SimGame.ServerMode.SILENT;   // no repair ever lands
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, -1, null, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("exe semi x2: the flow completed", r != null && r.success);
+        check("exe semi x2: BOTH macro taps went out (the double send)",
+                countEvents(game, "C01 ChatMessage") == 2
+                        && countEvents(game, "MACRO send") == 2);
+        check("exe semi x2: the note carries the UNREPAIRED warning",
+                r != null && r.note != null && r.note.contains("UNREPAIRED"));
+        check("exe semi x2: the helmet is back on the body UNREPAIRED",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("exe semi x2: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
+        game.shutdown();
+    }
+
     /** Snapshot with a custom helmet damage (for the auto-trigger thresholds). */
     private static RepairBrain.Snapshot snapshotWithHelmetDamage(RepairBrain.ItemView[] hotbar,
                                                                  int damage, int maxDamage) {
@@ -1784,6 +1961,16 @@ public final class HeadlessTest {
                                          int repairWaitTicks, boolean wearBackOnTimeout,
                                          int autoRepairBelowPct, int autoRetryTicks,
                                          boolean dropEmptyBottles) {
+        return brainFull(repairTimeoutTicks, pattern, repairSlotIndex, autoWearBack,
+                repairWaitTicks, wearBackOnTimeout, autoRepairBelowPct, autoRetryTicks,
+                dropEmptyBottles, RepairBrain.MODE_MANUAL);
+    }
+
+    private static RepairBrain brainFull(int repairTimeoutTicks, String pattern,
+                                         int repairSlotIndex, boolean autoWearBack,
+                                         int repairWaitTicks, boolean wearBackOnTimeout,
+                                         int autoRepairBelowPct, int autoRetryTicks,
+                                         boolean dropEmptyBottles, int mode) {
         return new RepairBrain(new RepairBrain.Settings(
                 true, "/repair hand", pattern,
                 new String[]{
@@ -1797,7 +1984,7 @@ public final class HeadlessTest {
                 false, // humanize OFF - deterministic
                 true, true, true,
                 repairSlotIndex, autoWearBack, repairWaitTicks, wearBackOnTimeout,
-                autoRepairBelowPct, autoRetryTicks, dropEmptyBottles));
+                autoRepairBelowPct, autoRetryTicks, dropEmptyBottles, mode, 15));
     }
 
     private static RepairBrain.ItemView emptyView() {

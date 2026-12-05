@@ -12,42 +12,54 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * ArmorRepair v4.3.1 - client-side armor repair for Forge 1.8.9.
+ * ArmorRepair v4.4.0 - client-side armor repair for Forge 1.8.9.
  *
- * Press the repair keybind (default Y, rebindable) or run /armorrepair
- * repair and exactly ONE flow runs - on the equipped piece with the LOWEST
- * remaining durability (pieces at 100% are never touched):
- *   1. swap the piece into the configured repair slot (default hotbar
- *      slot 3); when that slot holds an item, the item first moves to the
- *      last empty hotbar slot (announced in chat) and returns after the
- *      re-equip - and when NO empty hotbar slot exists, the piece is
- *      swapped DIRECTLY with the occupier through the same number-key swap
- *      (v4.3.1: no empty-slot requirement - vanilla relocates the occupier
- *      to the first free inventory slot and the outcome line names where
- *      it went),
- *   2. select that hotbar slot so the piece is HELD in your hand,
- *   3. WATCH the piece's synced durability: the repair is YOUR macro key
- *      press (default TAB, the exact chat-Enter packet) - the flow itself
- *      never sends a command (the 4.2.1 ghost-item failure: the mod-sent
- *      command never repaired the mod-held piece). The moment the damage
- *      drops, the piece is swapped back onto your body and the held item
- *      is restored. When the watch times out the piece is re-equipped
- *      UNREPAIRED with a clear warning (wearBackOnTimeout) - you never
- *      fight without armor because a repair did not happen.
- * With autoRepairBelow (default 30%) the flow also starts itself when the
- * most damaged worn piece falls under that percent, with a chat hint
- * BEFORE anything is swapped, and backs off after a run without a confirmed
- * repair. When you are calm, the mod drops the empty bottles drunk potions
- * leave in the hotbar - potions are never touched.
+ * THREE REPAIR MODES (config "mode", /armorrepair mode manual|semi|full),
+ * all on the equipped piece with the LOWEST remaining durability (pieces at
+ * 100% are never touched):
+ *   manual (default) - the repair keybind (default Y, rebindable) or
+ *       /armorrepair repair swaps the piece into the configured repair slot
+ *       (default hotbar slot 3) and holds it; YOU press the macro key
+ *       (default TAB) to repair it and the moment the damage drops the
+ *       piece is swapped back onto your body and the held item is restored.
+ *       The flow never sends a command.
+ *   semi - the keybind stages and holds the piece, then the flow sends the
+ *       configured repair command TWICE itself (the exact chat-Enter packet;
+ *       the second send catches the ghost-item race where the first repairs
+ *       nothing) and wears the piece back when the damage drops.
+ *   full - like semi, and the flow also starts ITSELF when the most damaged
+ *       worn piece falls under autoRepairBelow (default 30%), with a chat
+ *       hint BEFORE anything is swapped, backing off after a run without a
+ *       confirmed repair.
+ * The staging swap: when the repair slot holds an item, that item first
+ * moves to the last empty hotbar slot (announced in chat) and returns after
+ * the re-equip - and when NO empty hotbar slot exists, the piece is swapped
+ * DIRECTLY with the occupier through the same number-key swap (v4.3.1: no
+ * empty-slot requirement - vanilla relocates the occupier to the first free
+ * inventory slot and the outcome line names where it went). The wear-back
+ * is only a success when the synced view confirms BOTH sides - the piece on
+ * the body AND the repair slot empty (v4.3.1); a wear-back that did not
+ * land is reported as the failure it is, never a success line, and the
+ * piece stays tracked wherever it sits. When the watch times out the piece
+ * is re-equipped UNREPAIRED with a clear warning (wearBackOnTimeout) - you
+ * never fight without armor because a repair did not happen.
+ * When you are calm, the mod drops the empty bottles drunk potions leave in
+ * the hotbar - potions are never touched.
  * Spam protection: the keybind drains queued presses, a short cooldown runs
  * after every flow, and the double-press safety (v4.1.0) is on by default.
  *
  * v4.2.0 MACRO KEY: the repair command itself goes out on ONE real key
  * press of the repair-macro keybind (default TAB, rebindable) - a press
- * (the player's own) sends the configured command through the exact
- * chat-Enter code path (Forge's GuiScreen.sendChatMessage mirror,
- * C01PacketChatMessage). No chat screen is opened, nothing is typed.
+ * (the player's own, in manual mode) sends the configured command through
+ * the exact chat-Enter code path (Forge's GuiScreen.sendChatMessage mirror,
+ * C01PacketChatMessage). No chat screen is opened, nothing is typed. In
+ * semi/full mode the flow taps this same key itself through the helper exe
+ * (or mirrors the send in packet mode).
  *
+ * v4.4.0 also ships the AIM HELPER (the standalone aim-assist feature,
+ * /aimhelper, toggle key G, GUI key H) and the input QoL guards
+ * (double-tap T to open chat, double-right-click to open chests, the
+ * cinematic camera stays off).
  * v3.0.0 INPUT ARCHITECTURE (Abaser-style, at the server owner's request):
  * by default (inputMode=exe) the swaps and the cursor are performed by the
  * mod's small external helper exe (assets/armorrepair/native/
@@ -67,7 +79,7 @@ import org.apache.logging.log4j.Logger;
 public class ArmorRepair {
     public static final String MODID = "armorrepair";
     public static final String NAME = "ArmorRepair";
-    public static final String VERSION = "4.3.1";
+    public static final String VERSION = "4.4.0";
 
     public static final Logger LOGGER = LogManager.getLogger(NAME);
 

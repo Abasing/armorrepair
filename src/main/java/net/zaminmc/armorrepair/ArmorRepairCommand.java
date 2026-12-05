@@ -21,6 +21,12 @@ import net.zaminmc.armorrepair.helper.HelperBridge;
  *   status  (default) show state, keybind, input mode, helper exe, config
  *   repair  v4.0.0: trigger ONE repair flow now - the same thing the keybind
  *           does (the most damaged piece, 100% pieces are never touched)
+ *   mode    v4.4.0: show or switch the repair mode - "manual" (Y stages +
+ *           holds; YOU repair with the macro key, the mod wears the piece
+ *           back), "semi" (Y stages + holds + the mod sends the repair
+ *           command twice itself, then wears the piece back), "full" (like
+ *           semi, plus the flow starts itself under autoRepairBelow%).
+ *           Persisted to the config.
  *   debug   v4.0.0: toggle the verbose console logging (debug + debugChat),
  *           persisted to the config; "debug on" / "debug off" set it
  *           explicitly. Default is off - the console stays clean.
@@ -64,7 +70,7 @@ public class ArmorRepairCommand extends CommandBase {
 
     @Override
     public String getCommandUsage(ICommandSender sender) {
-        return "/armorrepair [status|repair|debug|safety|diagnose|on|off|test|reload|restart]";
+        return "/armorrepair [status|repair|mode|debug|safety|diagnose|on|off|test|reload|restart]";
     }
 
     @Override
@@ -138,6 +144,32 @@ public class ArmorRepairCommand extends CommandBase {
                         + String.format("%.1f", brain.getCooldownRemaining() / 20.0) + "s.");
             }
             // every other reason already showed its clean chat line
+        } else if ("mode".equals(sub)) {
+            if (args.length > 1) {
+                String name = args[1].toLowerCase();
+                if (!ArmorRepairConfig.setMode(name)) {
+                    throw new WrongUsageException("/armorrepair mode [manual|semi|full]");
+                }
+                mod.getHandler().reloadConfig(); // re-reads the persisted mode
+                String what;
+                if ("manual".equals(name)) {
+                    what = "the key stages and holds the piece, YOU repair it (macro key"
+                            + " or chat) and it goes back on automatically";
+                } else if ("semi".equals(name)) {
+                    what = "the key stages and holds the piece, the mod sends the repair"
+                            + " command twice itself and the piece goes back on automatically";
+                } else {
+                    what = "like semi, and the flow also starts itself when armor falls"
+                            + " under " + ArmorRepairConfig.autoRepairBelow + "%";
+                }
+                say(sender, "Repair mode " + EnumChatFormatting.GREEN + name
+                        + EnumChatFormatting.WHITE + ": " + what);
+            } else {
+                String m = ArmorRepairConfig.mode.toLowerCase();
+                say(sender, "Repair mode: " + EnumChatFormatting.GREEN + m
+                        + EnumChatFormatting.WHITE + " - switch with /armorrepair mode"
+                        + " manual|semi|full");
+            }
         } else if ("debug".equals(sub)) {
             boolean on;
             if (args.length > 1) {
@@ -233,13 +265,20 @@ public class ArmorRepairCommand extends CommandBase {
                                                 BlockPos pos) {
         if (args.length == 1) {
             List<String> out = new ArrayList<String>();
-            for (String s : new String[]{"status", "repair", "debug", "safety", "diagnose",
+            for (String s : new String[]{"status", "repair", "mode", "debug", "safety", "diagnose",
                     "on", "off", "test", "reload", "restart"}) {
                 if (s.startsWith(args[0].toLowerCase())) out.add(s);
             }
             return out;
         }
         String head = args[0].toLowerCase();
+        if (args.length == 2 && "mode".equals(head)) {
+            List<String> out = new ArrayList<String>();
+            for (String s : new String[]{"manual", "semi", "full"}) {
+                if (s.startsWith(args[1].toLowerCase())) out.add(s);
+            }
+            return out;
+        }
         if (args.length == 2 && ("debug".equals(head) || "safety".equals(head))) {
             List<String> out = new ArrayList<String>();
             for (String s : new String[]{"on", "off"}) {

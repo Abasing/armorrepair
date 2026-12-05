@@ -112,6 +112,15 @@ public final class NativeFlow implements Runnable {
     private static final long HOVER_VERIFY_MS = 450;
     private static final long POLL_MS = 5;
     private static final long ROLLBACK_SCREEN_WAIT_MS = 3000;
+    /**
+     * v4.4.0: the gap between the two macro-key taps in semi/full mode.
+     * The first command can land as the ghost-item no-op (the server has
+     * not caught up with the held-item change); the second one, sent after
+     * this gap against the settled sync, repairs. When the first tap DID
+     * repair the piece (the damage drops during the gap) the second tap is
+     * skipped - the same rule as the packet path's S_SEND.
+     */
+    private static final long SEND_GAP_MS = 750;
 
     public interface Listener {
         /** Called exactly once when the flow ends (executor thread). */
@@ -302,11 +311,18 @@ public final class NativeFlow implements Runnable {
         }
 
         // ---- phase C: WATCH for the repair (v4.3.0) -----------------------
-        // No keys are pressed here: the player's macro key (default TAB)
-        // sends the repair and the synced durability shows it. When the
-        // damage drops, the piece is swapped back; when the wait times out,
-        // the config decides between re-equipping UNREPAIRED (with a clear
-        // warning) and the v4.2.2 hold-only end.
+        // No keys are pressed here in MANUAL mode: the player's macro key
+        // (default TAB) sends the repair and the synced durability shows it.
+        // When the damage drops, the piece is swapped back; when the wait
+        // times out, the config decides between re-equipping UNREPAIRED
+        // (with a clear warning) and the v4.2.2 hold-only end.
+        //
+        // v4.4.0 SEMI/FULL modes: the flow taps the macro key ITSELF - twice,
+        // with a short gap (the second tap catches the ghost-item race where
+        // the first command repairs nothing). Real key presses through the
+        // exe: vanilla ticks the keybind, the mod's macro drain sends the
+        // command through the exact chat-Enter path - the same packet the
+        // player's own TAB press produces.
         RepairBrain.Settings cfg = brain.getSettings();
         boolean watch = cfg.autoWearBack && !brain.isTestRunning();
         int startDamage = -1;
@@ -315,10 +331,48 @@ public final class NativeFlow implements Runnable {
         if (watch) {
             RepairBrain.ItemView held = port.hotbarView(hotbarE);
             startDamage = held.isPresent() ? held.damage : 0;
+            if (cfg.autoSend) {
+                int macroVk = WinKeys.map(cfg.macroKeyCode);
+                if (macroVk > 0) {
+                    log("info", "EXE flow SEND: tapping the macro key for " + cfg.command
+                            + " (1/2)");
+                    link.key(macroVk);
+                    boolean pieceLeft = false;
+                    long gapDeadline = System.currentTimeMillis() + SEND_GAP_MS;
+                    while (System.currentTimeMillis() < gapDeadline) {
+                        checkCancelled();
+                        requirePlayer();
+                        RepairBrain.ItemView stage = port.hotbarView(hotbarE);
+                        if (!stage.isPresent() || stage.id != armorItemId) {
+                            pieceLeft = true; // the player acted - the watch below ends it
+                            break;
+                        }
+                        if (stage.maxDamage > 0 && stage.damage < startDamage) {
+                            repaired = true;
+                            break;
+                        }
+                        sleep(POLL_MS);
+                    }
+                    if (repaired) {
+                        log("info", "EXE flow SEND: the repair landed after the first tap"
+                                + " (damage " + startDamage + " -> "
+                                + port.hotbarView(hotbarE).damage + ") - no second tap");
+                    } else if (!pieceLeft) {
+                        log("info", "EXE flow SEND: tapping the macro key again (2/2)");
+                        link.key(macroVk);
+                    }
+                } else {
+                    log("warn", "EXE flow SEND: the macro key is not a keyboard key - the"
+                            + " command cannot be sent by the flow; repair by hand (macro"
+                            + " key or chat)");
+                }
+            }
             long deadline = System.currentTimeMillis() + cfg.repairWaitTicks * 50L;
             log("info", "EXE flow WATCH: waiting up to " + (cfg.repairWaitTicks / 20.0)
-                    + "s for the " + pieceName() + " to be repaired (macro key or chat);"
-                    + " damage " + startDamage + "/" + held.maxDamage);
+                    + "s for the " + pieceName() + " to be repaired"
+                    + (cfg.autoSend ? " (the flow sent the command; a manual macro press"
+                        + " or chat works too)" : " (macro key or chat)")
+                    + "; damage " + startDamage + "/" + held.maxDamage);
             while (true) {
                 checkCancelled();
                 requirePlayer();

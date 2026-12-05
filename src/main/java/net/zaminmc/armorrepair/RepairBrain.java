@@ -56,6 +56,15 @@ import java.util.regex.PatternSyntaxException;
  * everything else - the bottle drop, the exe fallback, the player's own
  * re-equip, auto-trigger bookkeeping - lives in the log/console only.
  *
+ * v4.4.0 THE THREE REPAIR MODES (config "mode", /armorrepair mode):
+ * MANUAL (default) - Y stages + holds; the player repairs (macro key or
+ * chat) and the piece goes back on when the damage drops. SEMI - Y stages
+ * + holds and the flow then sends the repair command ITSELF, twice (the
+ * chat-Enter packet; the second send catches the ghost-item race), then
+ * wears the piece back. FULL - like SEMI plus the flow starts itself under
+ * autoRepairBelow percent. The watch/verification/restore machinery below
+ * is shared by all three.
+ *
  * v4.3.0 REPAIR AUTOMATION (configurable, default on): the flow no longer
  * ends at the hold. With autoWearBack the brain WATCHES the held piece's
  * synced durability; the player's macro key (default TAB) repairs it and
@@ -87,7 +96,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "4.3.1";
+    public static final String VERSION = "4.4.0";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -343,10 +352,26 @@ public final class RepairBrain {
         public final int repairSlotIndex;
         /**
          * v4.3.0: watch the held piece after the swap and re-equip it
-         * automatically once its durability recovers (the player's macro key
-         * repair). false = the v4.2.2 hold-only flow.
+         * automatically once its durability recovers. false = the v4.2.2
+         * hold-only flow - no config path selects it anymore (all three
+         * v4.4.0 modes watch and wear back); kept for the headless suite,
+         * which pins the hold-only contract with it.
          */
         public final boolean autoWearBack;
+        /**
+         * v4.4.0: the active repair mode ({@link #MODE_MANUAL},
+         * {@link #MODE_SEMI} or {@link #MODE_FULL}).
+         */
+        public final int mode;
+        /** Derived: semi and full send the repair command from the flow. */
+        public final boolean autoSend;
+        /**
+         * v4.4.0: the LWJGL keycode of the repair MACRO key. The exe flow
+         * taps this key itself in semi/full mode (WinKeys.map turns it into
+         * the Windows VK the helper posts). Carried as a plain int so the
+         * pure brain and the exe engine never need Minecraft classes.
+         */
+        public final int macroKeyCode;
         /**
          * v4.3.0: how long the watch waits for the repair, in ticks
          * (clamped to >= 60 = 3 s).
@@ -385,7 +410,8 @@ public final class RepairBrain {
                         boolean humanize, boolean guiAssist, boolean exeMode,
                         boolean preferHealPotion, int repairSlotIndex, boolean autoWearBack,
                         int repairWaitTicks, boolean wearBackOnTimeout,
-                        int autoRepairBelowPct, int autoRetryTicks, boolean dropEmptyBottles) {
+                        int autoRepairBelowPct, int autoRetryTicks, boolean dropEmptyBottles,
+                        int mode, int macroKeyCode) {
             this.enabled = enabled;
             this.command = command;
             this.successPattern = successPattern == null ? "" : successPattern;
@@ -406,6 +432,9 @@ public final class RepairBrain {
             this.autoRepairBelowPct = Math.max(0, Math.min(99, autoRepairBelowPct));
             this.autoRetryTicks = Math.max(0, autoRetryTicks);
             this.dropEmptyBottles = dropEmptyBottles;
+            this.mode = mode == MODE_SEMI || mode == MODE_FULL ? mode : MODE_MANUAL;
+            this.autoSend = this.mode != MODE_MANUAL;
+            this.macroKeyCode = macroKeyCode;
         }
     }
 
@@ -418,7 +447,33 @@ public final class RepairBrain {
             S_WATCH = 6,  // v4.3.0: piece held, watching for the repair
             S_RELOCATE = 7, // v4.3.0: move the staging slot's occupier away first
             S_BOTTLE = 8,   // v4.3.0: packet-mode bottle drop op
-            S_DROP = 9;     // v4.3.0: exe-mode bottle drop op (waiting for the result)
+            S_DROP = 9,     // v4.3.0: exe-mode bottle drop op (waiting for the result)
+            S_SEND = 10;    // v4.4.0: semi/full mode - the flow sends the repair
+                            // command itself (twice, see stepSend)
+
+    /**
+     * v4.4.0 THE THREE REPAIR MODES (config key "mode"):
+     *
+     *   MANUAL - Y stages the most damaged piece into the repair slot and
+     *            holds it; YOU repair it (macro key or chat) and the flow
+     *            wears it back when the damage drops. No command is ever
+     *            sent by the flow. autoRepairBelow has no effect.
+     *
+     *   SEMI   - Y stages the piece, holds it, and the flow then sends the
+     *            configured repair command TWICE itself (the exact chat-Enter
+     *            packet; the second send catches the ghost-item race where the
+     *            first one repairs nothing), then wears the piece back when
+     *            the damage drops. autoRepairBelow has no effect.
+     *
+     *   FULL   - like SEMI, and the flow also starts ITSELF when the most
+     *            damaged worn piece falls under autoRepairBelow percent.
+     *
+     * All three wear the piece back the same verified way; the differences
+     * are only WHO triggers the flow and WHO sends the repair command.
+     */
+    public static final int MODE_MANUAL = 0;
+    public static final int MODE_SEMI = 1;
+    public static final int MODE_FULL = 2;
 
     private final Settings cfg;
     private final Pattern successRegex;
@@ -602,6 +657,7 @@ public final class RepairBrain {
             case S_RELOCATE: return "RELOCATE(step " + step + ")";
             case S_BOTTLE: return "BOTTLE(step " + step + ")";
             case S_DROP: return "DROP(exe bottle drop running)";
+            case S_SEND: return "SEND(repair command)";
             default: return "?";
         }
     }
@@ -673,7 +729,8 @@ public final class RepairBrain {
      *         otherwise ("busy"/"cooldown"-style codes stay silent)
      */
     public String requestAutoRepair(Snapshot s, Output out) {
-        if (cfg.autoRepairBelowPct <= 0) return "busy";
+        // v4.4.0: the automatic trigger belongs to FULL mode only
+        if (cfg.mode != MODE_FULL || cfg.autoRepairBelowPct <= 0) return "busy";
         if (isBusy() || pendingManual || !runtimeEnabled || testActive) return "busy";
         if (ticks < cooldownUntil || ticks < autoRetryUntil) return "busy";
         if (!s.playerActive || !s.canClick) return "busy";
@@ -897,9 +954,16 @@ public final class RepairBrain {
         // ---- v4.3.0: the wear-back watch runs no clicks - it only reads the
         // synced view, so it keeps watching while ANY screen (chest, chat) is
         // open. Only the restore clicks it may trigger afterwards are gated.
+        // v4.4.0: the semi/full send phase is the same discipline - no clicks,
+        // only the repair command; screens do not interrupt it.
         if (state == S_WATCH) {
             flowTicks++; // the watch deadline counts in flowTicks - keep it running
             stepWatch(s, out);
+            return;
+        }
+        if (state == S_SEND) {
+            flowTicks++;
+            stepSend(s, out);
             return;
         }
 
@@ -1166,8 +1230,10 @@ public final class RepairBrain {
             }
             out.chatLine("info", (autoRequested ? "auto: " : "") + PIECE_NAMES[armorIndex]
                     + " (" + pct(armorSnapshot) + "% left) - swapping it into hotbar slot "
-                    + (stagingSlot + 1) + " (" + moves + ") - repair it there, it goes back"
-                    + " on automatically");
+                    + (stagingSlot + 1) + " (" + moves + ") - "
+                    + (cfg.autoSend
+                        ? "it is repaired there and goes back on automatically"
+                        : "repair it there, it goes back on automatically"));
         }
 
         // ---- v3.0.0: external-exe mode ----------------------------------
@@ -1498,19 +1564,26 @@ public final class RepairBrain {
                 } else {
                     out.log("info", "held: hotbar " + hotbarE + " is already selected");
                 }
-                // v4.3.0: the piece is HELD. With autoWearBack the flow now
-                // WATCHES the synced durability: the player's macro key repair
-                // shows up as the damage dropping, and the piece is swapped
-                // back automatically. Without it (and for tests) the flow
-                // ends here - the v4.2.2 hold-only contract. (The "repair it
-                // now" prompt is part of the pre-swap hint since v4.3.1.)
+                // v4.3.0: the piece is HELD. The flow WATCHES the synced
+                // durability from here: in manual mode the player's macro key
+                // repair shows up as the damage dropping; in semi/full mode
+                // the flow sends the repair command itself first (S_SEND)
+                // and then watches. Tests end at the hold - the v4.2.2
+                // hold-only contract. (The prompt is part of the pre-swap
+                // hint since v4.3.1.)
                 if (cfg.autoWearBack && !testActive) {
                     watchStartDamage = s.hotbar[hotbarE] != null
                             && s.hotbar[hotbarE].isPresent() ? s.hotbar[hotbarE].damage : 0;
                     watchDeadline = flowTicks + cfg.repairWaitTicks;
                     outcome = null;
-                    state = S_WATCH;
-                    step = 0;
+                    if (cfg.autoSend) {
+                        state = S_SEND;
+                        step = 0;
+                        waitUntil = flowTicks + delay(cfg.settleTicks);
+                    } else {
+                        state = S_WATCH;
+                        step = 0;
+                    }
                     return;
                 }
                 finish(out, s);
@@ -1534,6 +1607,89 @@ public final class RepairBrain {
             return;
         }
         reset("verify_move step " + step, out);
+    }
+
+    // ----------------------------------------------------------------- send
+
+    /**
+     * v4.4.0: the gap between the two repair-command sends (0.75 s). The
+     * first send can land as the ghost-item no-op the 4.2.1 failure taught
+     * us about (the server has not caught up with the held-item change
+     * yet); the second one - sent after the gap, against the settled sync -
+     * repairs. When the first send DID repair the piece (the damage drops
+     * during the gap) the second send is skipped.
+     */
+    private static final int SEND_GAP_TICKS = 15;
+
+    /**
+     * v4.4.0 SEMI/FULL modes, packet path: the flow sends the configured
+     * repair command TWICE through the exact chat-Enter mirror
+     * ({@code Output.sendChat} - the same packet a typed line or a macro
+     * key press produces), then hands over to the wear-back watch. The
+     * piece must still be held in the staging slot at every send.
+     */
+    private void stepSend(Snapshot s, Output out) {
+        if (flowTicks < waitUntil) return;
+        switch (step) {
+            case 0: // the piece must still be staged, then send #1
+                if (!stagedPieceIntact(s)) {
+                    pieceLeftDuringSend(s, out);
+                    return;
+                }
+                out.log("info", "sending the repair command (1/2): " + cfg.command);
+                out.sendChat(cfg.command);
+                step = 1;
+                waitUntil = flowTicks + delay(SEND_GAP_TICKS);
+                return;
+            case 1: // the gap: when send #1 already repaired it, skip send #2
+                ItemView stage = s.hotbar[hotbarE];
+                if (!stagedPieceIntact(s)) {
+                    pieceLeftDuringSend(s, out);
+                    return;
+                }
+                if (stage.damage < watchStartDamage) {
+                    out.log("info", "the repair landed after the first send (damage "
+                            + watchStartDamage + " -> " + stage.damage + ") - the second "
+                            + "send is not needed");
+                    outcome = "repaired";
+                    state = S_RESTORE;
+                    step = 0;
+                    waitUntil = flowTicks + delay(cfg.settleTicks);
+                    return;
+                }
+                out.log("info", "sending the repair command (2/2): " + cfg.command);
+                out.sendChat(cfg.command);
+                watchDeadline = flowTicks + cfg.repairWaitTicks;
+                state = S_WATCH;
+                step = 0;
+                waitUntil = flowTicks;
+                return;
+            default:
+                reset("send step overflow", out);
+        }
+    }
+
+    /** True while the staged piece still sits in the staging slot. */
+    private boolean stagedPieceIntact(Snapshot s) {
+        ItemView stage = s.hotbar[hotbarE];
+        return stage != null && stage.isPresent() && stage.sameType(armorSnapshot);
+    }
+
+    /** The staged piece left during the send phase - same handling as the watch. */
+    private void pieceLeftDuringSend(Snapshot s, Output out) {
+        if (s.slotView(armorSlot).sameType(armorSnapshot)) {
+            outcome = "player";
+            out.log("info", "the " + PIECE_NAMES[armorIndex] + " was re-equipped by the "
+                    + "player during the send phase - the flow ends here, nothing else "
+                    + "is clicked or sent");
+        } else {
+            outcome = "gone";
+            armorMoved = false; // nothing to undo
+            out.log("warn", "the " + PIECE_NAMES[armorIndex] + " left hotbar slot "
+                    + (hotbarE + 1) + " during the send phase - the flow gives up "
+                    + "without touching anything");
+        }
+        finish(out, s);
     }
 
     // --------------------------------------------------------------- restore

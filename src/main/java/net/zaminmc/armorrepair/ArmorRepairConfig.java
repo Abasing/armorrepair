@@ -63,10 +63,15 @@ public final class ArmorRepairConfig {
      *  the occupier into the first free inventory slot and the outcome line
      *  names where it went. */
     public static int repairSlot = 3;
-    /** v4.3.0: after the hold, watch the piece's durability and re-equip it
-     *  automatically when the repair lands. false = the v4.2.2 hold-only
-     *  flow (the player repairs and re-equips entirely by hand). */
-    public static boolean autoWearBack = true;
+    /** v4.4.0 THE REPAIR MODE - one of "manual", "semi", "full":
+     *  manual: Y stages + holds the most damaged piece; YOU repair it (macro
+     *    key or chat) and it goes back on your body when the damage drops.
+     *  semi: Y stages + holds and the flow then sends the repair command
+     *    TWICE itself, then wears the piece back.
+     *  full: like semi, and the flow also starts itself when armor falls
+     *    under autoRepairBelow percent.
+     *  Switch at runtime with /armorrepair mode manual|semi|full. */
+    public static String mode = "manual";
     /** v4.3.0: how long the wear-back watch waits for the repair (ticks,
      *  20 = 1 s). After this, the piece is re-equipped per
      *  wearBackOnTimeout. */
@@ -76,7 +81,8 @@ public final class ArmorRepairConfig {
      *  is worse than armor on it unrepaired. false = keep holding. */
     public static boolean wearBackOnTimeout = true;
     /** v4.3.0: start the flow automatically when the most damaged worn piece
-     *  has LESS remaining durability than this percent (0 = off). */
+     *  has LESS remaining durability than this percent (0 = off). FULL mode
+     *  only - manual and semi never trigger themselves. */
     public static int autoRepairBelow = 30;
     /** v4.3.0: after an automatic flow that ended WITHOUT a confirmed repair,
      *  wait this many ticks before the next automatic one. */
@@ -176,14 +182,22 @@ public final class ArmorRepairConfig {
                         + "re-equip). With no empty hotbar slot the piece is swapped directly\n"
                         + "with the occupier (v4.3.1) - vanilla relocates it to the first free\n"
                         + "inventory slot and the outcome line names where it went."), 1, 9);
-        autoWearBack = c.getBoolean("autoWearBack", "general", autoWearBack,
-                "v4.3.0: after the piece is held, the mod watches its durability; the\n"
-                        + "moment your repair (macro key or chat) lands, the piece is swapped\n"
-                        + "back onto your body and the held item is restored - all with real\n"
-                        + "input through the helper, verified like every step. Set false for\n"
-                        + "the v4.2.2 hold-only flow (you re-equip by hand).\n"
-                        + "The repair itself is always YOUR key press - the mod never sends\n"
-                        + "the repair command.");
+        mode = c.getString("mode", "general", mode,
+                "v4.4.0 THE REPAIR MODE - one of:\n"
+                        + "  manual - the repair key (default Y) puts the most damaged piece\n"
+                        + "           into the repair slot and holds it; YOU press the macro\n"
+                        + "           key (default TAB) to repair it and the mod wears it back\n"
+                        + "           automatically as soon as the damage drops.\n"
+                        + "  semi   - the repair key stages and holds the piece, then the mod\n"
+                        + "           sends the repair command TWICE itself and wears the piece\n"
+                        + "           back when the repair lands.\n"
+                        + "  full   - like semi, and the flow also starts itself when the most\n"
+                        + "           damaged worn piece falls under autoRepairBelow percent.\n"
+                        + "Switch at runtime with /armorrepair mode manual|semi|full.");
+        if (!"manual".equalsIgnoreCase(mode) && !"semi".equalsIgnoreCase(mode)
+                && !"full".equalsIgnoreCase(mode)) {
+            mode = "manual";
+        }
         repairWaitTicks = clamp(c.getInt("repairWaitTicks", "timing", repairWaitTicks,
                 60, 1200,
                 "v4.3.0: how long the wear-back watch waits for your repair (ticks,\n"
@@ -196,10 +210,11 @@ public final class ArmorRepairConfig {
                         + "keep holding the piece instead (the v4.2.2 behaviour).");
         autoRepairBelow = clamp(c.getInt("autoRepairBelow", "general", autoRepairBelow,
                 0, 99,
-                "v4.3.0: start the repair flow automatically when the most damaged worn\n"
-                        + "piece has LESS remaining durability than this percent (default 30).\n"
-                        + "A chat hint names the piece and the staging slot BEFORE anything is\n"
-                        + "swapped. 0 = off (repairs only start on the keybind/command)."), 0, 99);
+                "v4.4.0: FULL mode only - start the repair flow automatically when the\n"
+                        + "most damaged worn piece has LESS remaining durability than this\n"
+                        + "percent (default 30). A chat hint names the piece and the staging\n"
+                        + "slot BEFORE anything is swapped. 0 = off. Manual and semi never\n"
+                        + "trigger themselves."), 0, 99);
         autoRetryTicks = clamp(c.getInt("autoRetryTicks", "timing", autoRetryTicks,
                 0, 12000,
                 "v4.3.0: after an automatic flow that ended WITHOUT a confirmed repair,\n"
@@ -288,6 +303,25 @@ public final class ArmorRepairConfig {
         }
     }
 
+    /**
+     * v4.4.0 runtime switch for /armorrepair mode [manual|semi|full]:
+     * validates the name and persists it to the config file.
+     *
+     * @return true when the name was valid and applied
+     */
+    public static boolean setMode(String name) {
+        String m = name == null ? null : name.toLowerCase();
+        if (!"manual".equals(m) && !"semi".equals(m) && !"full".equals(m)) {
+            return false;
+        }
+        mode = m;
+        if (cached != null) {
+            cached.get("general", "mode", "manual", "repair mode").set(m);
+            cached.save();
+        }
+        return true;
+    }
+
     /** True when the external helper exe mode is selected. */
     public static boolean exeMode() {
         return "exe".equalsIgnoreCase(inputMode);
@@ -298,19 +332,23 @@ public final class ArmorRepairConfig {
     }
 
     public static RepairBrain.Settings buildSettings() {
+        int modeConst = "semi".equalsIgnoreCase(mode) ? RepairBrain.MODE_SEMI
+                : "full".equalsIgnoreCase(mode) ? RepairBrain.MODE_FULL
+                : RepairBrain.MODE_MANUAL;
         return new RepairBrain.Settings(enabled, command, successPattern, failurePatterns,
                 repairTimeoutTicks, cooldownTicks, verifyDelayTicks, stepDelayTicks,
                 settleTicks, humanize, guiAssist, exeMode(), preferHealPotion,
-                Math.max(1, Math.min(9, repairSlot)) - 1, autoWearBack, repairWaitTicks,
-                wearBackOnTimeout, autoRepairBelow, autoRetryTicks, dropEmptyBottles);
+                Math.max(1, Math.min(9, repairSlot)) - 1, true, repairWaitTicks,
+                wearBackOnTimeout, autoRepairBelow, autoRetryTicks, dropEmptyBottles,
+                modeConst, RepairMacro.MACRO.getKeyCode());
     }
 
     public static String summary() {
-        return "enabled=" + enabled + " mode=" + inputMode + " command=\"" + command
+        return "enabled=" + enabled + " mode=" + mode + " command=\"" + command
                 + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
-                + "t guiAssist=" + guiAssist + " preferHealPotion=" + preferHealPotion
-                + " guardInput=" + guardInput + " doublePress=" + requireDoublePress
-                + " repairSlot=" + repairSlot + " autoWearBack=" + autoWearBack
+                + "t guiAssist=" + guiAssist + " guardInput=" + guardInput
+                + " doublePress=" + requireDoublePress
+                + " repairSlot=" + repairSlot
                 + " repairWait=" + repairWaitTicks + "t wearBackOnTimeout=" + wearBackOnTimeout
                 + " autoBelow=" + autoRepairBelow + "% autoRetry=" + autoRetryTicks + "t"
                 + " dropEmptyBottles=" + dropEmptyBottles + " debug=" + debug;
