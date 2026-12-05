@@ -108,6 +108,19 @@ public final class ArmorRepairConfig {
      *  /aimhelper on|off). */
     public static boolean aimAssistEnabled = false;
 
+    // ---- v4.4.0: the input QoL guards --------------------------------------
+    /** The chat opens on the second T press inside a short window - a
+     *  single accidental press opens nothing. The slash key and command
+     *  links are untouched. */
+    public static boolean doubleTapChat = true;
+    /** Chests and ender chests open on the second right-click inside a
+     *  short window - an accidental right-click never exposes the chest.
+     *  Sneak-clicks (placing against a chest) work on the first click. */
+    public static boolean doubleTapChests = true;
+    /** The cinematic (smooth) camera is forced back off the moment anything
+     *  turns it on - the F8-style toggle and other mods included. */
+    public static boolean blockCinematic = true;
+
     private static File configFile;
     /** The game's config directory (v4.1.0: the helper exe unpacks into
      *  <configDir>/armorrepair/ instead of a temp dir). */
@@ -244,6 +257,22 @@ public final class ArmorRepairConfig {
         aimAssistEnabled = c.getBoolean("enabled", "aimhelper", aimAssistEnabled,
                 "v4.4.0: whether the AimHelper (the aim-assist feature) starts enabled.\n"
                         + "Toggle in game with G or /aimhelper on|off.");
+        doubleTapChat = c.getBoolean("doubleTapChat", "qol", doubleTapChat,
+                "v4.4.0: the chat (T key) opens on the SECOND press inside a short\n"
+                        + "window - a single accidental press opens nothing. The slash key\n"
+                        + "and clickable command links open the chat on the first press\n"
+                        + "like always. Toggle at runtime with /armorrepair qol chat on|off.");
+        doubleTapChests = c.getBoolean("doubleTapChests", "qol", doubleTapChests,
+                "v4.4.0: chests, trapped chests and ender chests open on the SECOND\n"
+                        + "right-click inside a short window - an accidental right-click\n"
+                        + "mid-fight never exposes the chest. Sneak-clicks (placing blocks\n"
+                        + "against a chest) work on the first click like always. Hold-clicks\n"
+                        + "never open. Toggle at runtime with /armorrepair qol chests on|off.");
+        blockCinematic = c.getBoolean("blockCinematic", "qol", blockCinematic,
+                "v4.4.0: the cinematic (smooth) camera is forced back off the moment\n"
+                        + "anything turns it on - the smooth-camera key and other mods\n"
+                        + "included, so an accidental press can never slow your camera\n"
+                        + "mid-fight. Set false when you actually want cinematic mode.");
         successPattern = c.getString("successPattern", "detection", successPattern,
                 "Unused since v4.2.2 (kept for compatibility): the hold-only flow sends\n"
                 + "no command, so no server reply is matched.");
@@ -383,6 +412,9 @@ public final class ArmorRepairConfig {
                 + " repairSlot=" + repairSlot
                 + " repairWait=" + repairWaitTicks + "t wearBackOnTimeout=" + wearBackOnTimeout
                 + " autoBelow=" + autoRepairBelow + "% autoRetry=" + autoRetryTicks + "t"
-                + " dropEmptyBottles=" + dropEmptyBottles + " debug=" + debug;
+                + " dropEmptyBottles=" + dropEmptyBottles
+                + " qol[chat=" + doubleTapChat + " chests=" + doubleTapChests
+                + " cinematic=" + blockCinematic + "]"
+                + " debug=" + debug;
     }
 }

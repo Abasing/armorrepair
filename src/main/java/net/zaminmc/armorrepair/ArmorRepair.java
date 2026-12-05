@@ -112,6 +112,11 @@ public class ArmorRepair {
             // never target a player; every setting is persisted)
             net.zaminmc.armorrepair.aim.AimHelper.register();
 
+            // v4.4.0: the input QoL guards - chat on a double-tap, chests on
+            // a double right-click, cinematic camera forced off
+            MinecraftForge.EVENT_BUS.register(
+                    new net.zaminmc.armorrepair.qol.QolHandler());
+
             // v3.0.0: own the external helper exe for the whole session. It is
             // started in the background (non-blocking) and dies automatically
             // when Minecraft exits (shutdown hook + stdin EOF + pid watch in

@@ -27,6 +27,10 @@ import net.zaminmc.armorrepair.helper.HelperBridge;
  *           command twice itself, then wears the piece back), "full" (like
  *           semi, plus the flow starts itself under autoRepairBelow%).
  *           Persisted to the config.
+ *   qol     v4.4.0: show or toggle the input QoL guards - "chat" (the chat
+ *           opens on a double-tap of T), "chests" (chests/ender chests open
+ *           on a double right-click), "cinematic" (the cinematic camera is
+ *           forced off). Persisted to the config.
  *   debug   v4.0.0: toggle the verbose console logging (debug + debugChat),
  *           persisted to the config; "debug on" / "debug off" set it
  *           explicitly. Default is off - the console stays clean.
@@ -70,7 +74,7 @@ public class ArmorRepairCommand extends CommandBase {
 
     @Override
     public String getCommandUsage(ICommandSender sender) {
-        return "/armorrepair [status|repair|mode|debug|safety|diagnose|on|off|test|reload|restart]";
+        return "/armorrepair [status|repair|mode|qol|debug|safety|diagnose|on|off|test|reload|restart]";
     }
 
     @Override
@@ -170,6 +174,27 @@ public class ArmorRepairCommand extends CommandBase {
                         + EnumChatFormatting.WHITE + " - switch with /armorrepair mode"
                         + " manual|semi|full");
             }
+        } else if ("qol".equals(sub)) {
+            if (args.length > 1) {
+                boolean on;
+                if (args.length > 2 && "on".equalsIgnoreCase(args[2])) {
+                    on = true;
+                } else if (args.length > 2 && "off".equalsIgnoreCase(args[2])) {
+                    on = false;
+                } else {
+                    throw new WrongUsageException("/armorrepair qol [chat|chests|cinematic] [on|off]");
+                }
+                if (!net.zaminmc.armorrepair.qol.QolHandler.setGuard(args[1], on)) {
+                    throw new WrongUsageException("/armorrepair qol [chat|chests|cinematic] [on|off]");
+                }
+                say(sender, "QoL guard " + args[1].toLowerCase() + " "
+                        + (on ? EnumChatFormatting.GREEN + "on" : EnumChatFormatting.RED + "off"));
+            } else {
+                say(sender, EnumChatFormatting.GRAY + "qol: "
+                        + net.zaminmc.armorrepair.qol.QolHandler.statusLine()
+                        + EnumChatFormatting.GRAY + "  toggle with /armorrepair qol"
+                        + " chat|chests|cinematic on|off");
+            }
         } else if ("debug".equals(sub)) {
             boolean on;
             if (args.length > 1) {
@@ -265,8 +290,8 @@ public class ArmorRepairCommand extends CommandBase {
                                                 BlockPos pos) {
         if (args.length == 1) {
             List<String> out = new ArrayList<String>();
-            for (String s : new String[]{"status", "repair", "mode", "debug", "safety", "diagnose",
-                    "on", "off", "test", "reload", "restart"}) {
+            for (String s : new String[]{"status", "repair", "mode", "qol", "debug", "safety",
+                    "diagnose", "on", "off", "test", "reload", "restart"}) {
                 if (s.startsWith(args[0].toLowerCase())) out.add(s);
             }
             return out;
@@ -276,6 +301,20 @@ public class ArmorRepairCommand extends CommandBase {
             List<String> out = new ArrayList<String>();
             for (String s : new String[]{"manual", "semi", "full"}) {
                 if (s.startsWith(args[1].toLowerCase())) out.add(s);
+            }
+            return out;
+        }
+        if (args.length == 2 && "qol".equals(head)) {
+            List<String> out = new ArrayList<String>();
+            for (String s : new String[]{"chat", "chests", "cinematic"}) {
+                if (s.startsWith(args[1].toLowerCase())) out.add(s);
+            }
+            return out;
+        }
+        if (args.length == 3 && "qol".equals(head)) {
+            List<String> out = new ArrayList<String>();
+            for (String s : new String[]{"on", "off"}) {
+                if (s.startsWith(args[2].toLowerCase())) out.add(s);
             }
             return out;
         }
