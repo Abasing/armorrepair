@@ -12,36 +12,37 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * ArmorRepair v4.2.2 - client-side armor repair for Forge 1.8.9.
+ * ArmorRepair v4.3.0 - client-side armor repair for Forge 1.8.9.
  *
- * v4.2.2 HOLD-ONLY FLOW: the mod does ONE thing and stops. Press the repair
- * keybind (default Y, rebindable) or run /armorrepair repair and exactly ONE
- * flow runs - on the equipped piece with the LOWEST remaining durability
- * (pieces at 100% are never touched):
- *   1. swap the piece into an EMPTY hotbar slot (a full hotbar is refused
- *      with a clean chat message - no more stash dance),
+ * Press the repair keybind (default Y, rebindable) or run /armorrepair
+ * repair and exactly ONE flow runs - on the equipped piece with the LOWEST
+ * remaining durability (pieces at 100% are never touched):
+ *   1. swap the piece into the configured repair slot (default hotbar
+ *      slot 3); when that slot holds an item, the item first moves to the
+ *      last empty hotbar slot (announced in chat) and returns after the
+ *      re-equip - never the vanilla first-free-slot jump,
  *   2. select that hotbar slot so the piece is HELD in your hand,
- *   3. STOP. No repair command is sent, nothing is swapped back and no
- *      potion is selected - YOU repair the piece yourself (the macro key
- *      or chat) and re-equip it when you are done.
- * The 4.2.1 automatic repair is GONE: on the live server the mod-sent
- * command never repaired the mod-held piece (a ghost-item desync between
- * the swap / held-change / command inside one tick batch), while the same
- * command always worked when the PLAYER held the piece by hand. The fix
- * that cannot race: send nothing. Spam protection: the keybind drains
- * queued presses and a short cooldown runs after every flow; a hammered
- * key can never trigger a burst.
- * v4.1.0 DOUBLE-PRESS SAFETY (default on, /armorrepair safety): the key
- * must be pressed TWICE within half a second - a single accidental press
- * does nothing but draw one gray hint line.
+ *   3. WATCH the piece's synced durability: the repair is YOUR macro key
+ *      press (default TAB, the exact chat-Enter packet) - the flow itself
+ *      never sends a command (the 4.2.1 ghost-item failure: the mod-sent
+ *      command never repaired the mod-held piece). The moment the damage
+ *      drops, the piece is swapped back onto your body and the held item
+ *      is restored. When the watch times out the piece is re-equipped
+ *      UNREPAIRED with a clear warning (wearBackOnTimeout) - you never
+ *      fight without armor because a repair did not happen.
+ * With autoRepairBelow (default 30%) the flow also starts itself when the
+ * most damaged worn piece falls under that percent, with a chat hint
+ * BEFORE anything is swapped, and backs off after a run without a confirmed
+ * repair. When you are calm, the mod drops the empty bottles drunk potions
+ * leave in the hotbar - potions are never touched.
+ * Spam protection: the keybind drains queued presses, a short cooldown runs
+ * after every flow, and the double-press safety (v4.1.0) is on by default.
  *
  * v4.2.0 MACRO KEY: the repair command itself goes out on ONE real key
- * press of the repair-macro keybind (default TAB, rebindable) - the mod
- * registers the keybind, and a press (the player's own or the helper
- * exe's) sends the configured command through the exact chat-Enter code
- * path (Forge's GuiScreen.sendChatMessage mirror, C01PacketChatMessage).
- * No chat screen is opened, nothing is typed. v4.2.2: this is YOUR manual
- * repair key - the flow itself never presses it.
+ * press of the repair-macro keybind (default TAB, rebindable) - a press
+ * (the player's own) sends the configured command through the exact
+ * chat-Enter code path (Forge's GuiScreen.sendChatMessage mirror,
+ * C01PacketChatMessage). No chat screen is opened, nothing is typed.
  *
  * v3.0.0 INPUT ARCHITECTURE (Abaser-style, at the server owner's request):
  * by default (inputMode=exe) the swaps and the cursor are performed by the
@@ -62,7 +63,7 @@ import org.apache.logging.log4j.Logger;
 public class ArmorRepair {
     public static final String MODID = "armorrepair";
     public static final String NAME = "ArmorRepair";
-    public static final String VERSION = "4.2.2";
+    public static final String VERSION = "4.3.0";
 
     public static final Logger LOGGER = LogManager.getLogger(NAME);
 

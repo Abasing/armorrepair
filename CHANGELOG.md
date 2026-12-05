@@ -3,7 +3,47 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
-## [4.2.2] - unreleased
+## [4.3.0]
+
+### Added
+
+- **Automatic wear-back**: after the piece is held, the mod watches its
+  synced durability; the moment your repair lands (macro key or chat - the
+  mod still never sends the command itself), the piece is swapped back onto
+  your body and the held item is restored. When nothing happens within
+  `repairWaitTicks` (10 s), the piece is re-equipped **UNREPAIRED** with a
+  clear warning (`wearBackOnTimeout`, default on) - you never fight without
+  armor because a repair did not happen, and no message ever claims a
+  repair that did not occur. Set `autoWearBack: false` for the 4.2.2
+  hold-only behaviour.
+- **Configurable repair slot** (`repairSlot`, default **3**): the piece is
+  swapped into that hotbar slot instead of "the first empty one". When the
+  slot holds an item, it first moves to the last empty hotbar slot (a pure
+  two-way hotbar swap, announced in chat) and returns right after the
+  re-equip - your sword and potions never get shuffled by the vanilla
+  first-free-slot jump, and they come back to their own slots.
+- **Automatic trigger** (`autoRepairBelow`, default **30**): the flow starts
+  itself when the most damaged worn piece falls under that remaining
+  durability percent, with a chat hint BEFORE anything is swapped. After a
+  run without a confirmed repair the trigger backs off for `autoRetryTicks`
+  (30 s) so a fight never turns into a swap/hold/timeout loop. `0` = off.
+- **Empty-bottle drop** (`dropEmptyBottles`, default on): when you are calm
+  (no attacks, item uses or damage for 2 s), the mod holds one empty glass
+  bottle from the hotbar, presses Q once and restores your held item - the
+  leftover of a drunk potion, gone without opening the inventory. Potions
+  are never dropped (a water bottle is a potion item, not a bottle).
+- Chat hints before every automated action: what will move where, the
+  repair-landed / no-repair-detected outcomes, and where the repair slot's
+  item went and came back.
+
+### Changed
+
+- the headless end-to-end suite grew from 212 to 297 checks: the full
+  automated cycle in both input modes (relocate -> swap -> hold -> repair
+  -> wear-back -> layout restored), the timeout and player-intervened
+  watch outcomes, the trigger/backoff gating and the bottle-drop gates.
+
+## [4.2.2]
 
 THE v4.2.1 live report, in one line: the flow did EVERYTHING - and the piece
 was never repaired, while the same command typed by the PLAYER holding the

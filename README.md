@@ -5,29 +5,30 @@
 
 Client-side armor repair keybind for Forge 1.8.9. Press the repair key
 (default **Y**, twice - see the double-press safety) and the mod moves
-exactly ONE armor piece - the most damaged one you are wearing - into an
-empty hotbar slot and puts it in your hand. **That is all it does (v4.2.2
-hold-only flow): no repair command is sent, nothing is swapped back - YOU
-repair the piece (macro key or chat) and re-equip it.** Nothing automatic,
-nothing silent: every action is a deliberate keypress.
+exactly ONE armor piece - the most damaged one you are wearing - into your
+repair slot (default hotbar slot **3**) and puts it in your hand. Repair it
+with the macro key (default **TAB**) and the mod puts it back on your body
+by itself. No repair command is ever sent by the flow - the repair is your
+own key press, exactly like typing it into the chat yourself.
 
-**v4.2.2:** the flow ends at the hold. The 4.2.1 automatic repair is gone:
-on the live server the mod-sent command never repaired the mod-held piece
-(the "ghost item" desync), while the same command always worked when the
-PLAYER held the piece - so the mod now stops right there and leaves the
-rest to you. The macro keybind (default **TAB**, rebindable) is your own
-manual repair key: one real press sends `/repair hand` exactly like a chat
-Enter would - no chat screen, no typing, nothing to mis-type. The mod is a
-pure coordinator otherwise: the external helper exe performs every
-game-visible action at the OS level, including opening the inventory with
-the real E key; a headless end-to-end test (212 checks) runs the real flow
-engine against a two-layer simulator of the OS/LWJGL input layer and the
-vanilla mechanics on every push. **v4.0.0** removed the automatic
-durability scan (manual repairs only). The [CHANGELOG](CHANGELOG.md) has
-the full history.
+When the armor gets low mid-fight the flow also starts by itself (config
+`autoRepairBelow`, default 30%) and tells you in chat BEFORE it swaps
+anything. When you are calm, the mod also drops the empty bottles that
+drunk potions leave in your hotbar, one per pass. Every action is
+announced, every step is verified, and nothing is ever relocated by the
+vanilla "first free slot" jump - the repair slot's occupier moves to a
+named slot and comes right back.
+
+The external helper exe performs every game-visible action at the OS level
+(real E key, real cursor moves, real digit keys); a headless end-to-end
+test (297 checks) runs the real flow engine against a two-layer simulator
+of the OS/LWJGL input layer and the vanilla mechanics on every push.
+The [CHANGELOG](CHANGELOG.md) has the full history.
 
 - [How it works](#how-it-works)
 - [The repair keybind](#the-repair-keybind)
+- [The automatic repair](#the-automatic-repair)
+- [The empty-bottle drop](#the-empty-bottle-drop)
 - [Commands](#commands)
 - [Config](#config)
 - [Building](#building)
@@ -54,26 +55,40 @@ Two input modes, selected by `inputMode` in the config:
   `PlayerControllerMP.windowClick` mode-2 swaps, C09 held-item changes and
   `sendChatMessage` inside a vanilla C16/C0D inventory-screen session.
 
-In exe mode the flow is (v4.2.2 - it ENDS at the hold):
+In exe mode the flow is:
 
 ```
-double-Y (the keybind)
+double-Y (the keybind) - or the auto trigger under autoRepairBelow
+ ├─ IF the repair slot (default 3) holds an item:
+ │    digit swap moves that item to the last empty hotbar slot
+ │    (announced in chat, and put back after the re-equip)
  ├─ inventory key pressed through the exe (the vanilla E path: C16 + screen)
  ├─ cursor moves onto the armor slot (real SendInput)
  ├─ hover VERIFIED via GuiContainer.theSlot   <- hard abort if it is not
  ├─ digit key                                 <- vanilla mode-2 swap packet
  ├─ inventory key pressed again               <- vanilla close path (C0D)
  ├─ digit key                                 <- vanilla selects the slot (C09)
- └─ the piece is HELD in your hand - STOP.    <- no command, no swap-back,
-                                                no potion; your cursor is
-                                                restored and YOU repair the
-                                                piece (TAB or chat) and
-                                                re-equip it by hand
+ ├─ the piece is HELD - chat hint: repair it now (TAB or chat)
+ ├─ WATCH: the synced durability is polled - no keys, no packets
+ │    repair lands (damage drops)  -> the piece is swapped back onto your
+ │                                      body, the held item is restored
+ │    10 s without a repair        -> the piece is re-equipped UNREPAIRED
+ │                                      with a clear warning
+ │                                      (wearBackOnTimeout, default on)
+ └─ the repair slot's item returns to its slot, your cursor is restored
 ```
+
+The 4.2.1 lesson still stands: the flow itself never sends the repair
+command. The command went out unrepaired when the MOD held the piece (a
+desync the server never explained); it always works when YOU press the key
+while holding it - so the repair stays your key press and the mod only
+watches the synced durability to know when to re-equip.
 
 While the flow's own screens are open, your clicks are dead and your keys
 are swallowed (except Esc/inventory key to bail out) - an accidental click
-can never drop or shuffle items mid-swap (`guardInput`, default on).
+can never drop or shuffle items mid-swap (`guardInput`, default on). During
+the watch no screens are open and no keys are pressed - your macro key
+reaches the game untouched.
 
 ## The repair keybind
 
@@ -85,10 +100,42 @@ Default **Y**, rebindable under Options > Controls > Armor Repair.
 - exactly ONE piece per trigger: the equipped piece with the **lowest
   remaining durability in percent** (ties: largest absolute damage). Pieces
   at 100% are never touched.
-- requires an **empty hotbar slot** bound to a keyboard key (the helper
-  presses that digit). No free slot -> a clean red chat line, nothing moved.
+- uses the configured **repair slot** (default hotbar slot 3): the piece is
+  swapped into THAT slot. When the slot holds an item, the item first moves
+  to the last empty hotbar slot (a pure two-way hotbar swap, announced in
+  chat) and returns right after the re-equip - your layout never gets
+  shuffled by the vanilla first-free-slot jump. No empty slot for it -> a
+  clean red chat line, nothing moved.
 - spam protection: presses are drained while a flow runs or the cooldown
   (1 s default) is active - a hammered key can never queue a burst.
+
+## The automatic repair
+
+Fights are when you cannot watch durability bars, so the flow can start
+itself: `autoRepairBelow` (default **30**) triggers it when the most damaged
+worn piece falls under that remaining-durability percent.
+
+- a yellow chat hint names the piece and the slot BEFORE anything is
+  swapped ("auto: chestplate (27% left) - swapping it into hotbar slot 3").
+- everything else is the same flow: swap, hold, your TAB repair, automatic
+  re-equip (or the clear "re-equipped UNREPAIRED" warning on timeout).
+- after an automatic run that ended WITHOUT a confirmed repair, the trigger
+  backs off for `autoRetryTicks` (default 30 s) so a fight never turns into
+  a swap/hold/timeout loop.
+- set `autoRepairBelow: 0` for keybind-only repairs.
+
+## The empty-bottle drop
+
+Drinking a potion leaves an empty glass bottle in the hotbar slot. When you
+are calm - no attacks, item uses or damage for two seconds - the mod holds
+one bottle, presses Q once (the vanilla drop) and gives you your held item
+back. One bottle per pass, a gray chat line each time.
+
+- only the bare bottle item is matched: **potions are never dropped** - a
+  water bottle is a potion item, not a bottle.
+- no inventory screen is opened and the held-item swap is verified before
+  the drop: if you moved things mid-drop, the op aborts with nothing lost.
+- off when you set `dropEmptyBottles: false`.
 
 ## The repair macro key
 
@@ -134,13 +181,22 @@ shown by `/armorrepair status`. Highlights:
 | --- | --- | --- |
 | `inputMode` | `exe` | `exe` = external helper (recommended), `packet` = legacy |
 | `command` | `/repair hand` | the command the macro key press sends while the piece is held |
-| `successPattern` | SkyPVP line | regex matched against the server's reply |
 | `cooldownTicks` | `20` | anti-spam cooldown after every flow |
 | `requireDoublePress` | `true` | the repair key must be pressed twice (safety) |
-| `preferHealPotion` | `true` | select the hotbar splash healing potion afterwards |
+| `repairSlot` | `3` | the hotbar slot the repair flow uses (1-9) |
+| `autoWearBack` | `true` | re-equip the piece when your repair lands (false = hold-only) |
+| `repairWaitTicks` | `200` | how long the wear-back watch waits (10 s) |
+| `wearBackOnTimeout` | `true` | re-equip unrepaired on timeout (with a warning) |
+| `autoRepairBelow` | `30` | auto-trigger the flow under this durability percent (0 = off) |
+| `autoRetryTicks` | `600` | backoff after an auto run without a confirmed repair |
+| `dropEmptyBottles` | `true` | hold-and-drop empty potion bottles when you are calm |
 | `guardInput` | `true` | block your clicks/keys on the flow's screens |
 | `debug` | `false` | verbose console narrative (`/armorrepair debug` toggles) |
 | `guiAssist` | `true` | packet-mode only: open the inventory screen around clicks |
+
+(`successPattern` / `failurePatterns` / `repairTimeoutTicks` /
+`preferHealPotion` are unused since v4.2.2 and kept for config
+compatibility.)
 
 ## Requirements / notes
 
@@ -172,7 +228,7 @@ Rebuild it from `native/ArmorRepairHelper.c` when the protocol changes:
 x86_64-w64-mingw32-clang -O2 -Wall -Wextra -static \
     -o ArmorRepairHelper.exe native/ArmorRepairHelper.c -luser32
 bash native/protocol_test.sh        # protocol regression test (mock build)
-bash headless/run.sh                # headless END-TO-END test (212 checks:
+bash headless/run.sh                # headless END-TO-END test (297 checks:
                                     #   the real flow engine vs the simulator)
 ```
 
