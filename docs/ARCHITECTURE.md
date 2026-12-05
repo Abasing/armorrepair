@@ -1,9 +1,11 @@
 # Architecture
 
-ArmorRepair is a client-side Forge 1.8.9 mod that repairs ONE equipped armor
-piece per keypress through the server's repair command. This document
-describes how the pieces fit together; the postmortems and hard facts behind
-the design live in [ENGINEERING_LOG.md](ENGINEERING_LOG.md).
+ArmorRepair is a client-side Forge 1.8.9 mod that moves ONE equipped armor
+piece per keypress into an empty hotbar slot and holds it there for the
+player to repair by hand (v4.2.2 hold-only flow; the 4.2.1 automatic
+command stage is gone). This document describes how the pieces fit
+together; the postmortems and hard facts behind the design live in
+[ENGINEERING_LOG.md](ENGINEERING_LOG.md).
 
 ```
 net.zaminmc.armorrepair
@@ -31,7 +33,7 @@ headless/                        (NOT in the jar - the end-to-end test rig)
  │                         retained-event merge + per-VK dedup
  ├─ SimGame                faithful vanilla-1.8.9-mechanics simulator (implements GamePort)
  ├─ SimLink                the fake exe (implements HelperLink) + fault injection
- ├─ HeadlessTest           16 scenarios / 228 checks driving the REAL NativeFlow
+ ├─ HeadlessTest           16 scenarios / 212 checks driving the REAL NativeFlow
  └─ run.sh                 compile + run (also runs in CI on every push)
 native/
  ├─ ArmorRepairHelper.c    the helper exe source (protocol v4)

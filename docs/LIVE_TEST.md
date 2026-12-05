@@ -1,6 +1,6 @@
 # Windows live validation - the `/armorrepair test` runbook
 
-The headless suite (228 checks, `headless/run.sh`) proves the flow logic
+The headless suite (212 checks, `headless/run.sh`) proves the flow logic
 against a 1:1 model of every layer - the OS message queue, the LWJGL
 `PeekMessage`/`TranslateMessage` pump, the WindowsKeyboard retained-event
 merge, the vanilla 1.8.9 routing (see
@@ -14,8 +14,8 @@ run of `/armorrepair test` on a real Windows client closes the remaining
 
 | Audit item (unverified) | Closed by live evidence of |
 | --- | --- |
-| PostMessageW key delivery | the inventory opening on its own (E), the command going out on its own from one macro key press (TAB) |
-| SendInput cursor move | the armor piece swapping out and back (the hover verification only passes over the correct slot) |
+| PostMessageW key delivery | the inventory opening on its own (E), the piece landing in the hotbar and the held slot selecting itself (the digit keys) |
+| SendInput cursor move | the armor piece swapping out (the hover verification only passes over the correct slot) |
 | Uniform-DPI coordinates | a PASS at your display scaling (record it) |
 | Mixed-DPI multi-monitor | a PASS with the second monitor attached (record per-monitor scaling) |
 | Focus behavior | the flow completing with the window foregrounded |
@@ -73,25 +73,24 @@ not mod-side calls:
 1. the inventory opens by itself (the real E key), the cursor moves to
    the armor piece, the piece swaps into the empty hotbar slot, the
    inventory closes (C0D);
-2. the hotbar selection jumps to the piece (the real digit key, C09);
-3. the repair-macro key is pressed for real (TAB, one press) and the mod
-   itself sends `/repair hand` - no chat opens, nothing is typed (C01);
-4. the server repairs the piece (or answers with a denial);
-5. the piece is swapped back onto your body and the previously held
-   hotbar slot is re-selected.
+2. the hotbar selection jumps to the piece (the real digit key, C09) -
+   the piece is now HELD in your hand, and THAT IS ALL the flow does
+   (v4.2.2 hold-only: no macro press, no command, nothing is swapped
+   back, no potion is selected; your cursor is restored).
 
 The verdict arrives in chat, prefixed `[AR-TEST]` (green PASS / red
-FAIL / aqua info).
+FAIL / aqua info). The v4.2.2 PASS verdict is the hold itself: the piece
+was swapped into an empty staging slot and is HELD - after the verdict
+YOU repair it (one press of the TAB macro key or chat) and re-equip it
+by hand.
 
 ## 4. PASS criteria (all of them)
 
-- The verdict line reads **TEST PASS** (server repaired) or
-  **TEST PASS (exe mode)** - or, without the repair permission,
-  **TEST PASS ... only because this account lacks the repair
-  permission** (chain proven, armor rolled back).
-- The tested piece is back **on your body** - repaired (durability full)
-  when the server repaired it, or with its original damage after a
-  permission-denial pass.
+- The verdict line reads **TEST PASS** or **TEST PASS (exe mode)** - the
+  v4.2.2 PASS is the hold itself (the piece was swapped into an empty
+  staging slot and is HELD in your hand; no command was ever sent).
+- The tested piece is **in your hand** - in the empty hotbar slot the
+  flow picked, still with its original damage (YOU repair it now).
 - Your inventory is otherwise **exactly** as before: same items in the
   same slots, held slot unchanged (compare with the "before" screenshot).
 - No screen is left open.
@@ -126,65 +125,6 @@ Collect the log lines the same way as section 5 below (the pattern
 `ArmorRepair|AR-TEST|AR-DIAG|...`). Running diagnose at GUI scale 1, 2 and
 AUTO (and with/without an active potion effect) is the fastest way to
 characterize a machine's coordinate behavior - it moves nothing.
-
-## 4c. The reserved hotbar slot (v4.3.0): /armorrepair reserve
-
-The reserveHotbar feature changes WHERE the armor stages during a repair:
-`/armorrepair reserve 9` reserves hotbar slot 9, and the flow then swaps
-the armor with THAT slot even when it holds an item - the vanilla
-number-key swap relocates the displaced item to the first free inventory
-slot (hotbar scanned first, then the main inventory), and after the
-repair the swap-back leaves the reserved slot empty. Nothing else about
-the flow changes: same verified hover, same digit press over the armor
-slot, same macro key, same rollback discipline (a refused swap is a hard
-abort with nothing moved).
-
-Live verification checklist (enable with debug on for the narrative):
-
-1. `/armorrepair reserve 9` - chat confirms the reservation.
-2. Put any item into hotbar slot 9 (a potion, a sword - anything), keep at
-   least one other slot free anywhere in the inventory.
-3. Press the repair key twice (most damaged piece). Expected: the piece
-   swaps into slot 9, the displaced item appears in the first free main
-   inventory slot, the repair runs, the piece comes back and slot 9 ends
-   EMPTY. The displaced item STAYS where it moved (by design - vanilla).
-4. Fill the inventory completely (no free slot anywhere) with slot 9
-   occupied: the flow must refuse with the clean red line ("...free one
-   slot anywhere...") BEFORE opening the inventory - nothing pressed,
-   nothing moved.
-5. `/armorrepair reserve off` restores the v4.0 rule (an EMPTY hotbar slot
-   is required) - one press must show the old refusal message.
-6. With an active potion effect on (Strength etc.) repeat step 3 once -
-   the reserved swap must behave identically (the aim reads the LIVE
-   guiLeft/guiTop).
-
-## 4d. "Against The Odds" - hold on a failed repair (v4.3.0): /armorrepair hold
-
-Default ON. When a repair flow works up to the command stage but the
-REPAIR itself does not happen (server refusal, permission denial, the
-macro send never confirmed, or no reply within the timeout), the flow
-does NOT put the damaged piece back on the body. It keeps holding it in
-the staging hotbar slot, prints ONE clean red chat line with the reason
-and the slot, restores the cursor and stops - you repair and re-equip
-manually from that point. Failures BEFORE the command stage (helper
-death, hover/swap problems) still roll back, and /armorrepair test still
-rolls back for its verdict.
-
-Live verification checklist:
-
-1. `/armorrepair hold` - confirms the feature is on (green "enabled").
-2. Trigger a repair while the account lacks the repair permission (or
-   with an intentionally wrong `command` in the config, e.g. `/repairx`
-   - the server answers "unknown command"). Expected: the piece lands in
-   the staging slot, stays HELD there, the armor slot stays EMPTY and the
-   red line names the reason and the slot.
-3. Repair the held piece by hand (your usual command), wear it manually -
-   nothing else of the flow interferes.
-4. `/armorrepair hold off` - a failing repair rolls back onto the body
-   again (the pre-4.3.0 behaviour).
-5. `/armorrepair test` with hold ON and a refusing server: the verdict is
-   FAIL and the piece is rolled back onto the body (a test never leaves
-   the armor off).
 
 ## 5. Evidence to capture
 

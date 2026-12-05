@@ -235,6 +235,32 @@ the vanilla controller calls.
   (see the drift postmortem). Until this is proven on real hardware,
   treat mixed-DPI multi-monitor as UNVERIFIED, not as broken.
 
+## Postmortem: the 4.2.1 ghost item (why v4.2.2 sends no command)
+
+The live report on build 19 was precise: the flow did EVERYTHING - the
+piece came off, landed in the hotbar, was selected, the command went out
+on the macro key - and the piece was NEVER repaired. The same command,
+typed by the PLAYER while holding the piece by hand, always repaired it.
+The mod held the piece, the server said "repaired your item in hand" -
+and the held item kept its damage.
+
+Diagnosis (by elimination, on the live log): the three actions that make
+up the automatic flow - the mode-2 swap, the held-item change (C09) and
+the command (C01) - all land inside ONE server tick batch on a
+custom-core server. The server's repair handler resolves "the item in
+hand" from a snapshot that predates the held change: it repairs a ghost
+of the pre-flow held slot and the sync overwrites nothing. The player's
+own sequence works because their held change has a full round-trip to
+settle before the command is even possible.
+
+The fix that cannot race: send nothing. v4.2.2 ends the flow at the hold
+- the piece sits in the player's hand, the PLAYER presses the macro key
+(their own held change, their own timing) and the server sees exactly
+what it sees for a human. The command stage, the reply matching, the
+swap-back and the potion select were removed from both input modes; the
+verified-hover safety chain, the guarded screens and the rollback paths
+are unchanged.
+
 ## Postmortem: the 4.2.0-14 hover failure (the potion-effect GUI shift)
 
 THE root cause of the months-long "cursor moves but no slot is hovered"
@@ -603,7 +629,7 @@ precise:
    only scans WORN armor - the flow cannot re-trigger on the piece it is
    holding; the cooldown still gates the next deliberate press.
 
-Pinned by the suite (434 checks): refusal/timeout/unrelated-line/
+Pinned by the suite: refusal/timeout/unrelated-line/
 macro-failure scenarios assert the hold end state (piece in staging,
 armor slot empty, held slot stays, heldOnFailure carried, exactly one
 digit press); test-mode rollback pinned; the packet-mode driver runs the

@@ -3,50 +3,42 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
-## [4.3.0] - unreleased
+## [4.2.2] - unreleased
 
-### Added
+THE v4.2.1 live report, in one line: the flow did EVERYTHING - and the piece
+was never repaired, while the same command typed by the PLAYER holding the
+piece always worked. The fix that cannot race: **send nothing**.
 
-- **"Against The Odds" - hold the piece when the REPAIR itself fails**
-  (`/armorrepair hold [on|off]`, config `holdOnRepairFailure`, default
-  ON): when the flow worked up to the command stage but the repair did
-  not happen - the server refused the command, denied the permission,
-  the macro send was never confirmed, or no reply arrived within the
-  timeout - the flow does NOT re-wear the damaged piece anymore. It
-  keeps HOLDING it in the staging hotbar slot (no swap-back, no held
-  restore, no potion select), prints ONE clean red chat line naming the
-  reason and the exact slot ("Repair failed (helmet): ... - the piece is
-  HELD in your hand (hotbar slot 9): repair it and re-equip it
-  manually."), restores the player's cursor and stops; the cooldown runs
-  as usual. Failures BEFORE the command stage (helper death, hover/swap
-  problems, a filled staging slot) still roll back exactly as before,
-  `/armorrepair test` still rolls back for its verdict, and a dead or
-  disconnected player still goes through the catastrophic path. Pinning:
-  the refusal/timeout/unrelated-line/macro-failure scenarios now assert
-  the hold end state, a new test-mode scenario pins the preserved
-  rollback, and two new packet-mode scenarios drive the REAL brain
-  state machine end to end (hold on refusal; the reserved slot through
-  the packet path) - suite grows to 434 checks.
+### Changed
 
-- **reserveHotbar** (`/armorrepair reserve [1-9|off]`, config
-  `reserveHotbarSlot`, default off): reserve ONE hotbar slot as the
-  dedicated staging slot for the armor piece. With `reserve 9` the flow
-  swaps the armor with hotbar slot 9 EVEN WHEN IT HOLDS AN ITEM - the
-  vanilla number-key swap moves the displaced item to the first free
-  inventory slot (hotbar scanned first, then the main inventory) and the
-  swap-back after the repair leaves the reserved slot empty. No more
-  hunting for an empty hotbar slot mid-fight. Guards that keep it safe:
-  when the reserved slot holds an item, at least one other empty
-  inventory slot must exist (the displaced item's relocation target) -
-  a completely full inventory refuses cleanly BEFORE anything is pressed;
-  the reserved slot must have a keyboard binding the helper can press;
-  a refused swap is diagnosed precisely ("reserved hotbar 9 still holds
-  its previous item") instead of the impossible-in-reserved-mode
-  "hotbar slot is empty". A displaced item that is another piece of the
-  SAME armor type is exchanged directly into the armor slot (vanilla's
-  two-way path) and swapped back out during the restore.
-  Default OFF: without a reserved slot the v4.0 rule stands (an EMPTY
-  hotbar slot is required) - existing behaviour is unchanged.
+- **HOLD-ONLY FLOW - the mod puts the piece in your hand and stops.** The
+  repair keybind (default Y, twice - double-press safety unchanged) now
+  does exactly TWO things: it swaps the most damaged worn piece into an
+  EMPTY hotbar slot (the build-19 rule, re-checked at press time) and
+  selects that slot - the piece is HELD in your hand. THAT IS ALL. No
+  repair command is sent (the 4.2.1 ghost-item failure: the command never
+  repaired the mod-held piece - a desync between the swap / held-change /
+  command inside one tick batch), nothing is swapped back and no splash
+  healing potion is selected. YOU repair the piece yourself - one press of
+  the macro key (default TAB) or plain chat, exactly the command that
+  always worked when YOU held the piece - and re-equip it by hand when you
+  are done. Everything that made the flow safe is unchanged: the verified
+  hover before every key press, the guarded screens, the cursor restore,
+  the pre-hold rollback (a filled staging slot, a refused swap, helper
+  death and a dead player still roll back exactly as before).
+- `/armorrepair test`: the PASS verdict is the hold itself (there is no
+  reply chain left to prove); a FAIL still rolls the armor back.
+
+### Removed
+
+- the automatic repair command stage, the server-reply matching
+  (`successPattern` / `failurePatterns` / `repairTimeoutTicks` are unused
+  and kept for config compatibility), the swap-back and the potion select
+  (`preferHealPotion` unused as well) - in BOTH input modes: the exe flow
+  ends at the hold digit and the packet-mode brain ends at the held-slot
+  selection. The macro keybind (TAB) is unchanged and is now purely the
+  player's own manual repair key; the helper exe is untouched (4.1.1,
+  byte-identical, protocol unchanged).
 
 ## [4.2.1] - 2026-12-03 (builds 1.8.9-18/19)
 

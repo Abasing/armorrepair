@@ -4,24 +4,27 @@
 [![release](https://github.com/Abasing/armorrepair/actions/workflows/release.yml/badge.svg)](https://github.com/Abasing/armorrepair/actions/workflows/release.yml)
 
 Client-side armor repair keybind for Forge 1.8.9. Press the repair key
-(default **Y**, twice - see the double-press safety) and the mod repairs
-exactly ONE armor piece - the most damaged one you are wearing - through the
-server's `/repair hand` command, then puts it back on and selects your splash
-healing potion. Nothing automatic, nothing silent: every repair is a
-deliberate keypress.
+(default **Y**, twice - see the double-press safety) and the mod moves
+exactly ONE armor piece - the most damaged one you are wearing - into an
+empty hotbar slot and puts it in your hand. **That is all it does (v4.2.2
+hold-only flow): no repair command is sent, nothing is swapped back - YOU
+repair the piece (macro key or chat) and re-equip it.** Nothing automatic,
+nothing silent: every action is a deliberate keypress.
 
-**v4.2.0:** the repair command is sent with ONE real key press - the mod's
-repair-macro keybind (default **TAB**, rebindable). The helper exe presses
-the key and the mod itself sends `/repair hand` exactly like a chat Enter
-would - no chat screen, no typing, nothing to mis-type. The mod is a pure
-coordinator otherwise: the external helper exe performs every game-visible
-action at the OS level, including opening the inventory with the real E
-key; a headless end-to-end test (246 checks) runs the real flow engine
-against a two-layer simulator of the OS/LWJGL input layer and the vanilla
-mechanics on every push.
-**v4.0.0** removed the automatic durability
-scan (manual repairs only). The [CHANGELOG](CHANGELOG.md) has the full
-history.
+**v4.2.2:** the flow ends at the hold. The 4.2.1 automatic repair is gone:
+on the live server the mod-sent command never repaired the mod-held piece
+(the "ghost item" desync), while the same command always worked when the
+PLAYER held the piece - so the mod now stops right there and leaves the
+rest to you. The macro keybind (default **TAB**, rebindable) is your own
+manual repair key: one real press sends `/repair hand` exactly like a chat
+Enter would - no chat screen, no typing, nothing to mis-type. The mod is a
+pure coordinator otherwise: the external helper exe performs every
+game-visible action at the OS level, including opening the inventory with
+the real E key; a headless end-to-end test (212 checks) runs the real flow
+engine against a two-layer simulator of the OS/LWJGL input layer and the
+vanilla mechanics on every push. **v4.0.0** removed the automatic
+durability scan (manual repairs only). The [CHANGELOG](CHANGELOG.md) has
+the full history.
 
 - [How it works](#how-it-works)
 - [The repair keybind](#the-repair-keybind)
@@ -51,7 +54,7 @@ Two input modes, selected by `inputMode` in the config:
   `PlayerControllerMP.windowClick` mode-2 swaps, C09 held-item changes and
   `sendChatMessage` inside a vanilla C16/C0D inventory-screen session.
 
-In exe mode the flow is:
+In exe mode the flow is (v4.2.2 - it ENDS at the hold):
 
 ```
 double-Y (the keybind)
@@ -61,13 +64,11 @@ double-Y (the keybind)
  ├─ digit key                                 <- vanilla mode-2 swap packet
  ├─ inventory key pressed again               <- vanilla close path (C0D)
  ├─ digit key                                 <- vanilla selects the slot (C09)
- ├─ MACRO key pressed (TAB)                   <- one real press; the mod sends
- │                                              "/repair hand" itself (C01,
- │                                              the chat-Enter mirror) - no
- │                                              chat screen is ever opened
- ├─ server confirms (chat pattern or durability sync)
- ├─ the same verified swap puts the piece back on
- └─ the splash healing potion is selected; your cursor returns where it was
+ └─ the piece is HELD in your hand - STOP.    <- no command, no swap-back,
+                                                no potion; your cursor is
+                                                restored and YOU repair the
+                                                piece (TAB or chat) and
+                                                re-equip it by hand
 ```
 
 While the flow's own screens are open, your clicks are dead and your keys
@@ -92,9 +93,9 @@ Default **Y**, rebindable under Options > Controls > Armor Repair.
 ## The repair macro key
 
 Default **TAB**, rebindable under Options > Controls > Armor Repair (the
-same category). A real press - yours, or the one the helper exe posts
-mid-flow - sends the configured command (`command`, default `/repair hand`)
-IMMEDIATELY, exactly like typing it into the chat and pressing Enter:
+same category). A real press - yours, while YOU hold the piece - sends the
+configured command (`command`, default `/repair hand`) IMMEDIATELY, exactly
+like typing it into the chat and pressing Enter:
 same packet (`C01PacketChatMessage`), built by the same vanilla code path
 (Forge's `GuiScreen.sendChatMessage`), with the command in your chat
 up-arrow history. No chat screen is opened, nothing is typed, nothing can
@@ -171,7 +172,7 @@ Rebuild it from `native/ArmorRepairHelper.c` when the protocol changes:
 x86_64-w64-mingw32-clang -O2 -Wall -Wextra -static \
     -o ArmorRepairHelper.exe native/ArmorRepairHelper.c -luser32
 bash native/protocol_test.sh        # protocol regression test (mock build)
-bash headless/run.sh                # headless END-TO-END test (228 checks:
+bash headless/run.sh                # headless END-TO-END test (212 checks:
                                     #   the real flow engine vs the simulator)
 ```
 

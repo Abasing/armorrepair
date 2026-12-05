@@ -9,62 +9,47 @@ import net.zaminmc.armorrepair.RepairBrain;
  * THE HEADLESS LIVE TEST - runs the REAL exe-flow engine ({@link NativeFlow},
  * the exact class that ships in the jar) end to end against the
  * {@link SimGame} vanilla-mechanics simulator, through every scenario that
- * ever failed live:
+ * ever failed live. v4.2.2: the whole suite is re-pointed at the HOLD-ONLY
+ * contract - the flow moves the piece into the staging slot, holds it, and
+ * STOPS; no command is ever sent, nothing is swapped back and no potion is
+ * selected, in EVERY scenario, exe mode AND packet mode:
  *
- *   1. happy path            - server repairs + chat reply
- *   2. durability sync       - server repairs without any reply line
- *   3. permission denial     - rollback, the chain itself proven
- *   4. server refusal        - rollback on a failure-pattern reply
- *   5. silent server         - timeout rollback
- *   6. HOVER DRIFT           - the v3 live bug: wrong coordinates must mean
+ *   1. happy hold            - the piece ends HELD in the staging slot,
+ *                              damage untouched, no command, no macro press
+ *   2. garbage WINRECT       - the live 4.2.0-13 regression: insane window
+ *                              geometry must be refused before anything moves
+ *   3. POTION SHIFT          - the live 4.2.0-14 regression: the verified
+ *                              hover must land on the REAL (shifted) slot
+ *  3b. legacy centering      - the deliberately-wrong transform must fail
+ *                              safely (no digit pressed, nothing moved)
+ *   4. HOVER DRIFT           - the v3 live bug: wrong coordinates must mean
  *                              a hard abort, never a pressed digit
- *   7. MACRO PRESS SWALLOWED - the macro key press ticks the keybind but
- *                              the send never happens (another mod, focus):
- *                              the v4.2.1 direct-mirror fallback sends the
- *                              identical C01 once and the flow completes
- *  7b. MACRO KEYBIND SILENT - THE LIVE 4.2.0-17 REGRESSION: the posted
- *                              key press never ticks the keybind at all
- *                              (15/15 flows, "no send recorded"); the
- *                              fallback must carry the flow, and a
- *                              straggler keybind tick afterwards must NOT
- *                              double-send the C01
- *  7c. MACRO FALLBACK REFUSED - the fallback is refused too: clean abort
- *                              with the stage diagnostics, NOTHING sent
- *  7d. HOVER REFUSAL TRANSIENT - the helper answers the live "ERR MOVE
- *                              <target> <parked cursor>" refusal: the flow
- *                              must re-aim and retry, never die on the
- *                              first refusal (two live CATASTROPHICs)
- *   8. helper dies mid-flow  - restart + rollback through the exe
- *   9. player dies mid-flow  - catastrophic path with a manual-action note
- *  10. brain-level gating    - piece selection, no-empty-hotbar refusal
- *  11. STAGING OCCUPIED      - a pickup fills the staging slot before the
- *                              unequip digit: hard abort, NOTHING pressed,
- *                              the foreign item never displaced
- *  12. RESTORE SLOT OCCUPIED - the armor slot is filled again before the
- *                              restore digit: no press, no displacement,
- *                              manual-action note
- *  13. UNRELATED SUCCESS LINE- a success-looking chat line that arrives
- *                              before the command was sent must NOT confirm
- *                              anything (the reply queue is cleared right
- *                              before the macro key press)
- *  14. PUMP SEMANTICS        - the OS/LWJGL layer itself (WinPump): the
- *                              merged key events (T, TAB, E), the WM_CHAR-only
- *                              typing, the per-VK auto-repeat dedup, and
- *                              the rejected keyed-char design doubling
- *                              every character - the source-level verdict
- *                              on PostMessageW/TranslateMessage/WM_CHAR,
- *                              pinned as assertions
- *  15. MACRO WRONG COMMAND   - the drain sends a DIFFERENT command (a
- *                              mid-flow config reload): the exact-string
- *                              verification refuses to confirm it; the
- *                              flow aborts unconfirmed and rolls back
- *  16. MACRO KEYBIND         - the v4.2.0 macro end to end: one TAB press,
- *                              one merged event, one C01, no chat screen
- *                              ever opened by the flow, drain semantics
- *  17. DIAGNOSE              - the v4.3.0 cursor-only diagnostic: the real
- *                              pipeline aims the (shifted!) helmet slot, the
- *                              game must recognize slot 5 as hovered, and
- *                              NOTHING may be pressed, swapped or sent
+ *  4b. HOVER REFUSAL         - the live "ERR MOVE" transient: re-aim and
+ *                              retry, never die on the first refusal
+ *   5. helper dies mid-flow  - restart + rollback through the exe
+ *   6. player dies mid-flow  - deterministic death right after the unequip:
+ *                              catastrophic path with a manual-action note
+ *   7. STAGING OCCUPIED      - a pickup fills the staging slot before the
+ *                              unequip digit: hard abort, NOTHING pressed
+ *   8. RESTORE SLOT OCCUPIED - the rollback's restore finds the armor slot
+ *                              filled: no press, no displacement, manual note
+ *   9. PUMP SEMANTICS        - the OS/LWJGL layer itself (WinPump): merged
+ *                              key events, WM_CHAR-only typing, dedup, the
+ *                              rejected keyed-char design
+ *  10. MACRO KEYBIND         - the player's own MANUAL repair key: one TAB
+ *                              press, one merged event, one C01, no chat
+ *                              screen ever opened
+ *  11. DIAGNOSE              - the cursor-only diagnostic: the real pipeline
+ *                              aims the (shifted!) helmet slot and NOTHING
+ *                              may be pressed, swapped or sent
+ *  12. brain gating          - piece selection, no-empty-hotbar refusal, and
+ *                              the held-piece no-retrigger pin (a HELD piece
+ *                              never re-triggers a flow - only worn pieces
+ *                              are scanned)
+ *  13. PACKET HOLD           - the packet-mode brain end to end: one swap
+ *                              click, the piece HELD, sendChat NEVER called
+ *  14. PACKET REJECT         - the packet-mode brain under a refused swap:
+ *                              rollback, held slot restored, clean failure
  *
  * The click-safety invariant is asserted after EVERY scenario: a digit key
  * may only ever be pressed while the game itself reports the TARGET armor
@@ -84,35 +69,22 @@ public final class HeadlessTest {
         System.out.println("real engine: NativeFlow + InputGuard + WinKeys + RepairBrain"
                 + " (the classes from build/classes/main, no stubs of the flow logic)\n");
 
-        scenarioHappyChatReply();
+        scenarioHappyHold();
         scenarioGarbageWinRect();
         scenarioPotionEffectShift();
         scenarioPotionShiftLegacyCentering();
-        scenarioHappyDurabilitySync();
-        scenarioPermissionDenied();
-        scenarioServerRefusal();
-        scenarioTestModeStillRollsBack();
-        scenarioSilentServer();
-        scenarioHoldPacketMode();
-        scenarioReservedPacketMode();
         scenarioHoverDrift();
-        scenarioMacroSwallowed();
-        scenarioMacroKeybindNeverTicks();
-        scenarioMacroFallbackRefused();
         scenarioHoverRefusalTransient();
         scenarioHelperDiesMidFlow();
         scenarioPlayerDiesMidFlow();
         scenarioStagingOccupiedAtPress();
         scenarioRestoreSlotOccupied();
-        scenarioReservedSlotHappy();
-        scenarioReservedSlotNoRoom();
-        scenarioReservedSlotRefusedSwap();
-        scenarioUnrelatedSuccessLine();
         scenarioPumpSemantics();
-        scenarioMacroWrongCommand();
         scenarioMacroKeybind();
         scenarioDiagnoseHover();
         scenarioBrainGating();
+        scenarioPacketHold();
+        scenarioPacketReject();
 
         System.out.println();
         for (String f : failureLines) {
@@ -136,7 +108,15 @@ public final class HeadlessTest {
         }
     }
 
-    private static void scenarioHappyChatReply() throws Exception {
+    /**
+     * THE v4.2.2 CONTRACT, end to end: the flow moves the most damaged piece
+     * into the staging slot and holds it - and STOPS. The helmet must end up
+     * in hotbar slot 9 (container slot 44) with its damage UNTOUCHED (no
+     * command was ever sent), the armor slot must be empty (nothing was
+     * swapped back), the staging slot must be the held one (no potion was
+     * selected) and the macro key must never be pressed by the flow.
+     */
+    private static void scenarioHappyHold() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
         SimLink link = new SimLink(game);
@@ -146,33 +126,41 @@ public final class HeadlessTest {
         flow.run();
         RepairBrain.NativeResult r = cap.result;
 
-        check("happy: success", r != null && r.success);
-        check("happy: helmet repaired and equipped",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 0);
-        check("happy: staging hotbar slot empty again", game.slots[44] == null);
-        check("happy: held slot is the splash potion (hotbar 1)", game.currentItem == 1);
-        check("happy: exactly one command reached the server",
-                game.serverReceived.size() == 1 && "/repair hand".equals(game.serverReceived.get(0)));
-        check("happy: vanilla open packet sent by the real E-key path",
+        check("happy hold: success", r != null && r.success);
+        check("happy hold: the helmet is HELD in the staging slot - damage UNTOUCHED"
+                        + " (no command was ever sent)",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
+        check("happy hold: the armor slot is empty (nothing was swapped back)",
+                game.slots[5] == null);
+        check("happy hold: the staging slot is the held slot (hotbar 8)",
+                game.currentItem == 8);
+        check("happy hold: NO command reached the server (v4.2.2 hold-only flow)",
+                game.serverReceived.isEmpty());
+        check("happy hold: vanilla open packet sent by the real E-key path",
                 hasEvent(game, "C16 OPEN_INVENTORY"));
-        check("happy: vanilla close packet sent (twice: after unequip and re-equip)",
-                countEvents(game, "C0D CloseWindow(0)") == 2);
-        check("happy: held-item packets (C09) sent by the real digit path",
-                hasEvent(game, "C09 held 8") && hasEvent(game, "C09 held 1"));
-        check("happy: command packet (C01) built by the chat-Enter mirror path",
-                hasEvent(game, "C01 ChatMessage \"/repair hand\""));
-        check("happy: the flow NEVER opened the chat (v4.2.0: no chat screen at all)",
-                countEvents(game, "open chat") == 0);
-        check("happy: exactly ONE macro key press, arriving as ONE merged TAB event"
-                        + " (key=15 down=1 char=9)",
-                countRawEvents(link, "key=15 down=1") == 1
-                        && hasRawEvent(link, "key=15 down=1 char=9"));
-        check("happy: no standalone keycode-0 event was ever delivered (the flow"
-                        + " types nothing)",
+        check("happy hold: vanilla close packet sent ONCE (the unequip screen only)",
+                countEvents(game, "C0D CloseWindow(0)") == 1);
+        check("happy hold: held-item packet (C09) sent by the real digit path",
+                hasEvent(game, "C09 held 8"));
+        check("happy hold: no potion was ever selected (the v4.2.1 stage is gone)",
+                !hasEvent(game, "C09 held 1"));
+        check("happy hold: no command packet (C01) was ever built",
+                !hasEvent(game, "C01 ChatMessage"));
+        check("happy hold: exactly ONE digit press (the unequip - no restore)",
+                game.digitPressesInInventory.size() == 1);
+        check("happy hold: the macro key was NEVER pressed by the flow",
+                countRawEvents(link, "key=15 down=1") == 0);
+        check("happy hold: no standalone keycode-0 event was ever delivered",
                 countRawEvents(link, "key=0 down=1") == 0);
-        checkSafety(game, 5, "happy");
-        checkUntouched(game, "happy");
+        check("happy hold: the player's cursor was restored",
+                game.cursorX == 600 && game.cursorY == 400);
+        check("happy hold: no screen left open",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        check("happy hold: no input guard left active",
+                !InputGuard.isActive());
+        checkSafety(game, 5, "happy hold");
+        checkUntouched(game, "happy hold");
         game.shutdown();
     }
 
@@ -259,7 +247,7 @@ public final class HeadlessTest {
      *
      * The simulator models the shift INDEPENDENTLY (SimGame.guiLeft), and
      * this scenario proves the fixed pipeline lands the verified hover on
-     * the REAL (shifted) slot and completes the repair with the effect on.
+     * the REAL (shifted) slot and completes the HOLD with the effect on.
      */
     private static void scenarioPotionEffectShift() throws Exception {
         SimGame game = new SimGame();
@@ -275,16 +263,15 @@ public final class HeadlessTest {
         check("potion shift: success with the effect active", r != null && r.success);
         check("potion shift: the container really is re-anchored (shifted right)",
                 game.guiLeft() == 160 + (SimGame.GUI_W - 176 - 200) / 2);
-        check("potion shift: helmet repaired and equipped",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 0);
+        check("potion shift: the helmet is HELD in the staging slot (damage untouched)",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
         check("potion shift: every inventory digit was pressed over the REAL"
                         + " (shifted) helmet slot",
-                game.digitPressesInInventory.size() == 2
-                        && game.digitPressesInInventory.get(0)[1] == 5
-                        && game.digitPressesInInventory.get(1)[1] == 5);
-        check("potion shift: exactly one command reached the server",
-                game.serverReceived.size() == 1);
+                game.digitPressesInInventory.size() == 1
+                        && game.digitPressesInInventory.get(0)[1] == 5);
+        check("potion shift: NO command reached the server (hold-only flow)",
+                game.serverReceived.isEmpty());
         checkSafety(game, 5, "potion shift");
         checkUntouched(game, "potion shift");
         game.shutdown();
@@ -332,232 +319,6 @@ public final class HeadlessTest {
         game.shutdown();
     }
 
-    private static void scenarioHappyDurabilitySync() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.serverDelayMs = 40;
-        // REPAIR_HELD already syncs durability; make the chat reply invisible
-        // to the success pattern by... it matches, so instead verify the
-        // durability-drop confirmation path explicitly: silent REPLY but
-        // repaired item. Simplest faithful form: the server repairs and
-        // never pushes a chat line (some cores do exactly that).
-        game.serverMode = SimGame.ServerMode.SILENT;
-        // ... but SILENT does not repair either. Repair WITHOUT a reply:
-        game.serverMode = SimGame.ServerMode.REPAIR_HELD;
-        // emulate a core that repairs without chatting by swallowing pushes:
-        // easiest - set the success pattern to something that never matches
-        // and rely on the durability drop (the server still pushes, but the
-        // flow must confirm via damage before the reply is even read).
-        // -> handled by using a brain with an empty success pattern.
-        SimLink link = new SimLink(game);
-        Capture cap = new Capture();
-        RepairBrain brain = brainWithSuccessPattern(160, "");
-        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("durability sync: success", r != null && r.success);
-        check("durability sync: confirmed by the durability drop",
-                r != null && r.sawDurabilityDrop);
-        check("durability sync: helmet repaired and equipped",
-                game.slots[5] != null && game.slots[5].damage == 0);
-        checkSafety(game, 5, "durability sync");
-        checkUntouched(game, "durability sync");
-        game.shutdown();
-    }
-
-    private static void scenarioPermissionDenied() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.serverMode = SimGame.ServerMode.PERMISSION_DENIED;
-        SimLink link = new SimLink(game);
-        Capture cap = new Capture();
-        // v4.3.0: a permission denial in a TEST flow still rolls back (the
-        // verdict needs a neutral end state); a REAL repair would HOLD the
-        // piece (see scenarioHoldOnServerRefusal).
-        NativeFlow flow = new NativeFlow(brainTest(160), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("permission: flow failed", r != null && !r.success);
-        check("permission: counts as permission-pass (the chain works)",
-                r != null && r.permissionPass);
-        check("permission: armor rolled back damaged",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 200);
-        check("permission: command still reached the server",
-                game.serverReceived.contains("/repair hand"));
-        check("permission: held slot restored", game.currentItem == 0);
-        checkSafety(game, 5, "permission");
-        checkUntouched(game, "permission");
-        game.shutdown();
-    }
-
-    /**
-     * v4.3.0 "Against The Odds": a server REFUSAL at the command stage
-     * HOLDS the piece - no re-wear, no held restore, no potion select. The
-     * staging slot keeps the damaged piece, the armor slot stays empty, and
-     * the result carries heldOnFailure so the brain prints the red line.
-     */
-    private static void scenarioServerRefusal() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.serverMode = SimGame.ServerMode.REFUSE;
-        SimLink link = new SimLink(game);
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("refusal: flow failed", r != null && !r.success);
-        check("refusal: not a permission pass", r != null && !r.permissionPass);
-        check("refusal: HOLDING - the damaged piece stays in the staging slot",
-                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
-                        && game.slots[44].damage == 200);
-        check("refusal: the armor slot is EMPTY (the piece was NOT re-worn)",
-                game.slots[5] == null);
-        check("refusal: the held slot STAYS on the staging slot",
-                game.currentItem == 8);
-        check("refusal: the result carries heldOnFailure + the HELD note",
-                r != null && r.heldOnFailure && r.note != null
-                        && r.note.startsWith("HELD"));
-        check("refusal: exactly ONE digit press (no swap-back)",
-                game.digitPressesInInventory.size() == 1);
-        check("refusal: the command reached the server",
-                game.serverReceived.contains("/repair hand"));
-        checkSafety(game, 5, "refusal");
-        checkUntouched(game, "refusal");
-        game.shutdown();
-    }
-
-    private static void scenarioSilentServer() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.serverMode = SimGame.ServerMode.SILENT;
-        SimLink link = new SimLink(game);
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brain(20), game, link, 0, 8, 0,   // 1 s timeout
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("silent: flow failed on the timeout", r != null && !r.success
-                && r.failReason != null && r.failReason.contains("no server reply"));
-        check("silent: HOLDING the damaged piece (no re-wear)",
-                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
-                        && game.slots[44].damage == 200);
-        check("silent: the armor slot is EMPTY", game.slots[5] == null);
-        check("silent: the held slot STAYS on the staging slot",
-                game.currentItem == 8);
-        check("silent: heldOnFailure carried",
-                r != null && r.heldOnFailure);
-        checkSafety(game, 5, "silent");
-        checkUntouched(game, "silent");
-        game.shutdown();
-    }
-
-    /**
-     * The /armorrepair test contract is UNCHANGED by the v4.3.0 hold: a
-     * test flow still rolls back on a server refusal (the verdict needs a
-     * neutral end state - a diagnostic must never leave the armor off).
-     */
-    private static void scenarioTestModeStillRollsBack() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.serverMode = SimGame.ServerMode.REFUSE;
-        SimLink link = new SimLink(game);
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brainTest(160), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("test rollback: flow failed", r != null && !r.success);
-        check("test rollback: no permission pass", r != null && !r.permissionPass);
-        check("test rollback: NOT held - the piece is BACK ON THE BODY",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 200);
-        check("test rollback: staging slot empty again", game.slots[44] == null);
-        check("test rollback: held slot restored", game.currentItem == 0);
-        check("test rollback: heldOnFailure NOT set", r != null && !r.heldOnFailure);
-        checkSafety(game, 5, "test rollback");
-        checkUntouched(game, "test rollback");
-        game.shutdown();
-    }
-
-    /**
-     * v4.3.0 hold, driven through the REAL RepairBrain packet-mode state
-     * machine (the legacy fallback path): a server refusal at the command
-     * stage holds the piece - exactly one swap ever clicked, no re-wear,
-     * the red hold line printed through Output.chatLine.
-     */
-    private static void scenarioHoldPacketMode() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.serverMode = SimGame.ServerMode.REFUSE;
-        PacketDriver out = new PacketDriver(game);
-        RepairBrain brain = brain(160);
-        String reason = brain.requestManualRepair(simSnapshot(game), out, false);
-        check("packet hold: flow started", reason == null);
-        runPacketFlow(brain, game, out);
-        check("packet hold: flow ended", !brain.isBusy());
-        check("packet hold: exactly ONE swap was ever clicked (no swap-back)",
-                out.swaps == 1);
-        check("packet hold: the damaged piece stays in the staging slot",
-                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
-                        && game.slots[44].damage == 200);
-        check("packet hold: the armor slot is EMPTY (no re-wear)",
-                game.slots[5] == null);
-        check("packet hold: the held slot STAYS on the staging slot",
-                game.currentItem == 8);
-        check("packet hold: the red hold line was printed",
-                hasChatLine(out, "fail", "HELD in your hand"));
-        game.shutdown();
-    }
-
-    /**
-     * The v4.3.0 reserveHotbar through the REAL packet-mode brain, end to
-     * end: the occupied reserved slot is used as staging, the displaced
-     * item relocates (vanilla mode-2), the server repairs the held piece
-     * and the restore empties the reserved slot again.
-     */
-    private static void scenarioReservedPacketMode() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.slots[44] = new SimGame.Stack(777, 1, 0, 0);   // junk in reserved slot 9
-        PacketDriver out = new PacketDriver(game);
-        RepairBrain brain = brainReservedPacket(160, 9);
-        String reason = brain.requestManualRepair(simSnapshot(game), out, false);
-        check("packet reserve: flow started", reason == null);
-        runPacketFlow(brain, game, out);
-        check("packet reserve: flow ended", !brain.isBusy());
-        check("packet reserve: exactly TWO swaps (unequip + re-equip)",
-                out.swaps == 2);
-        check("packet reserve: the helmet is repaired and back on the body",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 0);
-        check("packet reserve: the reserved slot is EMPTY again",
-                game.slots[44] == null);
-        check("packet reserve: the displaced item relocated to container slot 18",
-                game.slots[18] != null && game.slots[18].id == 777);
-        check("packet reserve: heal potion selected at the end",
-                game.currentItem == 1);
-        check("packet reserve: the success line was printed",
-                hasChatLine(out, "success", "Repaired helmet"));
-        checkUntouched(game, "packet reserve");
-        game.shutdown();
-    }
-
-    /**
-     * THE v3 LIVE BUG, as a permanent regression test: when the hover lands
-     * on the wrong slot (drifting coordinates, moved window, wrong math),
-     * the flow must HARD ABORT - never press the digit, never touch any
-     * item. In 3.0.0 this exact situation swapped inventory items into the
-     * hotbar on the live server.
-     */
     private static void scenarioHoverDrift() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
@@ -584,143 +345,6 @@ public final class HeadlessTest {
         game.shutdown();
     }
 
-    /**
-     * THE v4.2.0 MACRO FAILURE MODE (recoverable since v4.2.1): the macro
-     * key press TICKS the keybind but the send never happens (rebound
-     * key, another mod consuming the keybind action, a focus oddity).
-     * v4.2.0 died here ("nothing was confirmed"); v4.2.1 falls back to
-     * ONE direct client-thread send of the same chat-Enter mirror -
-     * exactly one C01, verified through the same MacroSend marker, the
-     * flow completes with nothing else changed.
-     */
-    private static void scenarioMacroSwallowed() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        SimLink link = new SimLink(game);
-        game.swallowMacroPress = true;   // the press ticks, the drain never sends
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("macro swallowed: the flow SUCCEEDS through the direct mirror",
-                r != null && r.success);
-        check("macro swallowed: exactly ONE command reached the server",
-                game.serverReceived.size() == 1
-                        && "/repair hand".equals(game.serverReceived.get(0)));
-        check("macro swallowed: the C01 went out through the direct-mirror fallback",
-                hasEvent(game, "C01 ChatMessage \"/repair hand\" (direct-mirror fallback)"));
-        check("macro swallowed: the drain itself never sent (no MACRO send event)",
-                !hasEvent(game, "MACRO send"));
-        check("macro swallowed: helmet repaired and equipped",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 0);
-        check("macro swallowed: staging slot empty again", game.slots[44] == null);
-        checkSafety(game, 5, "macro swallowed");
-        checkUntouched(game, "macro swallowed");
-        game.shutdown();
-    }
-
-    /**
-     * THE LIVE 4.2.0-17 WINDOWS REGRESSION (15/15 flows died at the macro
-     * step with "no send recorded"): the posted macro key press NEVER
-     * ticks the keybind - every GUI-consumed exe input lands (E, digits),
-     * the no-screen armor-held select lands, but the macro TAB press is
-     * eaten between PostMessage and KeyBinding.onTick (OptiFine/5zig/mkb
-     * patch that exact surface). The v4.2.1 direct-mirror fallback must
-     * carry the flow - and a straggler keybind tick AFTER the fallback
-     * sent must be consumed by the drain WITHOUT a second C01.
-     */
-    private static void scenarioMacroKeybindNeverTicks() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        final SimLink link = new SimLink(game);
-        game.eatMacroKeyEvents = true;   // the posted press never ticks the keybind
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("keybind silent: the flow SUCCEEDS through the direct mirror",
-                r != null && r.success);
-        check("keybind silent: exactly ONE command reached the server",
-                game.serverReceived.size() == 1
-                        && "/repair hand".equals(game.serverReceived.get(0)));
-        check("keybind silent: the C01 went out through the direct-mirror fallback",
-                hasEvent(game, "C01 ChatMessage \"/repair hand\" (direct-mirror fallback)"));
-        check("keybind silent: the macro key press WAS posted through the exe",
-                anyStartsWith(link.sent, "key 0x9"));
-        check("keybind silent: helmet repaired and equipped",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 0);
-        check("keybind silent: staging slot empty again", game.slots[44] == null);
-        checkSafety(game, 5, "keybind silent");
-        checkUntouched(game, "keybind silent");
-
-        // the double-send race: a straggler keybind tick after the fallback
-        // sent (the press finally landing, or the player tapping the key)
-        // must be consumed by the drain without sending again
-        game.eatMacroKeyEvents = false;
-        game.lwjglEvent(game.macroKey, true, (char) 0, false);
-        game.applyDeferredKeybinds();
-        check("keybind silent: a straggler press after the fallback does NOT double-send",
-                game.serverReceived.size() == 1);
-        game.shutdown();
-    }
-
-    /**
-     * The fallback refused too (a screen opened at send time, or the
-     * client thread is gone): the OLD contract survives - clean abort,
-     * rollback, NOTHING sent - and the abort message now carries the
-     * drain's stage diagnostics instead of a bare "no send recorded".
-     */
-    private static void scenarioMacroFallbackRefused() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        SimLink link = new SimLink(game);
-        game.eatMacroKeyEvents = true;    // the posted press never ticks
-        game.refuseDirectSend = true;     // the fallback is refused too
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("fallback refused: flow failed", r != null && !r.success);
-        check("fallback refused: the abort names the failed send AND the stage diagnostics",
-                r != null && r.failReason != null
-                        && r.failReason.contains("did not send")
-                        && r.failReason.contains("nothing was confirmed")
-                        && r.failReason.contains("macro diagnostics"));
-        check("fallback refused: NOTHING reached the server",
-                game.serverReceived.isEmpty());
-        check("fallback refused: the macro key press WAS attempted through the exe",
-                anyStartsWith(link.sent, "key 0x9"));
-        check("fallback refused: HOLDING - the piece stays in the staging slot",
-                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
-                        && game.slots[44].damage == 200);
-        check("fallback refused: the armor slot is EMPTY (no re-wear)",
-                game.slots[5] == null);
-        check("fallback refused: the held slot STAYS on the staging slot",
-                game.currentItem == 8);
-        check("fallback refused: heldOnFailure carried",
-                r != null && r.heldOnFailure);
-        checkSafety(game, 5, "fallback refused");
-        checkUntouched(game, "fallback refused");
-        game.shutdown();
-    }
-
-    /**
-     * THE LIVE 4.2.0-17 HOVER REFUSALS: the helper answered "ERR MOVE
-     * <target> <parked cursor>" ("ERR MOVE 936 457 960 591") when the
-     * readback caught the cursor before the injected move was applied or
-     * while the player's own hand was moving it - and one refusal killed
-     * the flow (two live CATASTROPHICs were rollbacks hitting a refusal).
-     * The flow must re-aim and retry: the first refusals are absorbed and
-     * the repair completes exactly as a clean run would.
-     */
     private static void scenarioHoverRefusalTransient() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
@@ -734,13 +358,14 @@ public final class HeadlessTest {
 
         check("hover refusal: the flow SUCCEEDS (transient refusals retried)",
                 r != null && r.success);
-        check("hover refusal: exactly ONE command reached the server",
-                game.serverReceived.size() == 1
-                        && "/repair hand".equals(game.serverReceived.get(0)));
-        check("hover refusal: helmet repaired and equipped",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 0);
-        check("hover refusal: staging slot empty again", game.slots[44] == null);
+        check("hover refusal: NO command reached the server (hold-only flow)",
+                game.serverReceived.isEmpty());
+        check("hover refusal: the helmet is HELD in the staging slot (damage untouched)",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 200);
+        check("hover refusal: the armor slot is empty", game.slots[5] == null);
+        check("hover refusal: the staging slot is the held slot",
+                game.currentItem == 8);
         checkSafety(game, 5, "hover refusal");
         checkUntouched(game, "hover refusal");
         game.shutdown();
@@ -774,26 +399,29 @@ public final class HeadlessTest {
         game.shutdown();
     }
 
+    /**
+     * DETERMINISTIC player death: the player dies the moment the unequip
+     * inventory opens (synchronously, inside the hook - no racy timing).
+     * The engine's verified-hover loop does not consult the player, so the
+     * unequip digit is still pressed and the piece lands in the staging
+     * slot; the very next player check (after the swap) aborts, the
+     * rollback sees a dead player and must take the catastrophic path:
+     * the piece stays in the staging slot (a dead player cannot swap) and
+     * the note demands manual action.
+     */
     private static void scenarioPlayerDiesMidFlow() throws Exception {
         final SimGame game = new SimGame();
         game.standardBody();
-        game.serverMode = SimGame.ServerMode.SILENT;   // keeps the flow in phase C
         final SimLink link = new SimLink(game);
-        Thread killer = new Thread(new Runnable() {
+        game.onInventoryOpen = new Runnable() {
             public void run() {
-                try {
-                    Thread.sleep(300);        // armor is off, flow waits for the reply
-                } catch (InterruptedException ignored) {
-                }
-                game.playerAlive = false;
+                game.playerAlive = false;   // dies while the inventory is open
             }
-        });
-        killer.start();
+        };
         Capture cap = new Capture();
         NativeFlow flow = new NativeFlow(brain(20), game, link, 0, 8, 0,
                 game.armorView(0), cap, false);
         flow.run();
-        killer.join();
         RepairBrain.NativeResult r = cap.result;
 
         check("player death: flow failed", r != null && !r.success);
@@ -802,6 +430,7 @@ public final class HeadlessTest {
         check("player death: the armor is still in the staging hotbar slot "
                 + "(documented behavior - a dead player cannot swap)",
                 game.slots[44] != null && game.slots[44].id == SimGame.HELMET);
+        check("player death: no command was sent", game.serverReceived.isEmpty());
         game.shutdown();
     }
 
@@ -850,18 +479,22 @@ public final class HeadlessTest {
     }
 
     /**
-     * Same rule for the restore direction: the armor slot must still be
-     * EMPTY when the restore digit is pressed, or the press would displace
-     * whatever appeared there. The flow must not press, must not displace
-     * the foreign item, and must end with an explicit manual-action note
-     * (the armor stays in the staging slot - the safe place it already is).
+     * The rollback's restore direction (v4.2.2: the restore only ever runs
+     * on the rollback path): the helper dies right after the unequip, the
+     * rollback restarts it and opens the inventory for the restore - and
+     * the armor slot is filled again before the restore digit. The flow
+     * must not press, must not displace the foreign item, and must end
+     * with an explicit manual-action note (the armor stays in the staging
+     * slot - the safe place it already is).
      */
     private static void scenarioRestoreSlotOccupied() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
         SimLink link = new SimLink(game);
-        // the armor slot is filled again right before the restore opens its
-        // inventory (and stays filled for the rollback attempt as well)
+        // the helper dies right after the unequip digit (rollback territory)
+        link.failAfterCommands = 5;
+        // ... and the armor slot is filled again right before the ROLLBACK's
+        // inventory opens (and stays filled for any further attempt)
         final int[] opens = {0};
         game.onInventoryOpen = new Runnable() {
             public void run() {
@@ -885,185 +518,18 @@ public final class HeadlessTest {
                 game.slots[44] != null && game.slots[44].id == SimGame.HELMET);
         check("restore occupied: no item was ever relocated",
                 !hasEvent(game, "relocated"));
-        check("restore occupied: the repair itself reached the server",
-                game.serverReceived.contains("/repair hand"));
+        check("restore occupied: no command was sent (hold-only flow)",
+                game.serverReceived.isEmpty());
         game.shutdown();
     }
 
     /**
-     * v4.3.0 reserveHotbar - THE FEATURE, end to end: the reserved hotbar
-     * slot 9 HOLDS an item, the flow still repairs the helmet through it.
-     * Vanilla mode-2 relocates the displaced item to the first free main
-     * inventory slot (hotbar scanned first - all hotbar slots are occupied,
-     * so container slot 18 gets it); the repaired helmet comes back and the
-     * reserved slot ends EMPTY. Nothing else moves.
-     */
-    private static void scenarioReservedSlotHappy() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.slots[44] = new SimGame.Stack(777, 1, 0, 0);   // junk in reserved slot 9
-        SimLink link = new SimLink(game);
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brainReserved(160, 9), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("reserved happy: flow succeeded", r != null && r.success);
-        check("reserved happy: helmet repaired and back on the body",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 0);
-        check("reserved happy: the reserved slot 9 is EMPTY again (pure end state)",
-                game.slots[44] == null);
-        check("reserved happy: the displaced item relocated to the first free"
-                        + " main inventory slot (container slot 18)",
-                game.slots[18] != null && game.slots[18].id == 777);
-        check("reserved happy: exactly ONE relocation happened",
-                countEventsContaining(game, "relocated") == 1);
-        check("reserved happy: repair command reached the server",
-                game.serverReceived.contains("/repair hand"));
-        check("reserved happy: heal potion selected at the end", game.currentItem == 1);
-        checkSafetyRelocationAware(game, 5, 1, "reserved happy");
-        checkUntouched(game, "reserved happy");
-        game.shutdown();
-    }
-
-    /**
-     * The reserveHotbar guard: an OCCUPIED reserved slot with a COMPLETELY
-     * full inventory has nowhere to relocate the displaced item - vanilla
-     * would silently refuse the swap. The flow must refuse cleanly BEFORE
-     * pressing anything.
-     */
-    private static void scenarioReservedSlotNoRoom() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.slots[44] = new SimGame.Stack(777, 1, 0, 0);   // junk in reserved slot 9
-        for (int i = 18; i < 36; i++) game.slots[i] = new SimGame.Stack(300 + i, 1, 0, 0);
-        SimLink link = new SimLink(game);
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brainReserved(160, 9), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("no room: flow failed", r != null && !r.success);
-        check("no room: the abort names the missing relocation target",
-                r != null && r.failReason != null && r.failReason.contains("nowhere to go"));
-        check("no room: NOTHING was pressed", game.digitPressesInInventory.isEmpty());
-        check("no room: no item was ever relocated",
-                !hasEventContaining(game, "relocated"));
-        check("no room: the junk stayed in the reserved slot",
-                game.slots[44] != null && game.slots[44].id == 777);
-        check("no room: armor never left the body",
-                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
-                        && game.slots[5].damage == 200);
-        check("no room: no command was sent", game.serverReceived.isEmpty());
-        check("no room: the failed flow still closed its screen",
-                game.screenKind() == GamePort.SCREEN_NONE);
-        game.shutdown();
-    }
-
-    /**
-     * The reserved slot with a REFUSING server: the swap never applies, the
-     * reserved slot still holds its previous item, and the abort must say
-     * exactly that (not the pre-4.3.0 "hotbar slot is empty" diagnosis,
-     * which is impossible in the reserved mode).
-     */
-    private static void scenarioReservedSlotRefusedSwap() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.slots[44] = new SimGame.Stack(777, 1, 0, 0);
-        game.serverMode = SimGame.ServerMode.SWAP_REFUSED;
-        SimLink link = new SimLink(game);
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brainReserved(160, 9), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("refused swap: flow failed", r != null && !r.success);
-        check("refused swap: the abort names the unchanged reserved slot",
-                r != null && r.failReason != null && r.failReason.contains("did not apply"));
-        check("refused swap: the digit WAS pressed (verified hover)",
-                !game.digitPressesInInventory.isEmpty());
-        check("refused swap: the reserved slot kept its item",
-                game.slots[44] != null && game.slots[44].id == 777);
-        check("refused swap: armor still on the body",
-                game.slots[5] != null && game.slots[5].damage == 200);
-        check("refused swap: no relocation happened",
-                !hasEventContaining(game, "relocated"));
-        check("refused swap: no command was sent", game.serverReceived.isEmpty());
-        check("refused swap: the failed flow still closed its screen",
-                game.screenKind() == GamePort.SCREEN_NONE);
-        game.shutdown();
-    }
-
-    /**
-     * The reply queue can carry lines that arrived while the flow was still
-     * swapping (teammates, broadcasts). A success-looking line that arrives
-     * BEFORE the command was sent must never confirm a repair: the queue is
-     * cleared right before Enter. Proven against a SILENT server - the flow
-     * must time out and roll back, not report a success that never happened.
-     */
-    private static void scenarioUnrelatedSuccessLine() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        game.serverMode = SimGame.ServerMode.SILENT;
-        SimLink link = new SimLink(game);
-        // a teammate's success-looking line lands in the queue while the
-        // flow is still swapping (long before the command exists)
-        final int[] opens = {0};
-        game.onInventoryOpen = new Runnable() {
-            public void run() {
-                if (++opens[0] == 1) NativeFlow.REPLY_QUEUE.add(
-                        "Your item in hand has been repaired.");
-            }
-        };
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brain(20), game, link, 0, 8, 0,   // 1 s timeout
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("unrelated line: flow FAILED (no false success)", r != null && !r.success);
-        check("unrelated line: the failure is the timeout, not the success path",
-                r != null && r.failReason != null && r.failReason.contains("no server reply"));
-        check("unrelated line: HOLDING the damaged piece (no re-wear)",
-                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
-                        && game.slots[44].damage == 200);
-        check("unrelated line: the armor slot is EMPTY", game.slots[5] == null);
-        check("unrelated line: the held slot STAYS on the staging slot",
-                game.currentItem == 8);
-        check("unrelated line: the command was sent exactly ONCE (no duplicate retries)",
-                game.serverReceived.size() == 1 && "/repair hand".equals(game.serverReceived.get(0)));
-        checkSafety(game, 5, "unrelated line");
-        checkUntouched(game, "unrelated line");
-        game.shutdown();
-    }
-
-    /**
-     * THE SOURCE-LEVEL PostMessageW/TranslateMessage VERDICT, pinned as
-     * assertions over the modeled OS/LWJGL layer (WinPump: the thread
-     * message queue, the PeekMessage/TranslateMessage/DispatchMessage pump,
-     * WindowsKeyboard's retained-event merge and per-VK dedup):
-     *
-     *   - the T that opens the chat arrives as ONE COMBINED event (keycode
-     *     20 AND char 't'): TranslateMessage synthesizes the WM_CHAR for the
-     *     posted WM_KEYDOWN, the pump dispatches it right after, and the
-     *     retained-event merge absorbs it into the key event - so the 't'
-     *     can never type into the freshly opened chat field (the event was
-     *     consumed in-game, before the screen existed);
-     *   - typed text (MCHAR = WM_CHAR only) lands as standalone keycode-0
-     *     events and types EXACTLY ONCE - there is no WM_KEYDOWN for
-     *     TranslateMessage to double;
-     *   - a repeated WM_KEYDOWN for a VK already down is dropped by the
-     *     per-VK dedup, while its synthesized repeat WM_CHAR lands
-     *     standalone (auto-repeat typing, no second key event);
-     *   - the REJECTED design (WM_KEYDOWN + WM_CHAR per typed character,
-     *     see WinPump.postKeyedCharRun) demonstrably DOUBLES every
-     *     character: the synthesized char rides the merged key event (typed
-     *     through GuiTextField's default case) while the explicit char
-     *     lands as its own event (typed through keyTyped(char, 0)).
+     * PUMP SEMANTICS - the OS/LWJGL layer itself (WinPump), pinned as
+     * assertions: the merged key events (T, TAB, E), the WM_CHAR-only
+     * typing, the per-VK auto-repeat dedup, and the rejected keyed-char
+     * design doubling every character - the source-level verdict on
+     * PostMessageW/TranslateMessage/WM_CHAR. The TAB section doubles as
+     * the manual macro key's pump-level contract.
      */
     private static void scenarioPumpSemantics() {
         SimGame game = new SimGame();
@@ -1117,8 +583,8 @@ public final class HeadlessTest {
                 game.screenKind() == GamePort.SCREEN_INVENTORY);
 
         // ---- v4.2.0: the MACRO key (TAB) - the same merge semantics, and
-        // the same keybind polling the chat opens through, now sends the
-        // command directly through the handler's client-tick drain
+        // the same keybind polling the chat opens through; v4.2.2: this is
+        // the PLAYER's manual repair key - the flow never presses it
         pump.postKey(0x1B);   // ESC closes the inventory (GuiContainer.keyTyped)
         check("pump: ESC closed the inventory",
                 game.screenKind() == GamePort.SCREEN_NONE);
@@ -1134,7 +600,7 @@ public final class HeadlessTest {
         check("pump: no chat screen was ever opened by the macro press",
                 game.screenKind() == GamePort.SCREEN_NONE
                         && countEvents(game, "open chat") == openChats);
-        check("pump: the drain recorded the send for the flow's verification",
+        check("pump: the drain recorded the send (the verification surface)",
                 MacroSend.arrivedAfter(0, "/repair hand"));
         pump.postKey(0x09);   // a second press is a second command - vanilla
                               // keybind semantics (like typing it twice)
@@ -1144,56 +610,11 @@ public final class HeadlessTest {
     }
 
     /**
-     * THE v4.2.0 EXACT-STRING GUARD, end to end: the handler's drain sends
-     * a DIFFERENT command than the flow expects (a mid-flow config reload
-     * is the only way this can happen in production) - the MacroSend
-     * verification must refuse to confirm the foreign send, the flow must
-     * abort UNCONFIRMED and roll back. The wrong command itself still
-     * reaches the server (a sent packet cannot be unsent) - the safety
-     * property is that the flow never reports a success it did not verify.
-     */
-    private static void scenarioMacroWrongCommand() throws Exception {
-        SimGame game = new SimGame();
-        game.standardBody();
-        SimLink link = new SimLink(game);
-        game.macroSendOverride = "/repair all";   // a reload swapped cfg.command
-        Capture cap = new Capture();
-        NativeFlow flow = new NativeFlow(brain(160), game, link, 0, 8, 0,
-                game.armorView(0), cap, false);
-        flow.run();
-        RepairBrain.NativeResult r = cap.result;
-
-        check("wrong command: flow failed", r != null && !r.success);
-        check("wrong command: the abort names the recorded foreign send",
-                r != null && r.failReason != null
-                        && r.failReason.contains("did not send")
-                        && r.failReason.contains("/repair all"));
-        check("wrong command: the foreign command went out but was NEVER confirmed",
-                game.serverReceived.size() == 1
-                        && "/repair all".equals(game.serverReceived.get(0)));
-        check("wrong command: no /repair hand was ever sent by this flow",
-                !game.serverReceived.contains("/repair hand"));
-        check("wrong command: HOLDING - the piece stays in the staging slot",
-                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
-                        && game.slots[44].damage == 200);
-        check("wrong command: the armor slot is EMPTY (no re-wear)",
-                game.slots[5] == null);
-        check("wrong command: the held slot STAYS on the staging slot",
-                game.currentItem == 8);
-        check("wrong command: heldOnFailure carried",
-                r != null && r.heldOnFailure);
-        checkSafety(game, 5, "wrong command");
-        checkUntouched(game, "wrong command");
-        game.shutdown();
-    }
-
-    /**
-     * THE v4.2.0 MACRO KEYBIND, end to end (the feature the user asked
-     * for): a real press of the macro key - the player's own or the exe
-     * flow's - sends the configured command exactly once, with no chat
-     * screen ever opened. Pinned: the merged TAB event, the C01 built by
-     * the chat-Enter mirror, the MacroSend marker, and the vanilla gating
-     * (a press while a screen is up is swallowed, never queued).
+     * THE PLAYER'S OWN MANUAL REPAIR KEY (v4.2.2: the flow never presses
+     * the macro key - it is YOUR key): one TAB press in game sends the
+     * configured command exactly once through the drain, with no chat
+     * screen ever opened; a press while a screen is open is swallowed by
+     * the vanilla keybind gating, exactly like every other keybind.
      */
     private static void scenarioMacroKeybind() throws Exception {
         SimGame game = new SimGame();
@@ -1210,7 +631,7 @@ public final class HeadlessTest {
                         && "/repair hand".equals(game.serverReceived.get(0)));
         check("macro: the C01 event carries the exact command",
                 hasEvent(game, "C01 ChatMessage \"/repair hand\""));
-        check("macro: the marker recorded it (the flow's verification surface)",
+        check("macro: the marker recorded it (the verification surface)",
                 MacroSend.arrivedAfter(0, "/repair hand"));
         check("macro: no chat screen involved", !hasEvent(game, "open chat"));
 
@@ -1234,7 +655,7 @@ public final class HeadlessTest {
     }
 
     /**
-     * THE v4.3.0 CURSOR-ONLY DIAGNOSTIC, end to end against the simulator -
+     * THE CURSOR-ONLY DIAGNOSTIC, end to end against the simulator -
      * with the potion-effect shift ACTIVE (the live failure condition), so
      * a diagnose PASS proves the corrected pipeline lands on the REAL slot.
      * The safety contract is absolute: no digit pressed in the inventory, no
@@ -1317,63 +738,74 @@ public final class HeadlessTest {
         check("gating: perfect armor -> nothing to repair",
                 "nothing to repair".equals(reason3));
 
-        // ---- v4.3.0 reserveHotbar gating --------------------------------
-        // reserved slot 9 with an OCCUPIED slot: the flow starts with the
-        // reserved slot as staging (this is the feature - no empty slot
-        // needed), provided one other inventory slot is free
+        // v4.2.2 pin: a HELD piece (sitting in the hotbar after a hold, not
+        // worn) never re-triggers a flow - the scan only looks at WORN
+        // pieces, so the player can keep repairing it by hand in peace
         started.clear();
-        RepairBrain brainRes = brainReserved(160, 9);
-        RepairBrain.ItemView[] resHotbar = standardHotbarFull();
-        RepairBrain.Snapshot resSnap = snapshot(resHotbar, true);
-        String reasonRes = brainRes.requestManualRepair(resSnap,
+        RepairBrain.ItemView[] held = standardHotbar();
+        held[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 200, 300);
+        RepairBrain.Snapshot heldSnap = snapshot(held, false);
+        String reason4 = brain(160).requestManualRepair(heldSnap,
                 new RecordingOutput(started), false);
-        check("reserve: occupied reserved slot starts the flow",
-                reasonRes == null && !started.isEmpty());
-        check("reserve: the RESERVED hotbar slot 9 used as staging",
-                !started.isEmpty() && started.get(0)[1] == 8);
-
-        // reserved slot 9 occupied + completely full inventory: clean refusal
-        // BEFORE anything happens (the displaced item has nowhere to go)
-        started.clear();
-        RepairBrain.ItemView[] mainFull = new RepairBrain.ItemView[27];
-        for (int i = 0; i < 27; i++) mainFull[i] = new RepairBrain.ItemView(400 + i, 1, 0, 0);
-        RepairBrain.Snapshot noRoom = snapshotWithMain(standardHotbarFull(), mainFull, true);
-        String reasonNoRoom = brainReserved(160, 9).requestManualRepair(noRoom,
-                new RecordingOutput(started), false);
-        check("reserve: full inventory refused with the clean reason",
-                "reserved slot no room".equals(reasonNoRoom) && started.isEmpty());
-
-        // reserved slot 9 EMPTY: pure two-way swap, starts fine even with a
-        // full hotbar
-        started.clear();
-        RepairBrain.ItemView[] resEmpty = standardHotbarFull();
-        resEmpty[8] = emptyView();
-        String reasonResEmpty = brainReserved(160, 9).requestManualRepair(
-                snapshot(resEmpty, true), new RecordingOutput(started), false);
-        check("reserve: empty reserved slot starts the flow",
-                reasonResEmpty == null && !started.isEmpty());
-
-        // reserved slot 9 occupied, one free MAIN slot: starts (relocation target)
-        started.clear();
-        RepairBrain.ItemView[] mainOneFree = new RepairBrain.ItemView[27];
-        for (int i = 0; i < 27; i++) mainOneFree[i] = new RepairBrain.ItemView(400 + i, 1, 0, 0);
-        mainOneFree[26] = emptyView();
-        String reasonResTarget = brainReserved(160, 9).requestManualRepair(
-                snapshotWithMain(standardHotbarFull(), mainOneFree, true),
-                new RecordingOutput(started), false);
-        check("reserve: one free main slot is a relocation target",
-                reasonResTarget == null && !started.isEmpty());
+        check("gating: a HELD piece (not worn) never re-triggers - nothing to repair",
+                "nothing to repair".equals(reason4) && started.isEmpty());
     }
 
-    /** snapshot() with a custom main inventory (27 entries, 0..26). */
-    private static RepairBrain.Snapshot snapshotWithMain(RepairBrain.ItemView[] hotbar,
-                                                         RepairBrain.ItemView[] main,
-                                                         boolean damagedArmor) {
-        RepairBrain.Snapshot base = snapshot(hotbar, damagedArmor);
-        return new RepairBrain.Snapshot(base.playerActive, base.canClick, base.invScreenOpen,
-                base.selectedHotbar, hotbar, main, base.armor, base.replies,
-                base.screenClear, base.nativeAvailable, base.hotbarKeyUsable,
-                base.healPotionSlot);
+    /**
+     * THE v4.2.2 PACKET-MODE CONTRACT, end to end: the brain (exe mode
+     * configured, but no helper available - the packet fallback) swaps the
+     * piece into the staging slot with ONE mode-2 click, holds it and
+     * STOPS. sendChat must NEVER be called - the hold-only flow has no
+     * command stage in packet mode either.
+     */
+    private static void scenarioPacketHold() {
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brain(160);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("packet hold: flow started", reason == null && brain.isBusy());
+        runPacketTicks(brain, sim, 200);
+        check("packet hold: the brain returned to IDLE", !brain.isBusy());
+        check("packet hold: exactly one swap click was sent (mode 2, armor slot)",
+                sim.swapClicks.size() == 1 && sim.swapClicks.get(0)[0] == 5
+                        && sim.swapClicks.get(0)[1] == 8);
+        check("packet hold: the piece is HELD in the staging slot",
+                sim.hotbar[8] != null && sim.hotbar[8].id == SimGame.HELMET
+                        && sim.currentItem == 8);
+        check("packet hold: the brain NEVER called sendChat (hold-only flow)",
+                sim.sentChats.isEmpty());
+        check("packet hold: the success chat line names the held slot",
+                !sim.chatKinds.isEmpty()
+                        && "success".equals(sim.chatKinds.get(sim.chatKinds.size() - 1))
+                        && sim.chatMessages.get(sim.chatMessages.size() - 1)
+                                .contains("hotbar slot 9"));
+        check("packet hold: the armor slot is empty in the final view",
+                sim.armor[3] != null && sim.armor[3].id == -1);
+    }
+
+    /**
+     * The packet-mode brain under a REFUSED swap (the server drops the
+     * mode-2 click): the brain must retry, give up, roll back to the exact
+     * pre-flow state (the armor is still equipped, the held slot restored)
+     * and print the failure line - and still never call sendChat.
+     */
+    private static void scenarioPacketReject() {
+        PacketSim sim = new PacketSim();
+        sim.rejectSwap = true;   // the server drops the mode-2 click
+        RepairBrain brain = brain(160);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("packet reject: flow started", reason == null && brain.isBusy());
+        runPacketTicks(brain, sim, 200);
+        check("packet reject: the brain returned to IDLE", !brain.isBusy());
+        check("packet reject: the armor is still equipped (nothing moved)",
+                sim.armor[3] != null && sim.armor[3].id == SimGame.HELMET);
+        check("packet reject: the held slot was restored",
+                sim.currentItem == 0);
+        check("packet reject: the failure chat line was printed",
+                !sim.chatKinds.isEmpty() && sim.chatKinds.contains("fail"));
+        check("packet reject: the brain NEVER called sendChat",
+                sim.sentChats.isEmpty());
+        check("packet reject: the staging slot stayed empty",
+                sim.hotbar[8] != null && sim.hotbar[8].id == -1);
     }
 
     // ------------------------------------------------------------- plumbing
@@ -1420,112 +852,88 @@ public final class HeadlessTest {
     }
 
     /**
-     * Drives the REAL RepairBrain packet-mode state machine against the
-     * SimGame inventory: clickSwap applies the vanilla mode-2 swap
-     * (SimGame.swapMode2, transcribed 1:1 from the decompiled source),
-     * setHeld changes the selection, sendChat reaches the fake server.
-     * The chat lines (kind + text) are recorded for the hold assertions.
+     * Minimal packet-mode world for the packet scenarios: a snapshot source
+     * plus the Output that mutates it. nativeAvailable is always false, so
+     * the brain runs its packet path (mode-2 clicks + C09) even though the
+     * settings say exe mode - exactly the helper-unavailable fallback.
      */
-    private static final class PacketDriver implements RepairBrain.Output {
-        final SimGame game;
-        final List<String> chat = new ArrayList<String>();
-        int swaps = 0;
+    private static final class PacketSim implements RepairBrain.Output {
+        final RepairBrain.ItemView[] hotbar = standardHotbar();
+        final RepairBrain.ItemView[] main = new RepairBrain.ItemView[27];
+        final RepairBrain.ItemView[] armor = new RepairBrain.ItemView[4];
+        int currentItem = 0;
+        boolean invOpen = false;
+        boolean rejectSwap = false;
+        final List<int[]> swapClicks = new ArrayList<int[]>();
+        final List<String> sentChats = new ArrayList<String>();
+        final List<String> chatKinds = new ArrayList<String>();
+        final List<String> chatMessages = new ArrayList<String>();
 
-        PacketDriver(SimGame game) {
-            this.game = game;
+        PacketSim() {
+            for (int i = 0; i < 27; i++) main[i] = emptyView();
+            armor[3] = new RepairBrain.ItemView(SimGame.HELMET, 1, 200, 300);
+            armor[2] = new RepairBrain.ItemView(SimGame.CHEST, 1, 100, 500);
+            armor[1] = new RepairBrain.ItemView(SimGame.LEGS, 1, 50, 450);
+            armor[0] = new RepairBrain.ItemView(SimGame.BOOTS, 1, 0, 400);
         }
 
-        public void clickSwap(int containerSlot, int hotbarIndex) {
-            swaps++;
-            game.swapMode2(containerSlot, hotbarIndex);
-            game.events.add("packet C0E click window=0 slot=" + containerSlot
-                    + " button=" + hotbarIndex + " mode=2");
-        }
-
-        public void setHeld(int hotbarIndex) {
-            game.currentItem = hotbarIndex;
-        }
-
-        public void sendChat(String message) {
-            game.serverReceived.add(message);
-            game.serverHandle(message);
-        }
-
-        public void openInventory() {
-            game.screen = GamePort.SCREEN_INVENTORY;
-        }
-
-        public void closeInventory() {
-            game.screen = GamePort.SCREEN_NONE;
+        RepairBrain.Snapshot snapshot() {
+            boolean[] keyUsable = new boolean[9];
+            for (int i = 0; i < 9; i++) keyUsable[i] = true;
+            return new RepairBrain.Snapshot(true, true, invOpen, currentItem,
+                    hotbar, main, armor, new String[0],
+                    !invOpen, false, keyUsable, 1);
         }
 
         public boolean startNativeFlow(int armorIndex, int hotbarE, RepairBrain.Snapshot s) {
-            return false; // packet mode never hands off to the exe
+            return false;   // no helper in the packet world
         }
 
         public void cancelNativeFlow() {
         }
 
+        public void clickSwap(int containerSlot, int hotbarIndex) {
+            swapClicks.add(new int[]{containerSlot, hotbarIndex});
+            if (rejectSwap) return;   // the server drops the click
+            if (containerSlot >= 5 && containerSlot <= 8) {
+                RepairBrain.ItemView tmp = armor[8 - containerSlot];
+                armor[8 - containerSlot] = hotbar[hotbarIndex];
+                hotbar[hotbarIndex] = tmp;
+            }
+        }
+
+        public void setHeld(int hotbarIndex) {
+            currentItem = hotbarIndex;
+        }
+
+        public void sendChat(String message) {
+            sentChats.add(message);
+        }
+
+        public void openInventory() {
+            invOpen = true;
+        }
+
+        public void closeInventory() {
+            invOpen = false;
+        }
+
         public void chatLine(String kind, String message) {
-            chat.add(kind + ": " + message);
+            chatKinds.add(kind);
+            chatMessages.add(message);
         }
 
         public void log(String level, String message) {
         }
 
         public void testLine(String kind, String message) {
-            chat.add("test/" + kind + ": " + message);
         }
     }
 
-    /** True when the driver recorded a chatLine of `kind` containing `needle`. */
-    private static boolean hasChatLine(PacketDriver out, String kind, String needle) {
-        for (String line : out.chat) {
-            if (line.startsWith(kind + ": ") && line.contains(needle)) return true;
-        }
-        return false;
-    }
-
-    /** A Snapshot view of the SimGame state (server-synced, like McPort). */
-    private static RepairBrain.Snapshot simSnapshot(SimGame game) {
-        RepairBrain.ItemView[] hotbar = new RepairBrain.ItemView[9];
-        for (int i = 0; i < 9; i++) hotbar[i] = game.hotbarView(i);
-        RepairBrain.ItemView[] main = new RepairBrain.ItemView[27];
-        for (int i = 0; i < 27; i++) {
-            SimGame.Stack s = game.slots[9 + i];
-            main[i] = s == null ? new RepairBrain.ItemView(-1, 0, 0, 0) : s.view();
-        }
-        RepairBrain.ItemView[] armor = new RepairBrain.ItemView[4];
-        for (int i = 0; i < 4; i++) armor[3 - i] = game.armorView(i); // 0=helmet..3=boots
-        List<String> replies = new ArrayList<String>();
-        String raw;
-        while ((raw = NativeFlow.REPLY_QUEUE.poll()) != null) {
-            replies.add(raw);
-        }
-        boolean[] keyUsable = new boolean[9];
-        for (int i = 0; i < 9; i++) keyUsable[i] = true;
-        int heal = -1;
-        for (int i = 0; i < 9; i++) {
-            if (game.slots[36 + i] != null && game.slots[36 + i].id == SimGame.POTION) {
-                heal = i;
-                break;
-            }
-        }
-        int kind = game.screenKind();
-        return new RepairBrain.Snapshot(game.playerActive(),
-                kind != GamePort.SCREEN_OTHER && kind != GamePort.SCREEN_CHAT,
-                kind == GamePort.SCREEN_INVENTORY,
-                game.heldSlot(), hotbar, main, armor,
-                replies.toArray(new String[replies.size()]),
-                kind == GamePort.SCREEN_NONE, false, keyUsable, heal);
-    }
-
-    /** Ticks the brain until the flow ends (bounded - failures must end too). */
-    private static void runPacketFlow(RepairBrain brain, SimGame game, PacketDriver out)
-            throws Exception {
-        for (int t = 0; t < 400 && brain.isBusy(); t++) {
-            brain.tick(simSnapshot(game), out);
-            Thread.sleep(10);   // the fake server replies after ~40 ms real time
+    /** Drives the packet-mode brain tick by tick over the sim world. */
+    private static void runPacketTicks(RepairBrain brain, PacketSim sim, int maxTicks) {
+        for (int i = 0; i < maxTicks && brain.isBusy(); i++) {
+            brain.tick(sim.snapshot(), sim);
         }
     }
 
@@ -1535,60 +943,16 @@ public final class HeadlessTest {
                 "(?i)(your item in hand has been repaired|has been repaired|repaired your)");
     }
 
-    /**
-     * A brain with /armorrepair test ARMED (brain.isTestRunning() = true):
-     * beginTest starts the flow machinery (exe handoff recorded by a
-     * RecordingOutput, brain parked in S_NATIVE) so a NativeFlow built on
-     * this brain takes the test-mode paths - the rollback-on-verdict
-     * contract, no hold.
-     */
-    private static RepairBrain brainTest(int repairTimeoutTicks) {
-        RepairBrain b = brain(repairTimeoutTicks);
-        String err = b.beginTest(snapshot(standardHotbar(), true),
-                new RecordingOutput(new ArrayList<int[]>()));
-        check("brainTest: the test flow armed", err == null);
-        return b;
-    }
-
-    /** Packet-mode brain (exeMode OFF) with the reserved slot enabled. */
-    private static RepairBrain brainReservedPacket(int repairTimeoutTicks, int reserveSlot) {
-        return new RepairBrain(new RepairBrain.Settings(
-                true, "/repair hand",
-                "(?i)(your item in hand has been repaired|has been repaired|repaired your)",
-                standardFailurePatterns(),
-                repairTimeoutTicks, 20, 4, 1, 1,
-                false, // humanize OFF - deterministic
-                true,  // guiAssist
-                false, // exeMode OFF - the packet path
-                true, reserveSlot));
-    }
-
-    /** Standard settings with the v4.3.0 reserveHotbar slot enabled. */
-    private static RepairBrain brainReserved(int repairTimeoutTicks, int reserveSlot) {
-        return new RepairBrain(new RepairBrain.Settings(
-                true, "/repair hand",
-                "(?i)(your item in hand has been repaired|has been repaired|repaired your)",
-                standardFailurePatterns(),
-                repairTimeoutTicks, 20, 4, 1, 1,
-                false, // humanize OFF - deterministic
-                true, true, true, reserveSlot));
-    }
-
-    /** The default failurePatterns list, shared by the settings builders. */
-    private static String[] standardFailurePatterns() {
-        return new String[]{
-                "do not have permission", "don't have permission",
-                "no permission", "not permitted", "command.notpermitted",
-                "permission denied", "insufficient permission",
-                "unknown command", "invalid command", "unknown or incomplete command",
-                "must be holding", "must hold", "nothing to repair",
-                "cannot repair", "can't repair", "cannot afford", "not enough"};
-    }
-
     private static RepairBrain brainWithSuccessPattern(int repairTimeoutTicks, String pattern) {
         return new RepairBrain(new RepairBrain.Settings(
                 true, "/repair hand", pattern,
-                standardFailurePatterns(),
+                new String[]{
+                        "do not have permission", "don't have permission",
+                        "no permission", "not permitted", "command.notpermitted",
+                        "permission denied", "insufficient permission",
+                        "unknown command", "invalid command", "unknown or incomplete command",
+                        "must be holding", "must hold", "nothing to repair",
+                        "cannot repair", "can't repair", "cannot afford", "not enough"},
                 repairTimeoutTicks, 20, 4, 1, 1,
                 false, // humanize OFF - deterministic
                 true, true, true));
@@ -1663,35 +1027,6 @@ public final class HeadlessTest {
         }
     }
 
-    /**
-     * v4.3.0 reserveHotbar edition of the click-safety invariant: the digit
-     * presses still all happen over the TARGET armor slot and every swap
-     * click still targets it - but the expected number of vanilla
-     * relocations (the displaced reserved-slot item) is ALLOWED and counted,
-     * any surplus relocation is still a hard failure.
-     */
-    private static void checkSafetyRelocationAware(SimGame game, int targetSlot,
-                                                   int allowedRelocations, String tag) {
-        check(tag + ": digit keys pressed with the inventory open: "
-                + game.digitPressesInInventory.size(),
-                !game.digitPressesInInventory.isEmpty());
-        for (int[] p : game.digitPressesInInventory) {
-            check(tag + ": digit press (vk 0x" + Integer.toHexString(p[0])
-                    + ", hotbar " + p[2] + ") was over the TARGET slot " + targetSlot
-                    + " (hovered " + p[1] + ")", p[1] == targetSlot);
-        }
-        for (String e : game.events) {
-            if (e.startsWith("C0E click")) {
-                boolean okSlot = e.contains("slot=" + targetSlot + " ");
-                check(tag + ": swap only ever targeted the armor slot (\"" + e + "\")", okSlot);
-            }
-        }
-        int relocations = countEventsContaining(game, "relocated");
-        check(tag + ": exactly " + allowedRelocations + " vanilla relocation(s)"
-                        + " (found " + relocations + ")",
-                relocations == allowedRelocations);
-    }
-
     /** Only the armor slot, the staging slot and the held selection change. */
     private static void checkUntouched(SimGame game, String tag) {
         check(tag + ": chest untouched",
@@ -1725,23 +1060,6 @@ public final class HeadlessTest {
         }
         return false;
     }
-
-    /** Contains-based event lookup (vanilla relocation log lines are indented). */
-    private static boolean hasEventContaining(SimGame game, String needle) {
-        for (String e : game.events) {
-            if (e.contains(needle)) return true;
-        }
-        return false;
-    }
-
-    /** Contains-based event count (vanilla relocation log lines are indented). */
-    private static int countEventsContaining(SimGame game, String needle) {
-        int n = 0;
-        for (String e : game.events) {
-            if (e.contains(needle)) n++;
-        }
-        return n;
- }
 
     private static int countEvents(SimGame game, String prefix) {
         int n = 0;
