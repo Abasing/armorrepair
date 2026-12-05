@@ -444,14 +444,16 @@ public class ArmorRepairHandler {
 
         @Override
         public boolean startNativeFlow(final int armorIndex, final int hotbarE,
+                                       final int fallbackSlot,
+                                       final RepairBrain.ItemView displacedView,
                                        RepairBrain.Snapshot snapshotAtStart) {
             if (!HelperBridge.isWindows()) return false;
             if (activeFlow.get() != null) return false;
             final RepairBrain.ItemView armorView =
                     snapshotAtStart.armor[3 - armorIndex];
             final int originalHeld = snapshotAtStart.selectedHotbar;
-            NativeFlow flow = new NativeFlow(brain, armorIndex, hotbarE, originalHeld,
-                    armorView, new NativeFlow.Listener() {
+            NativeFlow flow = new NativeFlow(brain, armorIndex, hotbarE, fallbackSlot,
+                    displacedView, originalHeld, armorView, new NativeFlow.Listener() {
                         public void onNativeFinished(RepairBrain.NativeResult result) {
                             pendingNativeResult = result;
                         }

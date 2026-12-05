@@ -38,6 +38,21 @@ import java.util.regex.PatternSyntaxException;
  * rolls back ONLY what was actually applied and cools down; it never
  * escalates to click types that could relocate items.
  *
+ * v4.3.0 REPAIR AUTOMATION (configurable, default on): the flow no longer
+ * ends at the hold. With autoWearBack the brain WATCHES the held piece's
+ * synced durability; the player's macro key (default TAB) repairs it and
+ * the moment the damage drops the piece is swapped back into its armor
+ * slot and the held item is restored. When nothing happens within
+ * repairWaitTicks the piece is re-equipped UNREPAIRED with a clear warning
+ * (armor off the body mid-fight is worse than armor on it unrepaired).
+ * The staging slot is the configured repairSlot (default 3): if it holds
+ * an item, that item is first swapped into the LAST empty hotbar slot and
+ * returned there after the wear-back - a deterministic relocation the
+ * player is told about, never vanilla's getFirstEmptyStack jump.
+ * With autoRepairBelow the flow also triggers ITSELF when the most
+ * damaged worn piece falls under the configured durability percent -
+ * with a chat hint BEFORE anything is swapped.
+ *
  * v4.0.0 spam protection: presses are drained by the keybind wrapper, a
  * short cooldown (cooldownTicks) runs after every flow, and requests while
  * a flow is running are dropped silently ("busy"). /armorrepair test keeps
@@ -177,10 +192,14 @@ public final class RepairBrain {
 
         /**
          * v3.0.0: launch the external-exe repair flow for one armor piece on
-         * the background executor. Returns false when the helper could not
-         * be started (the brain then falls back to the packet flow).
+         * the background executor. v4.3.0: the flow also relocates the
+         * staging slot's occupier when the configured repairSlot is occupied
+         * (fallbackSlot >= 0 with the displaced stack view) and puts it back
+         * after the wear-back. Returns false when the helper could not be
+         * started (the brain then falls back to the packet flow).
          */
-        boolean startNativeFlow(int armorIndex, int hotbarE, Snapshot snapshotAtStart);
+        boolean startNativeFlow(int armorIndex, int hotbarE, int fallbackSlot,
+                                ItemView displacedView, Snapshot snapshotAtStart);
 
         /** v3.0.0: cancel a running native flow (world/player changed). */
         void cancelNativeFlow();
@@ -249,11 +268,51 @@ public final class RepairBrain {
          */
         public final boolean preferHealPotion;
 
+        /**
+         * v4.3.0: the staging hotbar slot (0-8; the config stores 1-9).
+         * The piece is swapped into THIS slot. When it holds an item, that
+         * item first moves to the last empty hotbar slot (announced, and
+         * returned after the wear-back) - never a vanilla relocation jump.
+         */
+        public final int repairSlotIndex;
+        /**
+         * v4.3.0: watch the held piece after the swap and re-equip it
+         * automatically once its durability recovers (the player's macro key
+         * repair). false = the v4.2.2 hold-only flow.
+         */
+        public final boolean autoWearBack;
+        /**
+         * v4.3.0: how long the watch waits for the repair, in ticks
+         * (clamped to >= 60 = 3 s).
+         */
+        public final int repairWaitTicks;
+        /**
+         * v4.3.0: when the watch times out without a repair, re-equip the
+         * piece anyway (with a clear "NOT repaired" warning). false = keep
+         * holding it (the v4.2.2 behaviour) until the player does something.
+         */
+        public final boolean wearBackOnTimeout;
+        /**
+         * v4.3.0: start the flow automatically when the most damaged worn
+         * piece has LESS remaining durability than this percent (0 = off).
+         * A chat hint names the piece and the staging slot before anything
+         * is swapped.
+         */
+        public final int autoRepairBelowPct;
+        /**
+         * v4.3.0: after an automatic flow that ended WITHOUT a confirmed
+         * repair, wait this many ticks before the next automatic one
+         * (protects against a swap/hold/timeout loop mid-fight).
+         */
+        public final int autoRetryTicks;
+
         public Settings(boolean enabled, String command, String successPattern,
                         String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
                         int verifyDelayTicks, int stepDelayTicks, int settleTicks,
                         boolean humanize, boolean guiAssist, boolean exeMode,
-                        boolean preferHealPotion) {
+                        boolean preferHealPotion, int repairSlotIndex, boolean autoWearBack,
+                        int repairWaitTicks, boolean wearBackOnTimeout,
+                        int autoRepairBelowPct, int autoRetryTicks) {
             this.enabled = enabled;
             this.command = command;
             this.successPattern = successPattern == null ? "" : successPattern;
@@ -267,6 +326,12 @@ public final class RepairBrain {
             this.guiAssist = guiAssist;
             this.exeMode = exeMode;
             this.preferHealPotion = preferHealPotion;
+            this.repairSlotIndex = Math.max(0, Math.min(8, repairSlotIndex));
+            this.autoWearBack = autoWearBack;
+            this.repairWaitTicks = Math.max(60, repairWaitTicks);
+            this.wearBackOnTimeout = wearBackOnTimeout;
+            this.autoRepairBelowPct = Math.max(0, Math.min(99, autoRepairBelowPct));
+            this.autoRetryTicks = Math.max(0, autoRetryTicks);
         }
     }
 
@@ -275,7 +340,9 @@ public final class RepairBrain {
     private static final int
             S_IDLE = 0, S_MOVE = 1, S_VERIFY_MOVE = 2, S_RESTORE = 3,
             S_PAUSED = 4,
-            S_NATIVE = 5; // v3.0.0: the external exe runs the flow
+            S_NATIVE = 5, // v3.0.0: the external exe runs the flow
+            S_WATCH = 6,  // v4.3.0: piece held, watching for the repair
+            S_RELOCATE = 7; // v4.3.0: move the staging slot's occupier away first
 
     private final Settings cfg;
     private final Pattern successRegex;
@@ -328,22 +395,53 @@ public final class RepairBrain {
     private long flowStartedAt = -1;
     private String lastRejectHint = "";
 
+    // ---- v4.3.0 staging slot relocation (the configured slot was occupied) -
+    /** The stack that was in the staging slot before the flow (null = slot empty). */
+    private ItemView displaced;
+    /** The empty hotbar slot the displaced stack was moved to (-1 = none). */
+    private int fallbackSlot = -1;
+    /** The relocation click was applied (the stack is now in fallbackSlot). */
+    private boolean displacedMoved;
+
+    // ---- v4.3.0 wear-back watch ---------------------------------------------
+    /** Damage of the held piece when the watch started. */
+    private int watchStartDamage;
+    /** flowTick at which the watch gives up. */
+    private long watchDeadline;
+    /** How the watch ended: "repaired", "timeout", "player", "gone" or null. */
+    private String outcome;
+
+    // ---- v4.3.0 automatic trigger -------------------------------------------
+    /** The running/last flow was started by the auto trigger. */
+    private boolean autoRequested;
+    /** Earliest tick for the next automatic flow (backoff after failures). */
+    private long autoRetryUntil = 0;
+    /** The displaced stack could not be returned to the staging slot. */
+    private boolean chatDisplacedLeft;
+
     // ---- v3.0.0 native (exe) flow ------------------------------------------
     /** Tick at which the running native flow started (hard cap guard). */
     private long nativeStartedAt = -1;
 
-    /** v3.0.0 outcome of an external-exe flow, produced by the NativeFlow. */
+    /** Outcome of an external-exe flow, produced by the NativeFlow. */
     public static final class NativeResult {
         public final boolean success;
         /** Null on success; short failure reason otherwise. */
         public final String failReason;
         /** Extra info for the chat line (e.g. the slot the piece is held in). */
         public final String note;
+        /** v4.3.0: print the note as a warning (yellow) instead of success (green). */
+        public final boolean warn;
 
         public NativeResult(boolean success, String failReason, String note) {
+            this(success, failReason, note, false);
+        }
+
+        public NativeResult(boolean success, String failReason, String note, boolean warn) {
             this.success = success;
             this.failReason = failReason;
             this.note = note;
+            this.warn = warn;
         }
     }
 
@@ -373,6 +471,8 @@ public final class RepairBrain {
             case S_RESTORE: return "RESTORE(step " + step + ")";
             case S_PAUSED: return "PAUSED";
             case S_NATIVE: return "NATIVE(exe flow running)";
+            case S_WATCH: return "WATCH(piece held, waiting for the repair)";
+            case S_RELOCATE: return "RELOCATE(step " + step + ")";
             default: return "?";
         }
     }
@@ -433,6 +533,48 @@ public final class RepairBrain {
     }
 
     /**
+     * v4.3.0 automatic trigger: start the flow when the most damaged worn
+     * piece falls under {@code autoRepairBelowPct} (0 = off). Everything the
+     * manual trigger checks still applies (cooldown, busy, screens); an
+     * automatic flow announces itself in the pre-swap hint ("auto: ...").
+     * After a flow that ended WITHOUT a confirmed repair the brain backs off
+     * for {@code autoRetryTicks} so a fight never turns into a swap loop.
+     *
+     * @return null when the flow started/queued; a lowercase reason code
+     *         otherwise ("busy"/"cooldown"-style codes stay silent)
+     */
+    public String requestAutoRepair(Snapshot s, Output out) {
+        if (cfg.autoRepairBelowPct <= 0) return "busy";
+        if (isBusy() || pendingManual || !runtimeEnabled || testActive) return "busy";
+        if (ticks < cooldownUntil || ticks < autoRetryUntil) return "busy";
+        if (!s.playerActive || !s.canClick) return "busy";
+        // most damaged worn piece, same rule as the manual trigger
+        int piece = -1;
+        int bestPct = 101;
+        int bestLost = -1;
+        for (int i = 0; i < 4; i++) {
+            ItemView v = s.armor[3 - i];
+            if (!v.isPresent() || v.maxDamage <= 0 || v.damage <= 0) continue;
+            int pctLeft = (v.maxDamage - v.damage) * 100 / v.maxDamage;
+            if (pctLeft < bestPct || (pctLeft == bestPct && v.damage > bestLost)) {
+                bestPct = pctLeft;
+                bestLost = v.damage;
+                piece = i;
+            }
+        }
+        if (piece < 0 || bestPct >= cfg.autoRepairBelowPct) return "busy";
+        autoRequested = true;
+        String err = requestManualRepair(s, out, false);
+        if (err != null) {
+            autoRequested = false;
+            autoRetryUntil = ticks + cfg.autoRetryTicks;
+            String msg = reasonMessage(err);
+            if (msg != null) out.chatLine(reasonKind(err), "auto repair failed: " + msg);
+        }
+        return err;
+    }
+
+    /**
      * Shared piece/slot selection for the manual trigger. Kept separate
      * from requestManualRepair so the queued path (a screen was open and
      * has now closed) reuses the exact same logic on a fresh snapshot.
@@ -456,22 +598,31 @@ public final class RepairBrain {
         if (piece < 0) {
             return test ? "no damaged piece" : "nothing to repair";
         }
-        // an EMPTY hotbar slot is required - v4 refuses cleanly instead of
-        // stashing items around (the v2.x stash dance is gone for good)
-        int e = -1;
-        boolean mouseBound = false;
-        for (int i = 0; i < 9; i++) {
-            if (!s.hotbar[i].isPresent()) {
-                if (cfg.exeMode && s.nativeAvailable && !hotbarKeyUsable(s, i)) {
-                    mouseBound = true; // empty, but the helper cannot press it
-                    continue;
+        // v4.3.0: the staging slot is the CONFIGURED repairSlot. When it is
+        // occupied, its stack first moves to the last empty hotbar slot - a
+        // hotbar<->hotbar mode-2 swap, a pure two-way exchange - and comes
+        // back after the wear-back. The player is told about both moves.
+        // No empty slot for it = clean refusal BEFORE anything is clicked
+        // (the v4 rule stands: vanilla never relocates anything here).
+        int staging = cfg.repairSlotIndex;
+        int fallback = -1;
+        ItemView occupier = s.hotbar[staging];
+        if (occupier.isPresent()) {
+            boolean mouseBound = false;
+            for (int i = 8; i >= 0; i--) {
+                if (i == staging) continue;
+                if (!s.hotbar[i].isPresent()) {
+                    if (cfg.exeMode && s.nativeAvailable && !hotbarKeyUsable(s, i)) {
+                        mouseBound = true; // empty, but the helper cannot press it
+                        continue;
+                    }
+                    fallback = i;
+                    break;
                 }
-                e = i;
-                break;
             }
-        }
-        if (e < 0) {
-            return mouseBound ? "mouse bound slot" : "no empty hotbar slot";
+            if (fallback < 0) {
+                return mouseBound ? "mouse bound slot" : "no empty hotbar slot";
+            }
         }
         if (test) {
             testActive = true;
@@ -480,7 +631,7 @@ public final class RepairBrain {
                     + " durability used, " + bestPct + "% left) - the [AR-TEST] verdict "
                     + "follows in a few seconds.");
         }
-        startFlow(piece, e, s, out);
+        startFlow(piece, staging, fallback, occupier.isPresent() ? occupier : null, s, out);
         if (state == S_IDLE) {
             // startFlow refused (defensive - both paths should always start)
             testActive = false;
@@ -599,10 +750,20 @@ public final class RepairBrain {
 
         // ---- v3.0.0: the external exe drives this flow; the brain only guards
         if (state == S_NATIVE) {
-            if (ticks - nativeStartedAt > 1200) { // 60s hard cap; the flow has own timeouts
+            if (ticks - nativeStartedAt > 2400) { // 120s hard cap: the flow's own
+                // timeouts plus the v4.3.0 wear-back watch fit inside it
                 out.cancelNativeFlow();
-                reset("the native flow did not finish within 60s - dropped", out);
+                reset("the native flow did not finish within 120s - dropped", out);
             }
+            return;
+        }
+
+        // ---- v4.3.0: the wear-back watch runs no clicks - it only reads the
+        // synced view, so it keeps watching while ANY screen (chest, chat) is
+        // open. Only the restore clicks it may trigger afterwards are gated.
+        if (state == S_WATCH) {
+            flowTicks++; // the watch deadline counts in flowTicks - keep it running
+            stepWatch(s, out);
             return;
         }
 
@@ -629,6 +790,7 @@ public final class RepairBrain {
         flowTicks++;
 
         switch (state) {
+            case S_RELOCATE: stepRelocate(s, out); break;
             case S_MOVE: stepMove(s, out); break;
             case S_VERIFY_MOVE: stepVerifyMove(s, out); break;
             case S_RESTORE: stepRestore(s, out); break;
@@ -645,7 +807,11 @@ public final class RepairBrain {
             pendingManual = false;
             return;
         }
-        if (!pendingManual) return;
+        if (!pendingManual) {
+            // v4.3.0: the automatic trigger - only in a fully idle brain
+            requestAutoRepair(s, out);
+            return;
+        }
         if (isBusy()) return; // a flow started another way - drop the queue
         if (ticks > pendingDeadline) {
             pendingManual = false;
@@ -665,12 +831,19 @@ public final class RepairBrain {
         return String.valueOf(Math.max(0, (v.maxDamage - v.damage) * 100 / Math.max(1, v.maxDamage)));
     }
 
-    private void startFlow(int armorIndex, int emptySlot, Snapshot s, Output out) {
+    private void startFlow(int armorIndex, int stagingSlot, int fallback,
+                           ItemView displacedView, Snapshot s, Output out) {
         this.armorIndex = armorIndex;
         this.armorSlot = ARMOR_SLOTS[armorIndex];
         this.armorSnapshot = s.armor[3 - armorIndex];
         this.originalHeld = s.selectedHotbar;
-        this.hotbarE = emptySlot;
+        this.hotbarE = stagingSlot;
+        this.displaced = displacedView;
+        this.fallbackSlot = fallback;
+        this.displacedMoved = false;
+        this.watchStartDamage = 0;
+        this.watchDeadline = 0;
+        this.outcome = null;
         this.armorMoved = false;
         this.heldChanged = false;
         this.rollback = false;
@@ -684,6 +857,14 @@ public final class RepairBrain {
 
         if (testActive) {
             out.log("info", "=== TEST MODE: exactly one piece, cooldown untouched ===");
+        } else {
+            // the hint the player asked for: WHAT will move WHERE, before
+            // anything is clicked ("auto:" when the flow triggered itself)
+            out.chatLine("info", (autoRequested ? "auto: " : "") + PIECE_NAMES[armorIndex]
+                    + " (" + pct(armorSnapshot) + "% left) - swapping it into hotbar slot "
+                    + (stagingSlot + 1)
+                    + (fallback >= 0 ? " - slot " + (stagingSlot + 1) + " moves to slot "
+                        + (fallback + 1) : ""));
         }
 
         // ---- v3.0.0: external-exe mode ----------------------------------
@@ -692,7 +873,7 @@ public final class RepairBrain {
                     + " " + armorSnapshot.damage + "/" + armorSnapshot.maxDamage + " ("
                     + pct(armorSnapshot) + "% left): the external helper posts real keys, "
                     + "the vanilla client sends the packets ===");
-            if (out.startNativeFlow(armorIndex, hotbarE, s)) {
+            if (out.startNativeFlow(armorIndex, hotbarE, fallbackSlot, displaced, s)) {
                 nativeStartedAt = ticks;
                 state = S_NATIVE;
                 return;
@@ -710,10 +891,19 @@ public final class RepairBrain {
                     : "guiAssist OFF: headless clicks, no inventory screen") + "] ===");
         dumpInventory(s, out);
 
-        out.log("info", "plan: swap " + PIECE_NAMES[armorIndex] + " (container slot "
-                + armorSlot + ") with EMPTY hotbar slot " + hotbarE + "; held slot "
-                + originalHeld + " stays untouched");
-        state = S_MOVE;
+        out.log("info", "plan: "
+                + (fallback >= 0
+                    ? "move the stack in hotbar " + stagingSlot + " to hotbar " + fallback
+                        + " (hotbar<->hotbar swap), then "
+                    : "")
+                + "swap " + PIECE_NAMES[armorIndex] + " (container slot "
+                + armorSlot + ") with hotbar slot " + stagingSlot + "; held slot "
+                + originalHeld + " is restored at the end");
+        if (fallback >= 0) {
+            state = S_RELOCATE;
+        } else {
+            state = S_MOVE;
+        }
         step = 0;
         waitUntil = flowTicks;
     }
@@ -737,7 +927,141 @@ public final class RepairBrain {
         out.log("debug", sb.toString());
     }
 
-    // ------------------------------------------------------------------ move
+    // -------------------------------------------------------------- relocate
+
+    /**
+     * v4.3.0: the configured staging slot was occupied - move its stack to
+     * the fallback hotbar slot first (a hotbar<->hotbar mode-2 swap, a pure
+     * two-way exchange; the vanilla relocation jump can never happen here
+     * because BOTH sides of the click are known hotbar slots).
+     */
+    private void stepRelocate(Snapshot s, Output out) {
+        if (flowTicks < waitUntil) return;
+        switch (step) {
+            case 0:
+                // re-checked at click time: the world can change between the
+                // flow's snapshot and this click (a pickup, the player moving
+                // things in their own inventory screen)
+                if (s.hotbar[hotbarE] == null || !s.hotbar[hotbarE].sameType(displaced)) {
+                    // the occupier left on its own - nothing to relocate
+                    out.log("info", "the stack in hotbar slot " + (hotbarE + 1)
+                            + " moved away on its own - going straight to the armor swap");
+                    displaced = null;
+                    fallbackSlot = -1;
+                    state = S_MOVE;
+                    step = 0;
+                    waitUntil = flowTicks;
+                    return;
+                }
+                if (s.hotbar[fallbackSlot].isPresent()) {
+                    fail(out, "the fallback hotbar slot " + (fallbackSlot + 1)
+                            + " is no longer empty (picked something up?) - nothing was "
+                            + "clicked, nothing was moved");
+                    return;
+                }
+                if (!ensureScreen(s, out)) return;
+                out.log("info", "click: swap hotbar " + hotbarE + " (the " + displaced
+                        + ") with hotbar " + fallbackSlot
+                        + " [player-style number-key swap, hotbar<->hotbar]");
+                out.clickSwap(36 + hotbarE, fallbackSlot);
+                step = 1;
+                waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
+                return;
+            case 1:
+                ItemView inStaging = s.hotbar[hotbarE];
+                ItemView inFallback = s.hotbar[fallbackSlot];
+                if ((inStaging == null || !inStaging.isPresent())
+                        && inFallback.sameType(displaced)) {
+                    displacedMoved = true;
+                    out.log("info", "relocation confirmed: the " + displaced
+                            + " is now in hotbar " + fallbackSlot + ", hotbar " + hotbarE
+                            + " is free for the " + PIECE_NAMES[armorIndex]);
+                    state = S_MOVE;
+                    step = 0;
+                    waitUntil = flowTicks;
+                    return;
+                }
+                if (inStaging != null && inStaging.sameType(displaced)
+                        && (inFallback == null || !inFallback.isPresent())) {
+                    // view still shows the original state - the swap was rejected
+                    if (retriesLeft-- > 0) {
+                        out.log("debug", "relocation swap not visible yet (sync lag?), waiting longer");
+                        waitUntil = flowTicks + delay(cfg.verifyDelayTicks);
+                        return;
+                    }
+                    fail(out, "the server did not apply the relocation swap (rejected/undone "
+                            + "by the server" + lastRejectHint + ") - aborting; nothing else was moved"
+                            + swapFailHint());
+                    return;
+                }
+                fail(out, "unexpected inventory state after the relocation swap: hotbar["
+                        + hotbarE + "]=" + inStaging + " hotbar[" + fallbackSlot + "]=" + inFallback
+                        + " - aborting, will try to undo");
+                return;
+            default:
+                reset("relocate step overflow", out);
+        }
+    }
+
+    // ----------------------------------------------------------------- watch
+
+    /**
+     * v4.3.0: the piece is HELD in the staging slot and the player repairs
+     * it with their macro key (default TAB) or chat. This step only READS
+     * the synced view - no clicks, no packets. The moment the damage drops
+     * below the value recorded at the hold, the piece is swapped back into
+     * its armor slot (S_RESTORE) and the held item is restored. When the
+     * watch times out, the piece is re-equipped UNREPAIRED with a clear
+     * warning (configurable) - the flow never leaves the player armorless
+     * and never claims a repair that did not happen.
+     */
+    private void stepWatch(Snapshot s, Output out) {
+        ItemView stage = s.hotbar[hotbarE];
+        if (stage == null || !stage.isPresent() || !stage.sameType(armorSnapshot)) {
+            // the piece left the staging slot - the player acted themselves
+            if (s.slotView(armorSlot).sameType(armorSnapshot)) {
+                outcome = "player";
+                out.log("info", "the " + PIECE_NAMES[armorIndex] + " was re-equipped by the "
+                        + "player during the watch - the flow ends here, nothing else is clicked");
+            } else {
+                outcome = "gone";
+                armorMoved = false; // nothing to undo
+                out.log("warn", "the " + PIECE_NAMES[armorIndex] + " left hotbar slot "
+                        + (hotbarE + 1) + " and is not back on the body - the flow gives up "
+                        + "without touching anything");
+            }
+            finish(out, s);
+            return;
+        }
+        if (stage.maxDamage > 0 && stage.damage < watchStartDamage) {
+            outcome = "repaired";
+            out.log("info", "repair detected: damage " + watchStartDamage + " -> "
+                    + stage.damage + "/" + stage.maxDamage + " - re-equipping the "
+                    + PIECE_NAMES[armorIndex]);
+            state = S_RESTORE;
+            step = 0;
+            waitUntil = flowTicks + delay(cfg.settleTicks);
+            return;
+        }
+        if (flowTicks >= watchDeadline) {
+            if (cfg.wearBackOnTimeout) {
+                outcome = "timeout";
+                out.log("warn", "no repair detected within " + cfg.repairWaitTicks
+                        + " ticks - re-equipping the " + PIECE_NAMES[armorIndex]
+                        + " UNREPAIRED (" + pct(stage) + "% left)");
+                state = S_RESTORE;
+                step = 0;
+                waitUntil = flowTicks + delay(cfg.settleTicks);
+                return;
+            }
+            outcome = null; // keep holding it - the v4.2.2 behaviour
+            out.log("info", "no repair detected within " + cfg.repairWaitTicks
+                    + " ticks - the " + PIECE_NAMES[armorIndex] + " stays held in slot "
+                    + (hotbarE + 1) + " (wearBackOnTimeout=false)");
+            finish(out, s);
+            return;
+        }
+    }
 
     private void stepMove(Snapshot s, Output out) {
         if (flowTicks < waitUntil) return;
@@ -785,11 +1109,23 @@ public final class RepairBrain {
                 } else {
                     out.log("info", "held: hotbar " + hotbarE + " is already selected");
                 }
-                // v4.2.2: the piece is HELD - the flow ENDS here. No repair
-                // command is sent (the 4.2.1 ghost-item failure: the mod-held
-                // piece was never repaired by it), nothing is swapped back and
-                // no potion is selected - the player repairs the piece
-                // themselves and re-equips it when they are done.
+                // v4.3.0: the piece is HELD. With autoWearBack the flow now
+                // WATCHES the synced durability: the player's macro key repair
+                // shows up as the damage dropping, and the piece is swapped
+                // back automatically. Without it (and for tests) the flow
+                // ends here - the v4.2.2 hold-only contract.
+                if (cfg.autoWearBack && !testActive) {
+                    watchStartDamage = s.hotbar[hotbarE] != null
+                            && s.hotbar[hotbarE].isPresent() ? s.hotbar[hotbarE].damage : 0;
+                    watchDeadline = flowTicks + cfg.repairWaitTicks;
+                    outcome = null;
+                    out.chatLine("info", "repair it now (macro key or chat) - the "
+                            + PIECE_NAMES[armorIndex] + " goes back on automatically when it is "
+                            + "repaired");
+                    state = S_WATCH;
+                    step = 0;
+                    return;
+                }
                 finish(out, s);
                 return;
             }
@@ -841,11 +1177,12 @@ public final class RepairBrain {
             case 1: {
                 ItemView inArmor = s.slotView(armorSlot);
                 if (inArmor.sameType(armorSnapshot)) {
-                    out.log("info", "rolled back: " + PIECE_NAMES[armorIndex] + " back in armor slot "
+                    out.log("info", "re-equipped: " + PIECE_NAMES[armorIndex] + " back in armor slot "
                             + armorSlot + ", damage " + inArmor.damage + "/" + inArmor.maxDamage);
-                    // v4.2.2: the restore only ever runs on the rollback path now
-                    closeOurScreen(s, out); // last click of the flow done
-                    step = 2;
+                    armorMoved = false;
+                    closeOurScreen(s, out); // the armor click was the last one that needed the screen
+                    step = displaced != null && displacedMoved ? 2 : 4;
+                    waitUntil = flowTicks;
                     return;
                 }
                 if (retriesLeft-- > 0) {
@@ -861,7 +1198,54 @@ public final class RepairBrain {
                 step = 2;
                 return;
             }
-            case 2: // final held slot: back to the pre-flow held item
+            case 2: // v4.3.0: return the staging slot's displaced stack (it is in fallbackSlot)
+                if (displaced == null || !displacedMoved) { step = 4; return; }
+                if (s.hotbar[hotbarE].isPresent()) {
+                    // the staging slot filled again (a pickup) - relocating into
+                    // it would displace that stack; leave the displaced stack in
+                    // the fallback slot and tell the player where it is
+                    out.log("warn", "hotbar slot " + (hotbarE + 1) + " filled again - the "
+                            + displaced + " stays in hotbar slot " + (fallbackSlot + 1));
+                    chatDisplacedLeft = true;
+                    step = 4;
+                    return;
+                }
+                if (!ensureScreen(s, out)) return;
+                out.log("info", "click: swap hotbar " + fallbackSlot + " (the " + displaced
+                        + ") back into hotbar " + hotbarE + " [player-style number-key swap]");
+                out.clickSwap(36 + fallbackSlot, hotbarE);
+                step = 3;
+                waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
+                return;
+            case 3:
+                ItemView backInStaging = s.hotbar[hotbarE];
+                ItemView fallbackNow = s.hotbar[fallbackSlot];
+                if (backInStaging != null && backInStaging.sameType(displaced)
+                        && (fallbackNow == null || !fallbackNow.isPresent())) {
+                    displacedMoved = false;
+                    out.log("info", "hotbar layout restored: the " + displaced + " is back in slot "
+                            + (hotbarE + 1));
+                    closeOurScreen(s, out);
+                    step = 4;
+                    waitUntil = flowTicks;
+                    return;
+                }
+                if (retriesLeft-- > 0) {
+                    out.log("warn", "the " + displaced + " is not back in slot " + (hotbarE + 1)
+                            + " yet - re-sending the swap once");
+                    out.clickSwap(36 + fallbackSlot, hotbarE);
+                    waitUntil = flowTicks + delay(cfg.verifyDelayTicks);
+                    return;
+                }
+                out.log("error", "COULD NOT PUT THE " + displaced + " BACK into hotbar slot "
+                        + (hotbarE + 1) + " - it is still in hotbar slot " + (fallbackSlot + 1)
+                        + ". Move it back by hand.");
+                chatDisplacedLeft = true;
+                closeOurScreen(s, out);
+                step = 4;
+                waitUntil = flowTicks;
+                return;
+            case 4: // final held slot: back to the pre-flow held item
                 int target = originalHeld;
                 if (heldChanged) {
                     out.log("info", "held: restoring the held slot to " + target
@@ -899,18 +1283,52 @@ public final class RepairBrain {
         closeOurScreen(s, out); // never leave the player's inventory screen open
         long dur = ticks - flowStartedAt;
         cooldownUntil = ticks + cfg.cooldownTicks;
+        if (autoRequested && !"repaired".equals(outcome)) {
+            // an automatic flow that did not CONFIRM a repair backs off -
+            // the player must not get a swap/hold/timeout loop mid-fight
+            autoRetryUntil = ticks + cfg.autoRetryTicks;
+        }
+        boolean wasAuto = autoRequested;
+        autoRequested = false;
         if (testActive) {
             finishTest(out, dur);
             return;
         }
+        ItemView pieceNow = s.slotView(armorSlot).sameType(armorSnapshot)
+                ? s.slotView(armorSlot)
+                : (s.hotbar[hotbarE] != null && s.hotbar[hotbarE].isPresent()
+                    ? s.hotbar[hotbarE] : armorSnapshot);
         if (rollback) {
             out.chatLine("fail", "Repair failed (" + PIECE_NAMES[armorIndex] + "): "
                     + failReason + " - inventory restored");
             out.log("warn", "=== repair FAILED for the " + PIECE_NAMES[armorIndex] + " after "
                     + dur + " ticks: " + failReason
                     + " - inventory restored ===");
+        } else if ("repaired".equals(outcome)) {
+            out.chatLine("success", PIECE_NAMES[armorIndex] + " repaired ("
+                    + pct(pieceNow) + "% left) - back on your body");
+            out.log("info", "=== repair DONE: " + PIECE_NAMES[armorIndex] + " repaired and "
+                    + "re-equipped after " + dur + " ticks ("
+                    + String.format("%.1f", dur / 20.0) + "s) ===");
+        } else if ("timeout".equals(outcome)) {
+            out.chatLine("warn", "no repair detected - " + PIECE_NAMES[armorIndex]
+                    + " re-equipped UNREPAIRED (" + pct(pieceNow) + "% left) - press the "
+                    + "repair key to try again");
+            out.log("warn", "=== repair TIMED OUT: " + PIECE_NAMES[armorIndex]
+                    + " re-equipped unrepaired after " + dur + " ticks ===");
+        } else if ("player".equals(outcome)) {
+            out.chatLine("info", PIECE_NAMES[armorIndex]
+                    + " is back on your body (you re-equipped it yourself)");
+            out.log("info", "=== flow DONE: the player re-equipped the "
+                    + PIECE_NAMES[armorIndex] + " during the watch (" + dur + " ticks) ===");
+        } else if ("gone".equals(outcome)) {
+            out.chatLine("warn", "the " + PIECE_NAMES[armorIndex] + " left hotbar slot "
+                    + (hotbarE + 1) + " - check your inventory");
+            out.log("warn", "=== flow ENDED: the " + PIECE_NAMES[armorIndex]
+                    + " left the staging slot during the watch ===");
         } else {
-            // v4.2.2: the hold IS the success - the player repairs manually
+            // outcome == null: the hold itself is the end (autoWearBack off,
+            // or a timed-out watch with wearBackOnTimeout=false)
             out.chatLine("success", PIECE_NAMES[armorIndex] + " is HELD in your hand (hotbar slot "
                     + (hotbarE + 1) + ") - repair it now (macro key or chat) and re-equip it"
                     + " when you are done");
@@ -918,6 +1336,18 @@ public final class RepairBrain {
                     + (hotbarE + 1) + " after " + dur + " ticks ("
                     + String.format("%.1f", dur / 20.0)
                     + "s); no command was sent - the player repairs and re-equips ===");
+        }
+        if (chatDisplacedLeft) {
+            chatDisplacedLeft = false;
+            if (displaced != null) {
+                out.chatLine("warn", "the " + displaced + " is still in hotbar slot "
+                        + (fallbackSlot + 1) + " - put it back or swap it where you want it");
+            }
+        }
+        if (wasAuto && !"repaired".equals(outcome)) {
+            // logged, not chatted - the backoff is internal bookkeeping
+            out.log("info", "auto flow without a confirmed repair - next automatic "
+                    + "attempt in " + cfg.autoRetryTicks + " ticks");
         }
         state = S_IDLE;
     }
@@ -966,6 +1396,12 @@ public final class RepairBrain {
         long dur = ticks - flowStartedAt;
         failReason = r.failReason;
         cooldownUntil = ticks + cfg.cooldownTicks;
+        if (autoRequested && (!r.success || r.warn)) {
+            // an automatic flow without a CONFIRMED repair backs off - the
+            // player must not get a swap/hold/timeout loop mid-fight
+            autoRetryUntil = ticks + cfg.autoRetryTicks;
+        }
+        autoRequested = false;
 
         if (testActive) {
             boolean pass = r.success;
@@ -996,12 +1432,17 @@ public final class RepairBrain {
             }
             out.log("warn", "=== exe repair FAILED for the " + PIECE_NAMES[armorIndex] + " after " + dur + " ticks: " + r.failReason + (r.note != null ? " | " + r.note : "") + " ===");
         } else {
-            // v4.2.2: the hold IS the success - the piece is already in the
-            // player's hand; the repair and the re-equip are the player's
-            out.chatLine("success", PIECE_NAMES[armorIndex] + " is HELD in your hand (hotbar slot " + (hotbarE + 1) + ") - repair it now (macro key or chat) and re-equip it when you are done");
-            // nothing is swapped back and no potion is selected; the
-            // repair and the re-equip are the player's own two steps
-            out.log("info", "=== exe hold DONE: " + r.note + " (flow " + dur + " ticks) ===");
+            // v4.3.0: the note IS the outcome line (hold-only, repaired and
+            // re-equipped, or re-equipped unrepaired) - the flow words it,
+            // the brain only picks the color
+            if (r.note != null && r.note.startsWith("WARN:")) {
+                out.chatLine("warn", r.note.substring(5).trim());
+            } else {
+                out.chatLine("success", r.note != null ? r.note
+                        : PIECE_NAMES[armorIndex] + " is HELD in your hand (hotbar slot "
+                        + (hotbarE + 1) + ")");
+            }
+            out.log("info", "=== exe flow DONE: " + r.note + " (flow " + dur + " ticks) ===");
         }
 
         state = S_IDLE;
@@ -1036,6 +1477,11 @@ public final class RepairBrain {
         }
         if (state != S_IDLE) {
             out.log("warn", "flow reset: " + reason);
+        }
+        if (autoRequested) {
+            // an aborted automatic flow backs off like a timed-out one
+            autoRetryUntil = ticks + cfg.autoRetryTicks;
+            autoRequested = false;
         }
         closeOurScreen(null, out); // adapter no-ops unless a GuiInventory is open
         state = S_IDLE;

@@ -55,6 +55,30 @@ public final class ArmorRepairConfig {
      *  runtime with /armorrepair safety [on|off]. */
     public static boolean requireDoublePress = true;
 
+    /** v4.3.0: the staging hotbar slot (1-9 as shown in game, default 3).
+     *  The flow swaps the piece into THIS slot; when it holds an item, that
+     *  item first moves to the last empty hotbar slot (announced in chat)
+     *  and comes back after the re-equip. */
+    public static int repairSlot = 3;
+    /** v4.3.0: after the hold, watch the piece's durability and re-equip it
+     *  automatically when the repair lands. false = the v4.2.2 hold-only
+     *  flow (the player repairs and re-equips entirely by hand). */
+    public static boolean autoWearBack = true;
+    /** v4.3.0: how long the wear-back watch waits for the repair (ticks,
+     *  20 = 1 s). After this, the piece is re-equipped per
+     *  wearBackOnTimeout. */
+    public static int repairWaitTicks = 200;   // 10 s
+    /** v4.3.0: re-equip the piece when the watch times out without a repair
+     *  (with a clear "NOT repaired" warning). Armor off the body mid-fight
+     *  is worse than armor on it unrepaired. false = keep holding. */
+    public static boolean wearBackOnTimeout = true;
+    /** v4.3.0: start the flow automatically when the most damaged worn piece
+     *  has LESS remaining durability than this percent (0 = off). */
+    public static int autoRepairBelow = 30;
+    /** v4.3.0: after an automatic flow that ended WITHOUT a confirmed repair,
+     *  wait this many ticks before the next automatic one. */
+    public static int autoRetryTicks = 600;    // 30 s
+
     /** "exe" = external helper drives the game (default, Abaser-style);
      *  "packet" = legacy mod-side clicks. */
     public static String inputMode = "exe";
@@ -136,6 +160,43 @@ public final class ArmorRepairConfig {
                         + "accidental press (mid-fight, reaching for another key) does\n"
                         + "nothing. The first press of a pair shows one gray hint line.\n"
                         + "Toggle at runtime with /armorrepair safety on|off.");
+        repairSlot = clamp(c.getInt("repairSlot", "general", repairSlot,
+                1, 9,
+                "v4.3.0: the hotbar slot the repair flow uses (1-9 as shown in game,\n"
+                        + "default 3). The most damaged piece is swapped into THIS slot and\n"
+                        + "held; when it holds an item, that item first moves to the last\n"
+                        + "empty hotbar slot (announced in chat, and returned after the\n"
+                        + "re-equip) - items never get relocated by the vanilla 'first free\n"
+                        + "slot' jump."), 1, 9);
+        autoWearBack = c.getBoolean("autoWearBack", "general", autoWearBack,
+                "v4.3.0: after the piece is held, the mod watches its durability; the\n"
+                        + "moment your repair (macro key or chat) lands, the piece is swapped\n"
+                        + "back onto your body and the held item is restored - all with real\n"
+                        + "input through the helper, verified like every step. Set false for\n"
+                        + "the v4.2.2 hold-only flow (you re-equip by hand).\n"
+                        + "The repair itself is always YOUR key press - the mod never sends\n"
+                        + "the repair command.");
+        repairWaitTicks = clamp(c.getInt("repairWaitTicks", "timing", repairWaitTicks,
+                60, 1200,
+                "v4.3.0: how long the wear-back watch waits for your repair (ticks,\n"
+                        + "20 = 1 s; default 200 = 10 s) before the piece is re-equipped per\n"
+                        + "wearBackOnTimeout."), 60, 1200);
+        wearBackOnTimeout = c.getBoolean("wearBackOnTimeout", "general", wearBackOnTimeout,
+                "v4.3.0: when the watch times out without a repair, the piece is\n"
+                        + "re-equipped anyway with a clear 'NOT repaired' warning - you never\n"
+                        + "fight without armor because a repair did not happen. Set false to\n"
+                        + "keep holding the piece instead (the v4.2.2 behaviour).");
+        autoRepairBelow = clamp(c.getInt("autoRepairBelow", "general", autoRepairBelow,
+                0, 99,
+                "v4.3.0: start the repair flow automatically when the most damaged worn\n"
+                        + "piece has LESS remaining durability than this percent (default 30).\n"
+                        + "A chat hint names the piece and the staging slot BEFORE anything is\n"
+                        + "swapped. 0 = off (repairs only start on the keybind/command)."), 0, 99);
+        autoRetryTicks = clamp(c.getInt("autoRetryTicks", "timing", autoRetryTicks,
+                0, 12000,
+                "v4.3.0: after an automatic flow that ended WITHOUT a confirmed repair,\n"
+                        + "wait this many ticks before the next automatic one (default 600 =\n"
+                        + "30 s) - so a fight never turns into a swap/hold/timeout loop."), 0, 12000);
         preferHealPotion = c.getBoolean("preferHealPotion", "general", preferHealPotion,
                 "Unused since v4.2.2 (kept for compatibility): the hold-only flow ends\n"
                         + "with the piece HELD in the staging slot and never selects a potion.");
@@ -224,7 +285,9 @@ public final class ArmorRepairConfig {
     public static RepairBrain.Settings buildSettings() {
         return new RepairBrain.Settings(enabled, command, successPattern, failurePatterns,
                 repairTimeoutTicks, cooldownTicks, verifyDelayTicks, stepDelayTicks,
-                settleTicks, humanize, guiAssist, exeMode(), preferHealPotion);
+                settleTicks, humanize, guiAssist, exeMode(), preferHealPotion,
+                Math.max(1, Math.min(9, repairSlot)) - 1, autoWearBack, repairWaitTicks,
+                wearBackOnTimeout, autoRepairBelow, autoRetryTicks);
     }
 
     public static String summary() {
@@ -232,6 +295,9 @@ public final class ArmorRepairConfig {
                 + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
                 + "t guiAssist=" + guiAssist + " preferHealPotion=" + preferHealPotion
                 + " guardInput=" + guardInput + " doublePress=" + requireDoublePress
+                + " repairSlot=" + repairSlot + " autoWearBack=" + autoWearBack
+                + " repairWait=" + repairWaitTicks + "t wearBackOnTimeout=" + wearBackOnTimeout
+                + " autoBelow=" + autoRepairBelow + "% autoRetry=" + autoRetryTicks + "t"
                 + " debug=" + debug;
     }
 }

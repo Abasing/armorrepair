@@ -209,6 +209,11 @@ final class SimGame implements GamePort {
     volatile long serverDelayMs = 40;
     /** Test-only fault hook: runs when a key press opens the inventory. */
     Runnable onInventoryOpen;
+    /** v4.3.0 test hook: runs after every C09 held-item change (the exe
+     *  flow's hold digit, the digit selects in the watch/wear-back, the
+     *  restore). Used to inject the player's macro repair at the exact
+     *  moment the piece becomes the held item. */
+    Runnable onHeldChange;
 
     /** Fault hook: slotGuiPoint answers with the old (width-176)/2 centering
      *  instead of the live guiLeft - the deliberate wrong-transform case. */
@@ -308,6 +313,7 @@ final class SimGame implements GamePort {
                 keybindTicks[hotbarKeys[i]] = 0;
                 currentItem = i;
                 events.add("C09 held " + i);
+                if (onHeldChange != null) onHeldChange.run();
             }
         }
         // ---- v4.2.0: the handler's macro drain (RepairMacro.consumeAndSend,
@@ -433,6 +439,29 @@ final class SimGame implements GamePort {
                 chatField += (char) chr;
             }
         }
+    }
+
+    /**
+     * v4.3.0 test helper: run an arbitrary server-side action after a delay
+     * (used for the deterministic "the player wore the piece back" hook).
+     */
+    void schedule(long delayMs, Runnable r) {
+        server.schedule(r, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * v4.3.0 test helper: run the server's "/repair hand" handling after a
+     * delay - the faithful model of "the player pressed their macro key and
+     * the server repaired the held item" (the C01 itself is not claimed by
+     * this helper; it goes through the macro drain in the scenarios that
+     * test the key press itself).
+     */
+    void scheduleServerRepair(long delayMs) {
+        server.schedule(new Runnable() {
+            public void run() {
+                serverHandle("/repair hand");
+            }
+        }, delayMs, TimeUnit.MILLISECONDS);
     }
 
     /** The fake server handles one received command line. */
