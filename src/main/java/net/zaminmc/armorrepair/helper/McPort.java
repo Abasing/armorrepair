@@ -13,7 +13,6 @@ import net.minecraft.client.gui.inventory.GuiContainer;
 import net.minecraft.client.gui.inventory.GuiInventory;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemPotion;
-import net.minecraft.item.ItemStack;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
 
@@ -96,20 +95,6 @@ public final class McPort implements GamePort {
         // the digit key swaps: container slot 5+armorIndex (5=helmet..8=boots,
         // NativeFlow's 0=helmet..3=boots convention)
         return view(mc.thePlayer.inventoryContainer.getSlot(5 + armorIndex).getStack());
-    }
-
-    @Override
-    public boolean hasEmptyInventorySlot() {
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc.thePlayer == null) return false;
-        // InventoryPlayer.getFirstEmptyStack scans mainInventory (36 entries:
-        // hotbar 0-8 first, then the main inventory 9-35) - any null is a
-        // place the displaced reserved-slot item can go
-        ItemStack[] inv = mc.thePlayer.inventory.mainInventory;
-        for (ItemStack s : inv) {
-            if (s == null) return true;
-        }
-        return false;
     }
 
     @Override

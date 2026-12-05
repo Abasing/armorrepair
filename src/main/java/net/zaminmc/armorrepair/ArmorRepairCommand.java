@@ -28,17 +28,6 @@ import net.zaminmc.armorrepair.helper.HelperBridge;
  *           repair key must be pressed TWICE within half a second - a
  *           single accidental press does nothing). "safety on" /
  *           "safety off" set it explicitly. Persisted to the config.
- *   reserve v4.3.0 reserveHotbar: reserve ONE hotbar slot (1-9) as the
- *           dedicated staging slot for the armor piece - the flow swaps
- *           the armor with that slot even when it holds an item (vanilla
- *           moves the displaced item to the first free inventory slot).
- *           "reserve 9" / "reserve off". Persisted to the config.
- *           Default off (an EMPTY hotbar slot is required, like v4.0-4.2).
- *   hold    v4.3.0 "Against The Odds": when the repair ITSELF fails (server
- *           refusal, permission denial, timeout), the piece is NOT re-worn -
- *           it stays HELD in the staging hotbar slot with one clean red chat
- *           line, and you repair + re-equip manually. "hold on" / "hold off"
- *           set it explicitly. Persisted to the config. Default ON.
  *   on/off  enable or disable the repair keybind and /armorrepair repair
  *   test    run ONE narrated repair flow NOW on the most-damaged equipped
  *           piece and print a PASS/FAIL verdict. A server PERMISSION denial
@@ -75,7 +64,7 @@ public class ArmorRepairCommand extends CommandBase {
 
     @Override
     public String getCommandUsage(ICommandSender sender) {
-        return "/armorrepair [status|repair|debug|safety|reserve|hold|diagnose|on|off|test|reload|restart]";
+        return "/armorrepair [status|repair|debug|safety|diagnose|on|off|test|reload|restart]";
     }
 
     @Override
@@ -185,62 +174,6 @@ public class ArmorRepairCommand extends CommandBase {
                     : EnumChatFormatting.RED + "disabled" + EnumChatFormatting.WHITE
                         + " - a single " + RepairKeybind.name()
                         + " press starts the repair immediately"));
-        } else if ("reserve".equals(sub)) {
-            if (args.length > 1) {
-                String arg = args[1].toLowerCase();
-                int slot;
-                if ("off".equals(arg) || "none".equals(arg) || "0".equals(arg)) {
-                    slot = 0;
-                } else {
-                    try {
-                        slot = Integer.parseInt(arg);
-                    } catch (NumberFormatException e) {
-                        throw new WrongUsageException("/armorrepair reserve [1-9|off]");
-                    }
-                    if (slot < 1 || slot > 9) {
-                        throw new WrongUsageException("/armorrepair reserve [1-9|off]");
-                    }
-                }
-                ArmorRepairConfig.setReservedSlot(slot);
-                if (slot > 0) {
-                    say(sender, "Reserved hotbar slot " + EnumChatFormatting.GREEN + slot
-                            + EnumChatFormatting.WHITE + " - repairs now swap the armor"
-                            + " with that slot even when it holds an item (the item moves"
-                            + " to the first free inventory slot and the reserved slot ends"
-                            + " empty). /armorrepair reserve off restores the old rule"
-                            + " (an empty hotbar slot is required).");
-                } else {
-                    say(sender, "Reserved slot disabled - repairs need an EMPTY hotbar"
-                            + " slot again.");
-                }
-            } else {
-                int cur = ArmorRepairConfig.reserveHotbarSlot;
-                say(sender, "Reserved staging slot: "
-                        + (cur > 0 ? EnumChatFormatting.GREEN + "hotbar slot " + cur
-                                + EnumChatFormatting.WHITE + " (swap works even when the"
-                                    + " slot holds an item)"
-                                : EnumChatFormatting.GRAY + "off" + EnumChatFormatting.WHITE
-                                    + " (an empty hotbar slot is required)")
-                        + " - set with /armorrepair reserve [1-9|off]");
-            }
-        } else if ("hold".equals(sub)) {
-            boolean on;
-            if (args.length > 1) {
-                String arg = args[1].toLowerCase();
-                if (!"on".equals(arg) && !"off".equals(arg)) {
-                    throw new WrongUsageException("/armorrepair hold [on|off]");
-                }
-                on = "on".equals(arg);
-            } else {
-                on = !ArmorRepairConfig.holdOnRepairFailure; // plain toggle
-            }
-            ArmorRepairConfig.setHoldOnFailure(on);
-            say(sender, "Hold on repair failure " + (on
-                    ? EnumChatFormatting.GREEN + "enabled" + EnumChatFormatting.WHITE
-                        + " - if the repair itself fails, the piece stays HELD in your"
-                        + " hand (one red chat line) and you repair + re-equip manually"
-                    : EnumChatFormatting.RED + "disabled" + EnumChatFormatting.WHITE
-                        + " - a failed repair is rolled back onto your body like before"));
         } else if ("test".equals(sub)) {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc == null || mc.thePlayer == null) {
@@ -300,24 +233,16 @@ public class ArmorRepairCommand extends CommandBase {
                                                 BlockPos pos) {
         if (args.length == 1) {
             List<String> out = new ArrayList<String>();
-            for (String s : new String[]{"status", "repair", "debug", "safety", "reserve",
-                    "hold", "diagnose", "on", "off", "test", "reload", "restart"}) {
+            for (String s : new String[]{"status", "repair", "debug", "safety", "diagnose",
+                    "on", "off", "test", "reload", "restart"}) {
                 if (s.startsWith(args[0].toLowerCase())) out.add(s);
             }
             return out;
         }
         String head = args[0].toLowerCase();
-        if (args.length == 2 && ("debug".equals(head) || "safety".equals(head)
-                || "hold".equals(head))) {
+        if (args.length == 2 && ("debug".equals(head) || "safety".equals(head))) {
             List<String> out = new ArrayList<String>();
             for (String s : new String[]{"on", "off"}) {
-                if (s.startsWith(args[1].toLowerCase())) out.add(s);
-            }
-            return out;
-        }
-        if (args.length == 2 && "reserve".equals(head)) {
-            List<String> out = new ArrayList<String>();
-            for (String s : new String[]{"1", "2", "3", "4", "5", "6", "7", "8", "9", "off"}) {
                 if (s.startsWith(args[1].toLowerCase())) out.add(s);
             }
             return out;

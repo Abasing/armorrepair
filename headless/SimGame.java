@@ -203,7 +203,7 @@ final class SimGame implements GamePort {
     // --------------------------------------------------------------- server
 
     /** What the fake server does with "/repair hand". */
-    enum ServerMode { REPAIR_HELD, PERMISSION_DENIED, REFUSE, SILENT, SWAP_REFUSED }
+    enum ServerMode { REPAIR_HELD, PERMISSION_DENIED, REFUSE, SILENT }
 
     volatile ServerMode serverMode = ServerMode.REPAIR_HELD;
     volatile long serverDelayMs = 40;
@@ -384,12 +384,6 @@ final class SimGame implements GamePort {
             if (hovered >= 0) {
                 events.add("C0E click window=0 slot=" + hovered
                         + " button=" + digit + " mode=2 (swap)");
-                // v4.3.0 SWAP_REFUSED server mode: an anti-cheat drops the
-                // window click - the client sent it, the server ignored it
-                if (serverMode == ServerMode.SWAP_REFUSED) {
-                    events.add("  swap DROPPED by the server (SWAP_REFUSED)");
-                    return;
-                }
                 swapMode2(hovered, digit);
             } else {
                 events.add("digit " + (digit + 1) + " over NO slot - vanilla no-op");
@@ -442,7 +436,7 @@ final class SimGame implements GamePort {
     }
 
     /** The fake server handles one received command line. */
-    void serverHandle(final String line) {
+    private void serverHandle(final String line) {
         final ServerMode mode = serverMode;
         final long delay = serverDelayMs;
         server.schedule(new Runnable() {
@@ -494,7 +488,7 @@ final class SimGame implements GamePort {
      * getFirstEmptyStack (hotbar scanned first) - the "sword jump". A swap
      * with an empty hotbar slot is a pure two-way exchange.
      */
-    void swapMode2(int slotId, int hotbarIdx) {
+    private void swapMode2(int slotId, int hotbarIdx) {
         Stack hotbar = slots[36 + hotbarIdx];      // itemstack7 = hotbar item
         Stack clicked = slots[slotId];             // itemstack11 = slot content
         // vanilla flag: hotbar == null || (slot.inventory == inventoryplayer
@@ -592,19 +586,6 @@ final class SimGame implements GamePort {
     public RepairBrain.ItemView armorView(int armorIndex) {
         Stack s = slots[5 + armorIndex];          // 0=helmet..3=boots
         return s == null ? new RepairBrain.ItemView(-1, 0, 0, 0) : s.view();
-    }
-
-    /**
-     * InventoryPlayer.getFirstEmptyStack's scan surface: container slots 9-35
-     * (main inventory) plus 36-44 (hotbar) - any empty slot is a place the
-     * reserved staging slot's displaced item can relocate to.
-     */
-    @Override
-    public boolean hasEmptyInventorySlot() {
-        for (int i = 9; i <= 44; i++) {
-            if (slots[i] == null) return true;
-        }
-        return false;
     }
 
     /**

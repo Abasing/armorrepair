@@ -12,22 +12,25 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * ArmorRepair v4.2.0 - client-side armor repair for Forge 1.8.9.
+ * ArmorRepair v4.2.2 - client-side armor repair for Forge 1.8.9.
  *
- * v4.0.0: repairs are MANUAL. Press the repair keybind (default Y, rebindable)
- * or run /armorrepair repair and exactly ONE flow runs - on the equipped
- * piece with the LOWEST remaining durability (pieces at 100% are never
- * touched):
+ * v4.2.2 HOLD-ONLY FLOW: the mod does ONE thing and stops. Press the repair
+ * keybind (default Y, rebindable) or run /armorrepair repair and exactly ONE
+ * flow runs - on the equipped piece with the LOWEST remaining durability
+ * (pieces at 100% are never touched):
  *   1. swap the piece into an EMPTY hotbar slot (a full hotbar is refused
  *      with a clean chat message - no more stash dance),
- *   2. select that hotbar slot,
- *   3. send "/repair hand",
- *   4. wait for the server's confirmation,
- *   5. swap the piece back onto the body,
- *   6. select the splash potion of healing if one is in the hotbar
- *      (otherwise the previously held slot).
- * Spam protection: the keybind drains queued presses and a short cooldown
- * runs after every flow; a hammered key can never trigger a burst.
+ *   2. select that hotbar slot so the piece is HELD in your hand,
+ *   3. STOP. No repair command is sent, nothing is swapped back and no
+ *      potion is selected - YOU repair the piece yourself (the macro key
+ *      or chat) and re-equip it when you are done.
+ * The 4.2.1 automatic repair is GONE: on the live server the mod-sent
+ * command never repaired the mod-held piece (a ghost-item desync between
+ * the swap / held-change / command inside one tick batch), while the same
+ * command always worked when the PLAYER held the piece by hand. The fix
+ * that cannot race: send nothing. Spam protection: the keybind drains
+ * queued presses and a short cooldown runs after every flow; a hammered
+ * key can never trigger a burst.
  * v4.1.0 DOUBLE-PRESS SAFETY (default on, /armorrepair safety): the key
  * must be pressed TWICE within half a second - a single accidental press
  * does nothing but draw one gray hint line.
@@ -37,8 +40,8 @@ import org.apache.logging.log4j.Logger;
  * registers the keybind, and a press (the player's own or the helper
  * exe's) sends the configured command through the exact chat-Enter code
  * path (Forge's GuiScreen.sendChatMessage mirror, C01PacketChatMessage).
- * No chat screen is opened, nothing is typed. The exe flow presses this
- * key instead of typing into the chat.
+ * No chat screen is opened, nothing is typed. v4.2.2: this is YOUR manual
+ * repair key - the flow itself never presses it.
  *
  * v3.0.0 INPUT ARCHITECTURE (Abaser-style, at the server owner's request):
  * by default (inputMode=exe) the swaps and the cursor are performed by the
@@ -52,15 +55,14 @@ import org.apache.logging.log4j.Logger;
  * means "send the repair command now".
  *
  * The legacy mode (inputMode=packet) keeps the v2.x behavior: the mod sends
- * the swaps through PlayerControllerMP.windowClick, C09 held-item changes
- * and sendChatMessage inside a C16/C0D inventory-screen session (guiAssist).
+ * the swaps through PlayerControllerMP.windowClick and C09 held-item changes inside a C16/C0D session (guiAssist).
  */
 @Mod(modid = ArmorRepair.MODID, name = ArmorRepair.NAME, version = ArmorRepair.VERSION,
      acceptedMinecraftVersions = "[1.8.9]", clientSideOnly = true)
 public class ArmorRepair {
     public static final String MODID = "armorrepair";
     public static final String NAME = "ArmorRepair";
-    public static final String VERSION = "4.3.0";
+    public static final String VERSION = "4.2.2";
 
     public static final Logger LOGGER = LogManager.getLogger(NAME);
 
@@ -85,7 +87,7 @@ public class ArmorRepair {
 
             // v4.2.0: the repair MACRO keybind (default TAB) - one real key
             // press sends the configured command exactly like a chat Enter
-            // would; the exe flow uses it instead of typing into the chat
+            // would; v4.2.2: the player's own manual repair key
             RepairMacro.register();
 
             // v3.0.0: own the external helper exe for the whole session. It is

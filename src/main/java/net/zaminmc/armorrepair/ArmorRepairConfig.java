@@ -58,28 +58,8 @@ public final class ArmorRepairConfig {
     /** "exe" = external helper drives the game (default, Abaser-style);
      *  "packet" = legacy mod-side clicks. */
     public static String inputMode = "exe";
-    /**
-     * v4.3.0 reserveHotbar: reserve ONE hotbar slot (1-9) as the dedicated
-     * staging slot for the armor piece. The flow then swaps the armor with
-     * THAT slot even when it is occupied - vanilla mode-2 moves whatever was
-     * in it to the first free inventory slot (the swap back puts the armor
-     * in, the reserved slot ends empty). 0 = off (default: the flow requires
-     * an EMPTY hotbar slot exactly like v4.0-4.2). Set with
-     * /armorrepair reserve [1-9|off].
-     */
-    public static int reserveHotbarSlot = 0;
-    /**
-     * v4.3.0 "Against The Odds": when everything worked but the REPAIR
-     * itself failed (the server refused the command, denied permission or
-     * never replied), the flow does NOT re-wear the damaged piece - it
-     * keeps holding it in the staging hotbar slot, prints ONE clean red
-     * chat line, and stops. The player repairs and re-equips manually from
-     * that point. Default ON (it only changes the failure path; /armorrepair
-     * test still rolls back). Toggle with /armorrepair hold [on|off].
-     */
-    public static boolean holdOnRepairFailure = true;
     /** After a successful repair select the first hotbar splash potion of
-     *  healing; fall back to the previously held slot. */
+     *  healing; unused since v4.2.2 - the hold-only flow never selects one. */
     public static boolean preferHealPotion = true;
     /** v4.0.0: block the player's own clicks/keys while a repair flow has
      *  its screens open (accidental drops and slot swaps become impossible;
@@ -115,7 +95,11 @@ public final class ArmorRepairConfig {
         enabled = c.getBoolean("enabled", "general", enabled,
                 "Master switch for the repair keybind and /armorrepair repair.");
         command = c.getString("command", "general", command,
-                "The repair command sent to the server while the armor piece is held.");
+                "The repair command sent by a MACRO KEY press (default TAB) while the\n"
+                + "armor piece is held - your manual repair key. v4.2.2: the automatic\n"
+                + "flow itself NEVER sends this command: it only moves the piece into\n"
+                + "an empty hotbar slot and holds it - YOU repair it (macro key or chat)\n"
+                + "and re-equip it.");
         cooldownTicks = clamp(c.getInt("cooldownTicks", "general", cooldownTicks,
                 0, 1200,
                 "v4.0.0: after every repair flow (success or failure), wait this many\n"
@@ -152,34 +136,9 @@ public final class ArmorRepairConfig {
                         + "accidental press (mid-fight, reaching for another key) does\n"
                         + "nothing. The first press of a pair shows one gray hint line.\n"
                         + "Toggle at runtime with /armorrepair safety on|off.");
-        reserveHotbarSlot = clamp(c.getInt("reserveHotbarSlot", "general", reserveHotbarSlot,
-                0, 9,
-                "v4.3.0 reserveHotbar: reserve ONE hotbar slot (1-9) as the dedicated\n"
-                        + "staging slot for the armor piece during a repair. The flow swaps\n"
-                        + "the armor with that slot EVEN WHEN IT HOLDS AN ITEM - vanilla\n"
-                        + "moves the displaced item to the first free inventory slot (hotbar\n"
-                        + "scanned first) and the swap-back leaves the reserved slot empty.\n"
-                        + "0 = off (default): a free EMPTY hotbar slot is required, exactly\n"
-                        + "like before. When the reserved slot holds an item at least one\n"
-                        + "other empty inventory slot must exist - the flow refuses cleanly\n"
-                        + "with a full inventory. Set at runtime with\n"
-                        + "/armorrepair reserve [1-9|off]."),
-                0, 9);
-        holdOnRepairFailure = c.getBoolean("holdOnRepairFailure", "general",
-                holdOnRepairFailure,
-                "v4.3.0 'Against The Odds': when the flow worked up to the repair command\n"
-                        + "but the REPAIR itself failed (server refusal, permission denial,\n"
-                        + "no reply within the timeout), the piece is NOT re-worn - the flow\n"
-                        + "keeps HOLDING it in the staging hotbar slot, prints one clean red\n"
-                        + "chat line and stops; you repair and re-equip manually from there.\n"
-                        + "Earlier failures (helper death, hover/swap problems) still roll\n"
-                        + "back exactly as before, and /armorrepair test still rolls back.\n"
-                        + "Toggle at runtime with /armorrepair hold [on|off].");
         preferHealPotion = c.getBoolean("preferHealPotion", "general", preferHealPotion,
-                "After a SUCCESSFUL repair, select the first hotbar slot holding a SPLASH\n"
-                        + "potion of healing (only hotbar slots count - potions in the main\n"
-                        + "inventory cannot be used mid-fight). If there is none, the\n"
-                        + "previously held slot is selected instead.");
+                "Unused since v4.2.2 (kept for compatibility): the hold-only flow ends\n"
+                        + "with the piece HELD in the staging slot and never selects a potion.");
         guardInput = c.getBoolean("guardInput", "general", guardInput,
                 "v4.0.0: while a repair flow has the inventory screen open,\n"
                         + "block YOUR clicks and keys on that screen - an accidental click\n"
@@ -187,19 +146,15 @@ public final class ArmorRepairConfig {
                         + "active while a flow runs; screens you open yourself are untouched.\n"
                         + "The helper's own key presses are exempted.");
         successPattern = c.getString("successPattern", "detection", successPattern,
-                "Regex matched (case-insensitive) against every server chat line while a\n"
-                + "repair is pending. A match confirms success immediately - this is how the\n"
-                + "SKYPVP line \"Your item in hand has been repaired.\" is detected.\n"
-                + "Empty string disables reply detection (the 8 s timeout is the fallback).");
+                "Unused since v4.2.2 (kept for compatibility): the hold-only flow sends\n"
+                + "no command, so no server reply is matched.");
         failurePatterns = c.getStringList("failurePatterns", "detection", failurePatterns,
-                "Case-insensitive substrings that mark a refusal reply; the flow rolls\n"
-                + "back immediately instead of waiting for the timeout. The permission\n"
-                + "entries (command.notPermitted, no permission, ...) also make\n"
-                + "/armorrepair test report a PASS when the account lacks the repair\n"
-                + "permission (e.g. an alt account).");
+                "Unused since v4.2.2 (kept for compatibility): the hold-only flow sends\n"
+                + "no command, so no server reply is matched.");
         repairTimeoutTicks = clamp(c.getInt("repairTimeoutTicks", "timing", repairTimeoutTicks,
                 20, 1200,
-                "How long to wait for the server's reply, in ticks (20 = 1 second)."),
+                "Unused since v4.2.2 (kept for compatibility): the hold-only flow waits\n"
+                + "for no server reply."),
                 20, 1200);
         verifyDelayTicks = clamp(c.getInt("verifyDelayTicks", "timing", verifyDelayTicks,
                 1, 100,
@@ -209,8 +164,7 @@ public final class ArmorRepairConfig {
                 0, 100, "Small pause between flow steps - looks human, leaves room for syncs."),
                 0, 100);
         settleTicks = clamp(c.getInt("settleTicks", "timing", settleTicks, 0, 100,
-                "Pause between selecting the armor and sending the command, and after\n"
-                + "the server's confirmation."), 0, 100);
+                "Pause between the swap and the held-item selection inside the flow."), 0, 100);
         humanize = c.getBoolean("humanize", "timing", humanize,
                 "Add 0-2 ticks of random jitter to every wait.");
         debug = c.getBoolean("debug", "debug", debug,
@@ -258,33 +212,6 @@ public final class ArmorRepairConfig {
         }
     }
 
-    /**
-     * Runtime setter for /armorrepair reserve [1-9|off]: persists to the
-     * config file. 0 = off.
-     */
-    public static void setReservedSlot(int slot) {
-        reserveHotbarSlot = clamp(slot, 0, 9);
-        if (cached != null) {
-            cached.get("general", "reserveHotbarSlot", 0,
-                    "reserved hotbar staging slot (0 = off, 1-9 = hotbar slot)")
-                    .set(reserveHotbarSlot);
-            cached.save();
-        }
-    }
-
-    /**
-     * Runtime toggle for /armorrepair hold [on|off]: the v4.3.0
-     * hold-on-repair-failure behaviour, persisted to the config file.
-     */
-    public static void setHoldOnFailure(boolean on) {
-        holdOnRepairFailure = on;
-        if (cached != null) {
-            cached.get("general", "holdOnRepairFailure", true,
-                    "hold the piece on a failed repair (Against The Odds)").set(on);
-            cached.save();
-        }
-    }
-
     /** True when the external helper exe mode is selected. */
     public static boolean exeMode() {
         return "exe".equalsIgnoreCase(inputMode);
@@ -297,16 +224,13 @@ public final class ArmorRepairConfig {
     public static RepairBrain.Settings buildSettings() {
         return new RepairBrain.Settings(enabled, command, successPattern, failurePatterns,
                 repairTimeoutTicks, cooldownTicks, verifyDelayTicks, stepDelayTicks,
-                settleTicks, humanize, guiAssist, exeMode(), preferHealPotion,
-                reserveHotbarSlot, holdOnRepairFailure);
+                settleTicks, humanize, guiAssist, exeMode(), preferHealPotion);
     }
 
     public static String summary() {
         return "enabled=" + enabled + " mode=" + inputMode + " command=\"" + command
                 + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
                 + "t guiAssist=" + guiAssist + " preferHealPotion=" + preferHealPotion
-                + " reserve=" + (reserveHotbarSlot > 0 ? "hotbar " + reserveHotbarSlot : "off")
-                + " holdOnFailure=" + holdOnRepairFailure
                 + " guardInput=" + guardInput + " doublePress=" + requireDoublePress
                 + " debug=" + debug;
     }

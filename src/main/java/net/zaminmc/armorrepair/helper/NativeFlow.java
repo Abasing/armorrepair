@@ -10,7 +10,7 @@ import net.zaminmc.armorrepair.ArmorRepairConfig;
 import net.zaminmc.armorrepair.RepairBrain;
 
 /**
- * v4.1.0 EXE-mode repair flow - the pure engine. Runs on the background
+ * v4.2.2 EXE-mode repair flow - the pure engine. Runs on the background
  * "ArmorRepair-Native" executor while the {@link RepairBrain} waits in its
  * NATIVE state. This class has NO Minecraft imports: everything it needs to
  * know comes through {@link GamePort} and everything it does goes through
@@ -25,7 +25,8 @@ import net.zaminmc.armorrepair.RepairBrain;
  *     real input; the vanilla client code builds and sends every packet
  *     itself (transaction ids included).
  *
- * The full sequence, all of it real input through the exe:
+ * v4.2.2 HOLD-ONLY FLOW - the sequence, all of it real input through the
+ * exe, ENDS at the hold:
  *
  *   1. inventory key -> the vanilla runTick E-key path opens the inventory
  *                      screen (C16 OPEN_INVENTORY + GuiInventory); the
@@ -42,19 +43,20 @@ import net.zaminmc.armorrepair.RepairBrain;
  *                      HOVERED (verified!) slot with the hotbar slot
  *   5. inventory key -> the vanilla GuiContainer close path (C0D
  *                      CloseWindow through EntityPlayerSP.closeScreen)
- *   6. digit key     -> vanilla hotbar select + C09 HeldItemChange
- *   7. macro key     -> v4.2.0: ONE real key press on the mod's repair-macro
- *                       keybind (default TAB); the handler's client-tick
- *                       drain sends the configured command exactly like a
- *                       chat Enter would (GuiScreen.sendChatMessage mirror,
- *                       C01 ChatMessage) - no chat screen is ever opened,
- *                       no text field exists, no WM_CHAR is typed; the send
- *                       is verified through the MacroSend marker
- *   8. repair confirmed by the server's chat reply or durability sync
- *   9. steps 1-5 again -> the piece is swapped back onto the armor slot
- *  10. final digit   -> selects the splash potion of healing (if one is in
- *                      the hotbar) or the previously held slot; the player's
- *                      cursor is restored to where it was
+ *   6. digit key     -> vanilla hotbar select + C09 HeldItemChange: the
+ *                      piece is HELD in the player's hand
+ *
+ *                      ...and THAT IS ALL. Nothing else is pressed: no
+ *                      macro key, no command, no reply is read, nothing
+ *                      is swapped back and no potion is selected - the
+ *                      player repairs the piece themselves (v4.2.2).
+ * THAT IS ALL (v4.2.2). The 4.2.1 command stage is gone: on the live
+ * server the mod-sent command never repaired the mod-held piece (a
+ * ghost-item desync between the swap / held-change / command inside one
+ * tick batch), while the same command always worked when the PLAYER held
+ * the piece by hand. The fix that cannot race: send nothing. The player
+ * repairs the piece themselves (their macro key press or chat - the
+ * macro key is THEIR manual repair key now) and re-equips it when done.
  *
  * Click safety (guardInput): while the flow's own screens are open, the
  * player's clicks are dead and their keys are swallowed except the escape
@@ -69,16 +71,17 @@ public final class NativeFlow implements Runnable {
 
     private static final Logger LOG = LogManager.getLogger("ArmorRepair");
 
-    /** Chat lines the handler captured; polled for the repair confirmation. */
+    /**
+     * Chat lines the handler captured. v4.2.2: the hold-only flow sends no
+     * command and reads no replies - the queue is kept because the handler
+     * still feeds it (debug logging) and the contract stays stable.
+     */
     public static final ConcurrentLinkedQueue<String> REPLY_QUEUE = new ConcurrentLinkedQueue<String>();
 
     private static final long SCREEN_WAIT_MS = 900;
     private static final long ACTION_WAIT_MS = 450;
     /** Total budget for aiming + verifying the hover before a hard abort. */
     private static final long HOVER_VERIFY_MS = 450;
-    /** Budget for the macro key press to send the command (the handler's
-     *  client-tick drain runs within a tick of the press). */
-    private static final long MACRO_VERIFY_MS = 450;
     private static final long POLL_MS = 5;
     private static final long ROLLBACK_SCREEN_WAIT_MS = 3000;
 
@@ -88,18 +91,12 @@ public final class NativeFlow implements Runnable {
     }
 
     private final RepairBrain brain;
-    private final RepairBrain.Settings cfg;
     private final GamePort port;
     private final HelperLink link;
     private final int armorIndex;      // 0=helmet..3=boots
     private final int hotbarE;         // empty hotbar slot used as the staging slot
     private final int originalHeld;    // hotbar index the player had selected
     private final int armorItemId;     // the item id of the piece being repaired
-    /** v4.3.0 reserveHotbar: the staging slot's content just before the
-     *  unequip digit is pressed - distinguishes "the server refused the swap
-     *  (nothing changed anywhere)" from "the digit hit a different slot" in
-     *  the reserved mode, where the staging slot is allowed to be occupied. */
-    private RepairBrain.ItemView stageBeforePress;
     private final Listener listener;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     /** True while the flow guards its screens (config guardInput). */
@@ -108,9 +105,6 @@ public final class NativeFlow implements Runnable {
     private final long startedAt = System.nanoTime();
     private boolean armorMoved;
     private String failReason;
-    private String lastReply;
-    private boolean permissionDenied;
-    private boolean sawDurabilityDrop;
     /**
      * Set when a number-key swap landed on the wrong slot (the player's
      * cursor moved between the verified hover and the key press): the note
@@ -133,7 +127,6 @@ public final class NativeFlow implements Runnable {
                int originalHeld, RepairBrain.ItemView armorView, Listener listener,
                boolean guard) {
         this.brain = brain;
-        this.cfg = brain.getSettings();
         this.port = port;
         this.link = link;
         this.armorIndex = armorIndex;
@@ -214,8 +207,6 @@ public final class NativeFlow implements Runnable {
         if (hotVk < 0 || hotLwjgl < 0) throw new Abort("hotbar slot " + (hotbarE + 1)
                 + " is bound to a mouse button - cannot select it with the helper");
 
-        int beforeDamage = currentDamage();
-
         // wait until the player has no screen open (they may just have closed chat)
         waitFor("no screen open", SCREEN_WAIT_MS, new Condition() {
             public boolean holds() {
@@ -226,95 +217,34 @@ public final class NativeFlow implements Runnable {
         if (guard) InputGuard.begin();
         link.saveCursor(); // the player's cursor is put back at the end
 
-        log("info", "EXE flow: " + pieceName() + " -> "
-                + (reserved()
-                    ? "RESERVED hotbar " + (hotbarE + 1)
-                        + (port.hotbarView(hotbarE).isPresent()
-                            ? " (holds an item - vanilla moves it aside)" : " (empty)")
-                    : "hotbar " + hotbarE)
+        log("info", "EXE flow: " + pieceName() + " -> hotbar " + hotbarE
                 + " (verified hover + digit swap, cursor is restored afterwards)");
 
         // ---- phase A: armor -> hotbar (inventory, verified hover, digit) --
         swapWithArmorSlot(false, hotVk, hotLwjgl);
 
-        // ---- phase B: select the piece, send the command (one macro press)
-        // ---- phase C: wait for the server to confirm the repair -----------
-        // v4.3.0 "Against The Odds": a failure HERE - and only here - holds
-        // the piece instead of rolling back (the player repairs and re-equips
-        // manually). Everything before the command stage still rolls back.
-        commandStageActive = true;
-        try {
-            if (heldNow() != hotbarE) {
-                link.key(hotVk); // no screen open: vanilla hotbar select + C09
-                final int expect = hotbarE;
-                waitFor("armor held", ACTION_WAIT_MS, new Condition() {
-                    public boolean holds() {
-                        return heldNow() == expect;
-                    }
-                });
-            }
-            macroRepairCommand();
-
-            long timeoutMs = Math.max(20, cfg.repairTimeoutTicks) * 50L;
-            long enterAt = System.currentTimeMillis();
-            while (true) {
-                checkCancelled();
-                requirePlayer();
-                pollReplies();
-                if (failReason != null) throw new Abort(failReason);
-                if (repairConfirmed(beforeDamage)) break;
-                try {
-                    Thread.sleep(POLL_MS);
-                } catch (InterruptedException e) {
-                    throw new Abort("interrupted while waiting for the server reply");
+        // ---- phase B: select the piece as the held item - the HOLD --------
+        if (heldNow() != hotbarE) {
+            link.key(hotVk); // no screen open: vanilla hotbar select + C09
+            final int expect = hotbarE;
+            waitFor("armor held", ACTION_WAIT_MS, new Condition() {
+                public boolean holds() {
+                    return heldNow() == expect;
                 }
-                if (System.currentTimeMillis() - enterAt > timeoutMs) {
-                    throw new Abort("no server reply within " + cfg.repairTimeoutTicks
-                            + " ticks - no permission? command disabled? lag?");
-                }
-            }
-        } catch (Abort a) {
-            commandStageActive = false;
-            if (shouldHold(a)) {
-                return heldOnFailure(a);
-            }
-            throw a;
-        }
-        commandStageActive = false;
-        int afterDamage = currentDamage();
-        if (afterDamage < beforeDamage) sawDurabilityDrop = true;
-
-        // ---- phase D: armor back onto the body ----------------------------
-        swapWithArmorSlot(true, hotVk, hotLwjgl);
-
-        // ---- phase E: select the splash healing potion (or previous slot) -
-        int target = finalSlot();
-        String targetNote;
-        if (target >= 0 && heldNow() != target) {
-            int vk = port.hotbarKeyVk(target);
-            if (vk >= 0) {
-                link.key(vk); // no screen open: vanilla hotbar select
-                final int t = target;
-                waitFor("final slot " + t + " selected", ACTION_WAIT_MS, new Condition() {
-                    public boolean holds() {
-                        return heldNow() == t;
-                    }
-                });
-                targetNote = target == originalHeld
-                        ? "previous slot restored" : "splash healing potion selected (slot "
-                        + (target + 1) + ")";
-            } else {
-                targetNote = "final slot " + (target + 1) + " is mouse-bound - keeping the "
-                        + "current selection";
-            }
-        } else {
-            targetNote = target == heldNow() ? "selection unchanged" : "previous slot restored";
+            });
         }
 
-        String note = pieceName() + " repaired in " + elapsedMs() + " ms; " + targetNote
-                + (sawDurabilityDrop ? "; durability synced" : "; confirmed by the server reply");
+        // v4.2.2: the piece is HELD - the flow ENDS here. No repair command
+        // is sent (the 4.2.1 ghost-item failure: the command never repaired
+        // the mod-held piece), nothing is swapped back and no potion is
+        // selected - the player repairs the piece themselves (their macro
+        // key press or chat) and re-equips it when they are done. That is
+        // the whole v4.2.2 contract.
+        String note = pieceName() + " is HELD in your hand (hotbar slot "
+                + (hotbarE + 1) + ") - repair it now (macro key or chat) and re-equip it when you are done";
+
         log("info", "EXE flow DONE: " + note);
-        return result(true, false, null, note);
+        return result(true, null, note);
     }
 
     // ------------------------------------------------------- verified swap
@@ -348,11 +278,6 @@ public final class NativeFlow implements Runnable {
             if (!armorSlotOccupied()) {
                 throw new Abort("the " + pieceName() + " is no longer equipped");
             }
-            // v4.3.0 reserveHotbar: remember what the staging slot holds right
-            // now - a refused swap changes NOTHING (reserved slot keeps its
-            // item), while a misfire (the digit hit a slot under a moved
-            // cursor) always does.
-            stageBeforePress = port.hotbarView(hotbarE);
         }
 
         int containerSlot = 5 + armorIndex;
@@ -446,27 +371,12 @@ public final class NativeFlow implements Runnable {
                         // - so the digit is pressed ONLY when both sides of
                         // the exchange are exactly as planned. The abort
                         // leaves everything untouched.
-                        // v4.3.0 reserveHotbar: a RESERVED staging slot is
-                        // ALLOWED to hold an item - that is the feature - but
-                        // the displaced item still needs a free inventory slot
-                        // to move to (a full inventory makes vanilla refuse
-                        // the swap silently); the restore-side armor-slot
-                        // check may accept a same-type occupant (the displaced
-                        // armor the vanilla swap put there - a pure two-way
-                        // exchange puts the repaired piece back).
                         if (!restore && port.hotbarView(hotbarE).isPresent()) {
-                            if (!reserved()) {
-                                throw new Abort("hotbar slot " + (hotbarE + 1)
-                                        + " is no longer empty (picked something up?) - nothing "
-                                        + "was pressed, nothing was moved");
-                            }
-                            if (!port.hasEmptyInventorySlot()) {
-                                throw new Abort("the item in reserved hotbar slot "
-                                        + (hotbarE + 1) + " has nowhere to go (no empty inventory "
-                                        + "slot) - nothing was pressed, nothing was moved");
-                            }
+                            throw new Abort("hotbar slot " + (hotbarE + 1)
+                                    + " is no longer empty (picked something up?) - nothing "
+                                    + "was pressed, nothing was moved");
                         }
-                        if (restore && port.armorView(armorIndex).isPresent() && !reserved()) {
+                        if (restore && port.armorView(armorIndex).isPresent()) {
                             throw new Abort("the " + pieceName() + "'s armor slot is "
                                     + "occupied again - nothing was pressed, nothing was moved");
                         }
@@ -597,20 +507,6 @@ public final class NativeFlow implements Runnable {
         }
         RepairBrain.ItemView stage = port.hotbarView(hotbarE);
         if (stage.isPresent()) {
-            // v4.3.0 reserveHotbar: with a reserved staging slot the slot is
-            // EXPECTED to hold an item. When nothing changed anywhere (the
-            // armor is still equipped and the slot still holds exactly what it
-            // held before the press), the server refused the swap - the precise
-            // diagnosis; anything else is the 3.0.0 misfire (the digit hit the
-            // slot under the player's moved cursor).
-            if (armorSlotOccupied() && stage.sameStack(stageBeforePress)) {
-                // nothing changed anywhere - a misfire always CHANGES the
-                // staging slot (the hovered slot's item lands in it), so an
-                // unchanged slot can only mean the server refused the swap
-                throw new Abort("the server did not apply the swap - the " + pieceName()
-                        + " is still equipped and reserved hotbar " + (hotbarE + 1)
-                        + " still holds its previous item");
-            }
             misfireNote = "MANUAL: the swap hit the slot under your cursor - hotbar "
                     + (hotbarE + 1) + " now holds a " + stage.id + " (item " + stage.count
                     + ", damage " + stage.damage + "). Open the inventory, hover the empty slot "
@@ -691,99 +587,6 @@ public final class NativeFlow implements Runnable {
     }
 
     /**
-     * Send the repair command with ONE real key press (v4.2.0): the exe
-     * taps the mod's repair-macro keybind (default TAB, rebindable) and the
-     * handler's client-tick drain sends {@code cfg.command} exactly like a
-     * chat Enter would - the GuiScreen.sendChatMessage mirror (history +
-     * ClientCommandHandler gate + C01PacketChatMessage). No chat screen is
-     * ever opened, no text field exists, no WM_CHAR is typed; the send
-     * is verified through the MacroSend marker.
-     *
-     * v4.2.1 DIRECT-MIRROR FALLBACK (the live 4.2.0-17 run, 15/15 flows):
-     * in some environments the posted key press never ticks the keybind at
-     * all - every other exe input works (the E/digit presses consumed by
-     * an open GUI land, the armor-held select lands), but the no-screen
-     * runTick keybind tick is eaten between PostMessage and KeyBinding
-     * (OptiFine/5zig/mkb patch this exact surface). When the verification
-     * window closes with no send, the flow asks the port for ONE direct
-     * client-thread send of the same mirror (the identical C01 packet the
-     * drain builds), re-checks arrivedAfter first and opens the drain
-     * suppression window - the packet-level verification is unchanged and
-     * the drain can never double-send. If the fallback is refused too, the
-     * flow aborts with the drain's stage diagnostics.
-     *
-     * The verification is the {@link MacroSend} marker: the drain records
-     * every send it makes and the flow waits for a send of EXACTLY the
-     * expected command. If the press never lands (the key was rebound,
-     * mouse-bound, or a screen swallowed it) or the command changed under
-     * the flow (a config reload), nothing is confirmed and the flow aborts
-     * cleanly - the same packet-level safety net the old typed-field
-     * read-back provided, one level up.
-     */
-    private void macroRepairCommand() throws Abort, HelperLink.Failure {
-        final int vk = port.macroKeyVk();
-        if (vk < 0) {
-            throw new Abort("the repair macro key is bound to a mouse button or"
-                    + " unmappable - rebind it to a keyboard key (Options > Controls)");
-        }
-        waitScreenClear("before the macro key");
-        // The reply queue may hold lines that arrived while the flow was
-        // still swapping (teammates, broadcasts) - a success-looking line
-        // that predates the command must never confirm a repair. Clear right
-        // before the press: every line that lands afterwards is a plausible
-        // reply to THIS command. (The residual window - an unrelated
-        // matching line arriving between the send and the real reply - is
-        // inherent to chat-based confirmation and mitigated by the synced
-        // durability check; see the successPattern config comment.)
-        REPLY_QUEUE.clear();
-        MacroSend.clearSuppression();   // a stale fallback window must never
-                                        // swallow THIS flow's own press
-        final String command = cfg.command;
-        final long fromMs = System.currentTimeMillis();
-        link.key(vk);
-
-        long deadline = System.currentTimeMillis() + MACRO_VERIFY_MS;
-        while (true) {
-            checkCancelled();
-            requirePlayer();
-            if (MacroSend.arrivedAfter(fromMs, command)) break;
-            if (System.currentTimeMillis() > deadline) {
-                // a send was already recorded in this window but does not
-                // match: the command changed under the flow (config reload)
-                // or a foreign send landed - the exact-string contract says
-                // it is NEVER confirmed and the fallback must NOT pile a
-                // second packet on top of it
-                String foreign = MacroSend.sendSince(fromMs);
-                if (foreign != null && !foreign.equals(command)) {
-                    throw new Abort("the macro key press did not send \""
-                            + command + "\" - it sent \"" + foreign
-                            + "\" instead (the command changed under the flow)"
-                            + " - nothing was confirmed - "
-                            + MacroSend.describeWindow(fromMs));
-                }
-                if (port.directSendCommand(command, fromMs)) {
-                    log("info", "the macro key press did not tick the repair-macro"
-                            + " keybind in this environment (" + MacroSend.lastSendMode()
-                            + " path) - the command went out through the vanilla"
-                            + " chat-Enter mirror directly (identical C01 packet;"
-                            + " " + MacroSend.describeWindow(fromMs) + ")");
-                    break;
-                }
-                final String recorded = MacroSend.lastRecordedCommand();
-                throw new Abort("the macro key press did not send \"" + command
-                        + "\" - nothing was confirmed"
-                        + (recorded == null ? " (no send recorded)"
-                            : " (last send recorded: \"" + recorded + "\")")
-                        + " - " + MacroSend.describeWindow(fromMs));
-            }
-            sleep(POLL_MS);
-        }
-        InputGuard.noteSentCommand(command);
-        log("debug", "command sent (" + MacroSend.lastSendMode()
-                + "): " + command);
-    }
-
-    /**
      * Close any screen the flow has open - through the exe with a real key
      * press (inventory key for inventory screens, ESC for chat); the
      * mod-side close only runs as a last-resort fallback when the helper is
@@ -852,44 +655,6 @@ public final class NativeFlow implements Runnable {
         }
     }
 
-    // ------------------------------------------------------- hold on failure
-
-    /** True while the flow is inside the command stage (phase B + C). */
-    private boolean commandStageActive;
-
-    /**
-     * v4.3.0 "Against The Odds" gate: hold ONLY a genuine repair failure
-     * while the piece is staged. Never for test flows (they roll back for
-     * the verdict), never for cancellations, never when the player is gone
-     * (nothing meaningful can be held) - and only while the piece actually
-     * sits in the staging slot.
-     */
-    private boolean shouldHold(Abort a) {
-        if (!cfg.holdOnRepairFailure) return false;
-        if (brain.isTestRunning() || cancelled.get()) return false;
-        String m = a.getMessage();
-        if (m == null) return false;
-        if (m.contains("player inactive") || m.contains("cancelled by the host")
-                || m.contains("interrupted")) {
-            return false;
-        }
-        return armorInStage();
-    }
-
-    /**
-     * The hold exit: the piece STAYS in the staging hotbar slot, the cursor
-     * is restored and the screen closed (cleanupQuietly) - but NO swap-back,
-     * NO held-slot restore, NO potion select. One red chat line follows.
-     */
-    private RepairBrain.NativeResult heldOnFailure(Abort a) {
-        log("warn", "EXE flow: the repair failed at the command stage ("
-                + a.getMessage() + ") - HOLDING the " + pieceName() + " in hotbar "
-                + (hotbarE + 1) + " (no rollback; Against The Odds)");
-        return result(false, permissionDenied, a.getMessage(),
-                "HELD: the " + pieceName() + " stays in hotbar " + (hotbarE + 1)
-                        + " - repair it and re-equip it manually", true);
-    }
-
     // -------------------------------------------------------------- rollback
 
     private RepairBrain.NativeResult rollback(Abort a) {
@@ -905,11 +670,11 @@ public final class NativeFlow implements Runnable {
                 closeFlowScreen();
                 if (misfireNote != null) {
                     log("warn", "EXE flow failed before the armor moved: " + a.getMessage());
-                    return result(false, permissionDenied, a.getMessage(), misfireNote);
+                    return result(false, a.getMessage(), misfireNote);
                 }
                 log("warn", "EXE flow failed before the swap (" + a.getMessage()
                         + ") - nothing to undo");
-                return result(false, permissionDenied, a.getMessage(), "nothing was moved");
+                return result(false, a.getMessage(), "nothing was moved");
             }
             if (!armorInStage()) {
                 return catastrophic(a.getMessage() + " - and the " + pieceName()
@@ -957,7 +722,7 @@ public final class NativeFlow implements Runnable {
             }
             log("warn", "EXE flow rolled back (" + a.getMessage() + ") - " + pieceName()
                     + " re-equipped, inventory restored in " + elapsedMs() + " ms");
-            return result(false, permissionDenied, a.getMessage(), "rolled back, nothing lost");
+            return result(false, a.getMessage(), "rolled back, nothing lost");
         } catch (Throwable t) {
             return catastrophic("rollback failed (" + a.getMessage() + " / " + t
                     + ") - press E and move the " + pieceName() + " from hotbar slot "
@@ -967,7 +732,7 @@ public final class NativeFlow implements Runnable {
 
     private RepairBrain.NativeResult catastrophic(String message) {
         log("error", "EXE flow CATASTROPHIC: " + message);
-        return result(false, permissionDenied, failReason != null ? failReason
+        return result(false, failReason != null ? failReason
                 : "rollback incomplete", "MANUAL ACTION NEEDED: " + message);
     }
 
@@ -1020,55 +785,6 @@ public final class NativeFlow implements Runnable {
         return v.isPresent() && v.id == armorItemId;
     }
 
-    private int currentDamage() {
-        RepairBrain.ItemView v = port.hotbarView(hotbarE);
-        if (!v.isPresent()) {
-            v = port.armorView(armorIndex);
-        }
-        return v.isPresent() ? v.damage : 0;
-    }
-
-    /** True when the server confirmed the repair by chat reply. */
-    private boolean replyConfirmed;
-
-    private boolean repairConfirmed(int beforeDamage) {
-        if (replyConfirmed) return true;
-        // durability of the staged piece dropping can only come from the server
-        if (armorInStage()) {
-            RepairBrain.ItemView v = port.hotbarView(hotbarE);
-            if (v.damage < beforeDamage) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void pollReplies() {
-        String raw;
-        while ((raw = REPLY_QUEUE.poll()) != null) {
-            String plain = RepairBrain.stripColors(raw);
-            if (plain.isEmpty()) continue;
-            lastReply = plain;
-            if (brain.matchesSuccessPattern(plain)) {
-                replyConfirmed = true;
-                log("info", "server confirmed the repair: \"" + plain + "\"");
-            } else if (RepairBrain.isPermissionDenial(plain)) {
-                permissionDenied = true;
-                failReason = "permission denied by the server: \"" + plain + "\"";
-            } else if (brain.matchesFailurePattern(plain)) {
-                failReason = "server refused: \"" + plain + "\"";
-            }
-        }
-    }
-
-    private int finalSlot() {
-        if (cfg.preferHealPotion) {
-            int heal = port.healPotionHotbarSlot();
-            if (heal >= 0 && heal != hotbarE) return heal;
-        }
-        return originalHeld;
-    }
-
     // ---------------------------------------------------------------- helpers
 
     private void requirePlayer() throws Abort {
@@ -1097,21 +813,9 @@ public final class NativeFlow implements Runnable {
         return RepairBrain.PIECE_NAMES[armorIndex];
     }
 
-    /** v4.3.0 reserveHotbar: true when this flow's staging slot IS the reserved one. */
-    private boolean reserved() {
-        return cfg.reserveHotbarSlot >= 1 && cfg.reserveHotbarSlot == hotbarE + 1;
-    }
-
-    private RepairBrain.NativeResult result(boolean success, boolean permissionPass,
-                                            String failReason, String note) {
-        return result(success, permissionPass, failReason, note, false);
-    }
-
-    private RepairBrain.NativeResult result(boolean success, boolean permissionPass,
-                                            String failReason, String note,
-                                            boolean heldOnFailure) {
-        return new RepairBrain.NativeResult(success, permissionPass, sawDurabilityDrop,
-                failReason, lastReply, note, heldOnFailure);
+    /** v4.2.2: three fields - no permission pass, no last reply, no durability flag. */
+    private RepairBrain.NativeResult result(boolean success, String failReason, String note) {
+        return new RepairBrain.NativeResult(success, failReason, note);
     }
 
     private static void log(String level, String message) {

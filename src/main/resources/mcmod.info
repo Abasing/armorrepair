@@ -2,10 +2,12 @@
   {
     "modid": "armorrepair",
     "name": "ArmorRepair",
-    "description": "Client-side armor repair keybind. Press the key (default Y, twice - double-press safety) to repair exactly ONE piece - the most damaged - via the server's repair command. An external helper exe (owned and auto-killed by the mod) performs the real cursor moves and key presses, and the repair command goes out on one macro key press (default TAB) - Abaser style - with the hover VERIFIED before every key press, your clicks blocked while the flow runs, and the splash healing potion selected afterwards. Minimal chat, quiet console with /armorrepair debug on|off.",
+    "description": "Client-side armor repair keybind. Press the key (default Y, twice - double-press safety) to move exactly ONE piece - the most damaged - into an empty hotbar slot and HOLD it in your hand. That is all it does (v4.2.2 hold-only flow): no repair command is sent, nothing is swapped back - YOU repair the piece (macro key TAB or chat) and re-equip it. An external helper exe (owned and auto-killed by the mod) performs the real cursor moves and key presses - Abaser style - with the hover VERIFIED before every key press and your clicks blocked while the flow runs. Minimal chat, quiet console with /armorrepair debug on|off.",
     "version": "${version}",
     "mcversion": "${mcversion}",
-    "authorList": ["Abasing"],
+    "authorList": [
+      "Abasing"
+    ],
     "credits": "",
     "logoFile": "",
     "screenshots": [],
