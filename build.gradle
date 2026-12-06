@@ -9,7 +9,7 @@ buildscript {
 }
 apply plugin: 'net.minecraftforge.gradle.forge'
 
-version = '4.4.1'
+version = '4.4.1-29'
 group = 'net.zaminmc'
 archivesBaseName = 'ArmorRepair'
 
