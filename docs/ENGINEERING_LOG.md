@@ -634,3 +634,52 @@ macro-failure scenarios assert the hold end state (piece in staging,
 armor slot empty, held slot stays, heldOnFailure carried, exactly one
 digit press); test-mode rollback pinned; the packet-mode driver runs the
 REAL brain state machine end to end for hold and for the reserved slot.
+
+## v4.4.1 - the v4.4.0 rewrite dropped the verified macro send (2026-12-06)
+
+The three-mode commit rebuilt the semi/full send phase from scratch and
+went back to BLIND macro key taps: `link.key(macroVk)` twice, no
+MacroSend verification, no direct-mirror fallback, and the mapping taken
+from the settings snapshot (`WinKeys.map(cfg.macroKeyCode)`) instead of
+the live keybind. The v4.2.0-17 machinery (the verified marker, the
+direct mirror, the suppression window, the stage diagnostics) stayed in
+the tree - orphaned, referenced only by the drain-path scenarios - while
+the flow that needed it most regressed to the exact failure shape that
+machinery was built to fix: in an environment where the posted press
+never ticks the keybind (OptiFine/5zig/mkb patch that surface), both taps
+die silently, the flow watches the full repairWaitTicks for a repair that
+cannot come and reports UNREPAIRED. A mouse-bound macro key had the same
+dead end (one warn line, then the dead watch).
+
+The fix restores the v4.2.1 discipline per send, twice per flow:
+
+1. The send is a real macro key press whose landing is verified through
+   the MacroSend marker within 450 ms (the drain ticks every 50 ms; the
+   press lands within one or two). On expiry: a foreign send in the
+   window (config reload, changed command) aborts unconfirmed - never
+   confirmed, never piled on; otherwise the direct-mirror fallback sends
+   the identical chat-Enter C01 once, and a refused fallback aborts with
+   the drain's stage diagnostics. Abort = rollback = the piece goes back
+   on the body UNREPAIRED - the honest failure, not a silent timeout.
+2. The suppression window is cleared ONLY before the flow's FIRST send.
+   The v4.2.1 contract ("one fallback send per window") has to survive
+   two sends in one flow: tap 2 must never reopen the drain window over
+   a straggler press from send 1's fallback. A tap-2 press consumed by a
+   still-open window fails its own verification and recovers through the
+   fallback after the window expires - one packet either way.
+3. The LIVE binding (`port.macroKeyVk`) is read at send time - a rebind
+   without a config reload can no longer send the command to a dead key
+   (ARCHITECTURE.md already claimed this; the code now actually does it).
+4. A mouse-bound macro key (`macroKeyVk() < 0`) sends directly through
+   the mirror instead of warning and watching - the identical packet, no
+   dead seconds. The directSendCommand fromMs is "now", so a previous
+   flow's recorded send can never stand in for this one.
+
+The ghost-item gap itself is untouched (750 ms, empirically set by the
+4.2.1 failures): the first send's damage poll starts at the press, so a
+fallback-carried send does not extend the gap, and the skip-the-second-
+send rule is unchanged. Pinned by five new scenarios over the existing
+fault surfaces (swallowMacroPress, eatMacroKeyEvents, refuseDirectSend,
+macroSendOverride, macroKeyMouseBound): exactly one fallback C01 on a
+dead press, zero packets with the fallback refused, the foreign command
+aborts without a pile-on, the mouse-bound key repairs.

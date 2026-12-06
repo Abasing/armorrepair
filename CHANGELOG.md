@@ -3,6 +3,18 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.4.1]
+
+### Fixed
+
+- **semi/full reliability** (exe mode): every repair-command send is now
+  verified - when the posted macro key press never lands (some OptiFine/
+  5zig-style keybind patches eat it), the command goes out through the
+  identical chat-Enter packet directly instead of silently never sending
+  and ending UNREPAIRED. The macro key is read from the live keybinding
+  (a rebind without a config reload works) and a mouse-bound macro key
+  sends the same way instead of stalling the flow into a dead watch.
+
 ## [4.4.0]
 
 ### Added

@@ -193,6 +193,14 @@ final class SimGame implements GamePort {
      *  open / client thread dead) - the flow must abort cleanly with the
      *  stage diagnostics and NOTHING may reach the server. */
     boolean refuseDirectSend = false;
+    /**
+     * v4.4.1 fault: the repair macro key is bound to a MOUSE button - the
+     * helper cannot press it ({@code macroKeyVk()} answers -1, exactly like
+     * the live port for a mouse binding). The flow must send the command
+     * through the direct-mirror path instead of watching a repair only the
+     * player could make.
+     */
+    boolean macroKeyMouseBound = false;
     /** Fault: the handler sends a DIFFERENT command than the flow expects
      *  (a mid-flow config reload) - the exact-string verification must
      *  refuse to confirm it. The wrong command still reaches the server
@@ -740,7 +748,7 @@ final class SimGame implements GamePort {
 
     @Override
     public int macroKeyVk() {
-        return WinKeys.map(macroKey);
+        return macroKeyMouseBound ? -1 : WinKeys.map(macroKey);
     }
 
     @Override

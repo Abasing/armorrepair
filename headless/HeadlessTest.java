@@ -104,6 +104,11 @@ public final class HeadlessTest {
         scenarioPacketFullAutoTrigger();
         scenarioExeSemiAutoSend();
         scenarioExeSemiDoubleTapTimeout();
+        scenarioExeSemiSwallowedPress();
+        scenarioExeSemiEatenKeyEvents();
+        scenarioExeSemiFallbackRefused();
+        scenarioExeSemiForeignCommand();
+        scenarioExeSemiMouseBoundMacro();
 
         System.out.println();
         for (String f : failureLines) {
@@ -1651,6 +1656,193 @@ public final class HeadlessTest {
         game.shutdown();
     }
 
+    /**
+     * v4.4.1 SEMI mode, swallowed press: the macro key press TICKS the
+     * keybind but the drain sends nothing (rebound key eaten by another
+     * mod, focus oddity). The flow's MacroSend verification must catch the
+     * missing send and the direct-mirror fallback must carry it - exactly
+     * ONE C01, the server repairs, the second send is skipped.
+     */
+    private static void scenarioExeSemiSwallowedPress() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.swallowMacroPress = true;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, -1, null, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("semi swallowed press: success", r != null && r.success);
+        check("semi swallowed press: the note reports the repair",
+                r != null && r.note != null && r.note.contains("repaired")
+                        && r.note.contains("back on your body"));
+        check("semi swallowed press: the drain sent NOTHING",
+                countEvents(game, "MACRO send") == 0);
+        check("semi swallowed press: the fallback carried the send (one C01)",
+                countEvents(game, "C01 ChatMessage") == 1
+                        && containsEvent(game, "(direct-mirror fallback)"));
+        check("semi swallowed press: the server repaired the held helmet once",
+                countEvents(game, "SERVER repaired held (slot 44)") == 1);
+        check("semi swallowed press: the helmet is back in its armor slot REPAIRED",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("semi swallowed press: no screen left open",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        check("semi swallowed press: no input guard left active", !InputGuard.isActive());
+        game.shutdown();
+    }
+
+    /**
+     * v4.4.1 SEMI mode, eaten key events: the posted macro key press never
+     * reaches the keybind at all (the live 4.2.0-17 environment - OptiFine/
+     * 5zig/mkb patch that surface). Every other exe input still works, so
+     * the flow must recover through the direct-mirror fallback at the end
+     * of the verify window instead of blind-watching a send that never
+     * happened - exactly ONE C01, the repair lands, the second send is
+     * skipped.
+     */
+    private static void scenarioExeSemiEatenKeyEvents() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.eatMacroKeyEvents = true;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, -1, null, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("semi eaten events: success", r != null && r.success);
+        check("semi eaten events: the drain saw no press at all",
+                countEvents(game, "MACRO send") == 0);
+        check("semi eaten events: the fallback carried the send (one C01)",
+                countEvents(game, "C01 ChatMessage") == 1
+                        && containsEvent(game, "(direct-mirror fallback)"));
+        check("semi eaten events: the helmet is back in its armor slot REPAIRED",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("semi eaten events: no screen left open",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        game.shutdown();
+    }
+
+    /**
+     * v4.4.1 SEMI mode, the fallback refused too: the press never produces
+     * a send AND the direct mirror refuses. The flow must abort CLEANLY -
+     * the rollback puts the UNREPAIRED piece back on the body, and not one
+     * packet may reach the server. A send the flow could not confirm is a
+     * failure, never a silent "UNREPAIRED" watch timeout.
+     */
+    private static void scenarioExeSemiFallbackRefused() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.swallowMacroPress = true;
+        game.refuseDirectSend = true;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, -1, null, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("semi fallback refused: the flow FAILED (no unconfirmed send)",
+                r != null && !r.success);
+        check("semi fallback refused: the failure names the send",
+                r != null && r.failReason != null
+                        && r.failReason.contains("/repair hand"));
+        check("semi fallback refused: nothing reached the server",
+                game.serverReceived.isEmpty());
+        check("semi fallback refused: the helmet is back on the body UNREPAIRED",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("semi fallback refused: the staging slot is empty", game.slots[44] == null);
+        check("semi fallback refused: no screen left open",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        check("semi fallback refused: no input guard left active", !InputGuard.isActive());
+        game.shutdown();
+    }
+
+    /**
+     * v4.4.1 SEMI mode, foreign command: the handler sent a DIFFERENT
+     * command than the flow expected (a mid-flow config reload). The
+     * exact-string contract refuses to confirm it and the fallback must
+     * NOT pile the expected command on top - the flow aborts, the foreign
+     * C01 stays the only one, the rollback re-equips the piece.
+     */
+    private static void scenarioExeSemiForeignCommand() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.macroSendOverride = "/repair other";
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, -1, null, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("semi foreign command: the flow FAILED", r != null && !r.success);
+        check("semi foreign command: the failure names the foreign command",
+                r != null && r.failReason != null
+                        && r.failReason.contains("/repair other"));
+        check("semi foreign command: the foreign C01 is the ONLY one"
+                + " (no pile-on)",
+                game.serverReceived.size() == 1
+                        && "/repair other".equals(game.serverReceived.get(0)));
+        check("semi foreign command: the helmet is back on the body UNREPAIRED",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("semi foreign command: no screen left open",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        game.shutdown();
+    }
+
+    /**
+     * v4.4.1 SEMI mode, mouse-bound macro key: the helper cannot press it
+     * ({@code macroKeyVk()} answers -1). The v4.4.0 flow logged a warning
+     * and then watched three dead seconds for a repair only the player
+     * could make; now the command goes out through the direct-mirror path
+     * immediately - one C01, the repair lands, the second send is skipped.
+     */
+    private static void scenarioExeSemiMouseBoundMacro() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.macroKeyMouseBound = true;
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, -1, null, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("semi mouse-bound macro: success", r != null && r.success);
+        check("semi mouse-bound macro: the note reports the repair",
+                r != null && r.note != null && r.note.contains("repaired")
+                        && r.note.contains("back on your body"));
+        check("semi mouse-bound macro: the direct send carried the command (one C01)",
+                countEvents(game, "C01 ChatMessage") == 1
+                        && containsEvent(game, "(direct-mirror fallback)")
+                        && countEvents(game, "MACRO send") == 0);
+        check("semi mouse-bound macro: the helmet is back in its armor slot REPAIRED",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 0);
+        check("semi mouse-bound macro: the staging slot is empty", game.slots[44] == null);
+        check("semi mouse-bound macro: no screen left open",
+                game.screenKind() == GamePort.SCREEN_NONE);
+        game.shutdown();
+    }
+
     /** Snapshot with a custom helmet damage (for the auto-trigger thresholds). */
     private static RepairBrain.Snapshot snapshotWithHelmetDamage(RepairBrain.ItemView[] hotbar,
                                                                  int damage, int maxDamage) {
@@ -2096,6 +2288,14 @@ public final class HeadlessTest {
             if (e.startsWith(prefix)) n++;
         }
         return n;
+    }
+
+    /** Any recorded event contains the given substring? */
+    private static boolean containsEvent(SimGame game, String part) {
+        for (String e : game.events) {
+            if (e.contains(part)) return true;
+        }
+        return false;
     }
 
     /** Any recorded link command starts with the prefix? */

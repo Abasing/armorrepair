@@ -84,6 +84,23 @@ import net.zaminmc.armorrepair.RepairBrain;
  *      machinery), the staging slot's stack is returned to its slot, the
  *      previously held slot is selected again.
  *
+ * v4.4.1 THE VERIFIED SEND (semi/full modes): the macro-key taps of the
+ * double send are no longer blind. Every send is confirmed through the
+ * {@link MacroSend} marker (the tick drain records the exact command it
+ * sent); when the posted press does not land within the verify window
+ * (the live 4.2.0-17 environment: OptiFine/5zig/mkb eat the no-screen
+ * keybind tick), the flow recovers through the port's direct-mirror
+ * fallback ({@code GamePort.directSendCommand} - the identical chat-Enter
+ * packet on the client thread, the drain-vs-fallback race closed both
+ * ways). The LIVE macro keybind is read through {@code GamePort.macroKeyVk}
+ * at send time (a mid-session rebind without a config reload cannot send
+ * the flow's command to a dead key), and a mouse-bound macro key - the
+ * old dead-end warn plus a guaranteed timeout watch - now sends the
+ * command directly through the same mirror instead of waiting three
+ * seconds for a repair only the player could make. A foreign or changed
+ * command in the verify window is never confirmed and never piled on
+ * (the exact-string contract).
+ *
  * Click safety (guardInput): while the flow's own screens are open, the
  * player's clicks are dead and their keys are swallowed except the escape
  * keys - see {@link GuardedScreens} and {@link InputGuard}. The screens are
@@ -113,14 +130,24 @@ public final class NativeFlow implements Runnable {
     private static final long POLL_MS = 5;
     private static final long ROLLBACK_SCREEN_WAIT_MS = 3000;
     /**
-     * v4.4.0: the gap between the two macro-key taps in semi/full mode.
+     * v4.4.0: the gap between the two sends in semi/full mode.
      * The first command can land as the ghost-item no-op (the server has
      * not caught up with the held-item change); the second one, sent after
-     * this gap against the settled sync, repairs. When the first tap DID
-     * repair the piece (the damage drops during the gap) the second tap is
-     * skipped - the same rule as the packet path's S_SEND.
+     * this gap against the settled sync, repairs. When the first send DID
+     * repair the piece (the damage drops during the gap) the second send is
+     * skipped - the same rule as the packet path's S_SEND. The gap starts at
+     * the first send's key press, so a send that needed the direct-mirror
+     * fallback does not extend it.
      */
     private static final long SEND_GAP_MS = 750;
+    /**
+     * v4.4.1: how long a send's MacroSend verification waits for the tick
+     * drain to confirm the exact command (the drain runs every 50 ms tick;
+     * the posted press lands within one or two). The v4.2.1 window - on its
+     * expiry the direct-mirror fallback fires once, and a still-refused
+     * send aborts the flow with the drain's stage diagnostics.
+     */
+    private static final long MACRO_VERIFY_MS = 450;
 
     public interface Listener {
         /** Called exactly once when the flow ends (executor thread). */
@@ -317,12 +344,12 @@ public final class NativeFlow implements Runnable {
         // times out, the config decides between re-equipping UNREPAIRED
         // (with a clear warning) and the v4.2.2 hold-only end.
         //
-        // v4.4.0 SEMI/FULL modes: the flow taps the macro key ITSELF - twice,
-        // with a short gap (the second tap catches the ghost-item race where
-        // the first command repairs nothing). Real key presses through the
-        // exe: vanilla ticks the keybind, the mod's macro drain sends the
-        // command through the exact chat-Enter path - the same packet the
-        // player's own TAB press produces.
+        // v4.4.0 SEMI/FULL modes: the flow sends the repair command ITSELF -
+        // twice, with a short gap (the second send catches the ghost-item
+        // race where the first command repairs nothing). v4.4.1: every send
+        // is VERIFIED (the MacroSend marker) and carries the direct-mirror
+        // fallback, so a swallowed macro key press costs ~450 ms instead of
+        // the whole watch - see sendRepairCommand.
         RepairBrain.Settings cfg = brain.getSettings();
         boolean watch = cfg.autoWearBack && !brain.isTestRunning();
         int startDamage = -1;
@@ -332,39 +359,31 @@ public final class NativeFlow implements Runnable {
             RepairBrain.ItemView held = port.hotbarView(hotbarE);
             startDamage = held.isPresent() ? held.damage : 0;
             if (cfg.autoSend) {
-                int macroVk = WinKeys.map(cfg.macroKeyCode);
-                if (macroVk > 0) {
-                    log("info", "EXE flow SEND: tapping the macro key for " + cfg.command
-                            + " (1/2)");
-                    link.key(macroVk);
-                    boolean pieceLeft = false;
-                    long gapDeadline = System.currentTimeMillis() + SEND_GAP_MS;
-                    while (System.currentTimeMillis() < gapDeadline) {
-                        checkCancelled();
-                        requirePlayer();
-                        RepairBrain.ItemView stage = port.hotbarView(hotbarE);
-                        if (!stage.isPresent() || stage.id != armorItemId) {
-                            pieceLeft = true; // the player acted - the watch below ends it
-                            break;
-                        }
-                        if (stage.maxDamage > 0 && stage.damage < startDamage) {
-                            repaired = true;
-                            break;
-                        }
-                        sleep(POLL_MS);
+                log("info", "EXE flow SEND: repair command (1/2): " + cfg.command);
+                sendRepairCommand(cfg.command);
+                boolean pieceLeft = false;
+                long gapDeadline = System.currentTimeMillis() + SEND_GAP_MS;
+                while (System.currentTimeMillis() < gapDeadline) {
+                    checkCancelled();
+                    requirePlayer();
+                    RepairBrain.ItemView stage = port.hotbarView(hotbarE);
+                    if (!stage.isPresent() || stage.id != armorItemId) {
+                        pieceLeft = true; // the player acted - the watch below ends it
+                        break;
                     }
-                    if (repaired) {
-                        log("info", "EXE flow SEND: the repair landed after the first tap"
-                                + " (damage " + startDamage + " -> "
-                                + port.hotbarView(hotbarE).damage + ") - no second tap");
-                    } else if (!pieceLeft) {
-                        log("info", "EXE flow SEND: tapping the macro key again (2/2)");
-                        link.key(macroVk);
+                    if (stage.maxDamage > 0 && stage.damage < startDamage) {
+                        repaired = true;
+                        break;
                     }
-                } else {
-                    log("warn", "EXE flow SEND: the macro key is not a keyboard key - the"
-                            + " command cannot be sent by the flow; repair by hand (macro"
-                            + " key or chat)");
+                    sleep(POLL_MS);
+                }
+                if (repaired) {
+                    log("info", "EXE flow SEND: the repair landed after the first send"
+                            + " (damage " + startDamage + " -> "
+                            + port.hotbarView(hotbarE).damage + ") - no second send");
+                } else if (!pieceLeft) {
+                    log("info", "EXE flow SEND: repair command (2/2): " + cfg.command);
+                    sendRepairCommand(cfg.command);
                 }
             }
             long deadline = System.currentTimeMillis() + cfg.repairWaitTicks * 50L;
@@ -931,6 +950,82 @@ public final class NativeFlow implements Runnable {
         }
         link.key(vk);
         log("debug", "inventory key posted through the helper (vanilla close path)");
+    }
+
+    /**
+     * ONE verified repair-command send (v4.4.1, semi/full modes): tap the
+     * repair-macro key through the exe and wait for the tick drain to
+     * record the EXACT command in {@link MacroSend} - the same packet-level
+     * confirmation the v4.2.0 macro step ran (a corrupted or missing send
+     * is never mistaken for a success).
+     *
+     * When the verification window closes with no matching send, the
+     * v4.2.1 direct-mirror fallback carries the send: the port sends the
+     * identical chat-Enter packet on the client thread, re-checking
+     * arrivedAfter first and opening the drain suppression window (a
+     * late-ticking press cannot double-send; this method never clears a
+     * window opened by an EARLIER send of the same flow - a straggler press
+     * from the first send must stay protected). A send that was recorded
+     * but does not match the expected command (a mid-flow config reload, a
+     * foreign send) is NEVER confirmed and NEVER piled on - the flow aborts
+     * with the drain's diagnostics.
+     *
+     * A macro key the helper cannot press (mouse-bound, unmappable) sends
+     * directly through the same mirror: the old v4.4.0 path logged a
+     * warning and then watched a repair only the player could make - three
+     * dead seconds ending in "UNREPAIRED" - while the identical packet is
+     * one client-thread call away.
+     */
+    private void sendRepairCommand(String command) throws Abort, HelperLink.Failure {
+        final int vk = port.macroKeyVk();
+        if (vk > 0) {
+            waitScreenClear("before the macro key press");
+            // v4.2.1: clear a STALE suppression window only here, at the
+            // flow's first send - later sends of this flow must never
+            // reopen the drain window over a straggler press from an
+            // earlier fallback of the SAME flow.
+            MacroSend.clearSuppression();
+            final long fromMs = System.currentTimeMillis();
+            link.key(vk);
+            long deadline = System.currentTimeMillis() + MACRO_VERIFY_MS;
+            while (true) {
+                checkCancelled();
+                requirePlayer();
+                if (MacroSend.arrivedAfter(fromMs, command)) break;
+                if (System.currentTimeMillis() > deadline) {
+                    String foreign = MacroSend.sendSince(fromMs);
+                    if (foreign != null && !foreign.equals(command)) {
+                        throw new Abort("the macro key press did not send \"" + command
+                                + "\" - it sent \"" + foreign + "\" instead (the command"
+                                + " changed under the flow?) - nothing was confirmed - "
+                                + MacroSend.describeWindow(fromMs));
+                    }
+                    if (port.directSendCommand(command, fromMs)) {
+                        log("info", "the macro key press did not send the command ("
+                                + MacroSend.lastSendMode() + " path) - it went out through"
+                                + " the vanilla chat-Enter mirror directly (identical C01"
+                                + " packet; " + MacroSend.describeWindow(fromMs) + ")");
+                        break;
+                    }
+                    throw new Abort("the macro key press did not send \"" + command
+                            + "\" and the direct send was refused - nothing was confirmed"
+                            + " - " + MacroSend.describeWindow(fromMs));
+                }
+                sleep(POLL_MS);
+            }
+        } else {
+            // fromMs = now: only a send recorded from HERE on counts - a
+            // previous flow's send of the same command must never stand in
+            // for this one (the directSendCommand arrivedAfter re-check)
+            if (!port.directSendCommand(command, System.currentTimeMillis())) {
+                throw new Abort("the repair macro key is bound to a mouse button and the"
+                        + " direct chat-Enter send was refused - nothing was sent");
+            }
+            log("info", "the repair macro key cannot be pressed by the helper - the"
+                    + " command went out through the vanilla chat-Enter mirror directly");
+        }
+        InputGuard.noteSentCommand(command);
+        log("debug", "repair command sent (" + MacroSend.lastSendMode() + "): " + command);
     }
 
     /**

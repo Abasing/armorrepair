@@ -65,6 +65,15 @@ import java.util.regex.PatternSyntaxException;
  * autoRepairBelow percent. The watch/verification/restore machinery below
  * is shared by all three.
  *
+ * v4.4.1 SEMI/SEND RELIABILITY (exe mode): every send of the double send
+ * is verified through the MacroSend marker (the tick drain records the
+ * exact command it sent); a posted macro key press that never lands
+ * recovers through the direct chat-Enter mirror fallback (the identical
+ * C01 packet, the 4.2.1 machinery), the LIVE macro keybind is read at
+ * send time, and a mouse-bound macro key sends directly instead of
+ * waiting out a dead watch. The packet path is unchanged - its sends are
+ * mod code that cannot be swallowed.
+ *
  * v4.3.0 REPAIR AUTOMATION (configurable, default on): the flow no longer
  * ends at the hold. With autoWearBack the brain WATCHES the held piece's
  * synced durability; the player's macro key (default TAB) repairs it and
@@ -96,7 +105,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "4.4.0";
+    public static final String VERSION = "4.4.1";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -366,10 +375,12 @@ public final class RepairBrain {
         /** Derived: semi and full send the repair command from the flow. */
         public final boolean autoSend;
         /**
-         * v4.4.0: the LWJGL keycode of the repair MACRO key. The exe flow
-         * taps this key itself in semi/full mode (WinKeys.map turns it into
-         * the Windows VK the helper posts). Carried as a plain int so the
-         * pure brain and the exe engine never need Minecraft classes.
+         * v4.4.0: the LWJGL keycode of the repair MACRO key, snapshotted
+         * when the settings were built. v4.4.1: the exe flow no longer uses
+         * it - it reads the LIVE keybind at send time through
+         * {@code GamePort.macroKeyVk} (a mid-session rebind without a
+         * reload must not send the command to a dead key); kept as part of
+         * the pure settings snapshot for the headless suite.
          */
         public final int macroKeyCode;
         /**

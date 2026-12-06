@@ -50,7 +50,7 @@ performs the game-visible actions:
 | --- | --- | --- |
 | swaps | real digit key over a verified hover -> vanilla `checkHotbarKeys` sends the mode-2 click | `PlayerControllerMP.windowClick(0, slot, hotbar, 2)` |
 | held item | real digit key -> vanilla `runTick` sends C09 | `inventory.currentItem` + C09 packet |
-| command | one real macro key press (TAB) -> the mod's chat-Enter mirror sends C01 | `sendChatMessage` |
+| command | real macro key press(es) (TAB; semi/full send twice) -> the mod's chat-Enter mirror sends C01, each send verified (MacroSend marker); a press that does not land is replaced by the identical direct C01 | `sendChatMessage` |
 | inventory screen | real inventory key press (E) -> vanilla `runTick` opens C16 + GuiInventory; E again closes through `GuiContainer.keyTyped` (C0D) | C16 + GuiInventory (guiAssist) |
 | chat screen | never opened since v4.2.0 - the macro key press needs no screen (vanilla only ticks keybinds with no screen up) | (packet mode never opens chat) |
 | who builds packets | the vanilla client, always | the mod, through vanilla controller calls |
@@ -116,11 +116,17 @@ jar AND exactly the code the headless test verifies. Phases:
   press the digit, wait for the piece to land in the staging slot (with
   misfire diagnosis on timeout), exe presses the inventory key again
   (vanilla close path).
-- **B - select + command**: digit key (hotbar select, no screen open), exe
-  presses the repair-macro key (default TAB - the flow reads the LIVE
-  binding through `GamePort.macroKeyVk`), the handler's client-tick drain
-  sends the command through the chat-Enter mirror, the flow verifies the
-  exact string landed (MacroSend marker) before anything is confirmed.
+- **B - select + command**: digit key (hotbar select, no screen open),
+  then in semi/full mode the flow sends the repair command TWICE with a
+  0.75 s gap (the second send catches the ghost-item race; it is skipped
+  when the first already repaired - the damage poll runs during the gap).
+  Each send is a real macro key press (the LIVE binding through
+  `GamePort.macroKeyVk`) whose exact-string landing is verified through
+  the MacroSend marker; a press that does not land within 450 ms is
+  replaced by the port's direct chat-Enter mirror (the identical C01; the
+  drain suppression window closes the double-send race), a foreign or
+  changed command aborts the flow unconfirmed, and a mouse-bound macro
+  key sends directly instead of stalling the flow.
 - **C - confirm**: poll the server reply queue (success regex / permission
   denial / failure markers) and the synced durability; timeout = rollback.
 - **D - restore**: the same verified swap, reversed; one re-press retry if
@@ -192,8 +198,9 @@ through `GuiOpenEvent`: while a flow is active,
 `GuiInventory` with its guarded twin, so the screen the exe just opened is
 click-dead for the player while only announced keys pass. When no flow
 runs, the event handler does nothing - the player's own screens are never
-touched. A mouse-bound inventory/macro keybind is refused with a clean
-message before anything is pressed.
+touched. A mouse-bound inventory keybind is refused with a clean message
+before anything is pressed; a mouse-bound MACRO keybind cannot be pressed
+at all, so its send goes out through the direct chat-Enter mirror instead.
 
 ## GuardedScreens + InputGuard - click safety
 

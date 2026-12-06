@@ -98,8 +98,9 @@ double-Y (the keybind) - or the auto trigger under autoRepairBelow
  ├─ the piece is HELD
  ├─ manual mode:  nothing is sent - YOU press the macro key (TAB)
  ├─ semi/full:    the flow sends the repair command TWICE itself
- │    (exe mode: two real macro-key presses through the helper;
- │     packet mode: the exact chat-Enter packet, twice)
+ │    (exe mode: two real macro-key presses through the helper, each
+ │     verified - a press that does not land is replaced by the exact
+ │     chat-Enter packet; packet mode: the chat-Enter packet, twice)
  ├─ WATCH: the synced durability is polled - no clicks, no packets
  │    repair lands (damage drops)  -> the piece is swapped back onto your
  │                                      body, the held item is restored
@@ -116,7 +117,13 @@ you. Semi and full mode send through the macro-key path with a 0.75 s gap
 between the two sends: the first send may land as the ghost no-op, the
 second one - against the settled sync - repairs, and the flow SKIPS it
 when the first already worked. The watch still verifies the repair by the
-durability itself: no drop, no re-equip-with-repair claim.
+durability itself: no drop, no re-equip-with-repair claim. Each send is
+verified too (4.4.1): the mod's tick drain records the exact command it
+sent, and when the posted macro press never lands in that record - some
+OptiFine/5zig-style keybind patches eat it - the send goes out through the
+identical chat-Enter packet directly. A macro key bound to a mouse button
+cannot be pressed by the helper; the flow sends the same way instead of
+waiting out a repair that could only come from you.
 
 The re-equip itself is verified, not assumed (4.3.1): after the restore
 swap the synced view must show the piece back in its armor slot AND the
@@ -246,7 +253,9 @@ vanilla code path (Forge's `GuiScreen.sendChatMessage`), with the command
 in your chat up-arrow history. No chat screen is opened, nothing is typed,
 nothing can be mis-typed or duplicated. In manual mode the press is yours
 (while YOU hold the piece); in semi/full mode the flow taps this same key
-itself through the helper exe, twice.
+itself through the helper exe, twice - and each tap is verified: when the
+press does not land (a keybind patch eating it, a mouse-bound key), the
+command goes out through the identical chat-Enter packet directly.
 
 - vanilla gating applies: while ANY screen is open the key is swallowed by
   that screen (Minecraft never ticks keybinds then) - the send can only
