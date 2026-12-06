@@ -34,8 +34,9 @@ requirement: you manage your inventory space.
 The jar also carries two extras, so one mod does everything:
 
 - **AimHelper** - the standalone aim-assist feature (toggle key **G**, GUI
-  key **H**, `/aimhelper add|remove <player-name>` to never target a player).
-  Every setting and the ignore list are saved to the config.
+  key **H**, `/aimhelper add|remove <player-name>` to never target a
+  player). Pauses itself while any menu is open. Every setting and the
+  ignore list are saved to the config.
 - **input QoL** - the chat opens on a double-tap of **T**, chests and ender
   chests open on a double right-click, and the cinematic camera never turns
   on by accident. Each guard is switchable.
@@ -214,7 +215,9 @@ second install. The aim behaviour is the original one, unchanged: toggle
 key **G**, settings GUI key **H**, and while it is enabled the closest
 living target inside the FOV and range (mobs, players or both) is aimed at
 with the configured strength while you attack (or always, with
-`requireClick` off).
+`requireClick` off). It only runs in-game: while any screen is open -
+your inventory, a chest or any other container menu, chat - the assist
+does nothing, the same way vanilla gates its own keybinds.
 
 - **player ignore list**: `/aimhelper add <player-name>` - the assist will
   never target that player; `/aimhelper remove <player-name>` takes them

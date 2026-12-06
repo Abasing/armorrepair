@@ -7,6 +7,11 @@ All notable changes to ArmorRepair are documented here. The format follows
 
 ### Fixed
 
+- **the AimHelper no longer aims behind an open menu**: while your
+  inventory, a chest or any other container screen is open (chat and the
+  AimHelper GUI included) the assist does nothing - the camera used to
+  keep rotating invisibly behind the GUI. Vanilla gates its own keybinds
+  the same way.
 - **semi/full reliability** (exe mode): every repair-command send is now
   verified - when the posted macro key press never lands (some OptiFine/
   5zig-style keybind patches eat it), the command goes out through the

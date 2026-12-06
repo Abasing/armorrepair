@@ -11,9 +11,13 @@ import net.minecraftforge.fml.common.gameevent.TickEvent.ClientTickEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent.Phase;
 
 /**
- * The original aim-assist tick handler, byte-for-byte the same logic - with
- * the ONE v4.4.0 addition: players on the ignore list
- * ({@code /aimhelper add|remove <player-name>}) are never targeted.
+ * The original aim-assist tick handler - with two additions on top of the
+ * original logic: players on the ignore list
+ * ({@code /aimhelper add|remove <player-name>}) are never targeted (v4.4.0),
+ * and the assist only runs with NO screen open (v4.4.1) - inventory, chests
+ * and every other container menu included. A camera rotation behind an open
+ * GUI happens invisibly in the container view and visibly wrong in third
+ * person; vanilla gates its own keybinds the same way.
  */
 public class AimAssistHandler {
    private final Minecraft mc = Minecraft.getMinecraft();
@@ -24,6 +28,9 @@ public class AimAssistHandler {
       if (event.phase == Phase.END) {
          if (this.mc.theWorld != null && this.mc.thePlayer != null) {
             if (AimHelper.aimAssistEnabled) {
+               if (this.mc.currentScreen != null) {
+                  return;
+               }
                if (this.mc.gameSettings.keyBindAttack.isKeyDown()
                      || !AimHelper.config.requireClick) {
                   this.findTarget();
