@@ -3,6 +3,21 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.4.3]
+
+### Changed
+
+- **the empty-bottle drop is much faster** (config `dropWholeStack`, default
+  on): the WHOLE empty-bottle stack drops in one op instead of one item -
+  the packet path sends the vanilla C07 DROP_ALL_ITEMS packet (the exact
+  Ctrl+Q code path, one packet, server-correct), the exe path taps the drop
+  key once per item with a verified count check after every tap (no
+  modifier chord, works with every helper exe version).
+- **every bottle slot clears within the same calm window**: a successful
+  drop re-arms after a short 0.5 s gap instead of the full cooldown - the
+  leftover bottles from a fight are gone within seconds, not one per
+  cooldown window. A FAILED drop keeps the long quiet-down.
+
 ## [4.4.2]
 
 ### Changed

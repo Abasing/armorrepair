@@ -527,10 +527,12 @@ public class ArmorRepairHandler {
 
         @Override
         public boolean startNativeDrop(int bottleSlot, RepairBrain.ItemView bottleView,
-                                       int originalHeld, RepairBrain.Snapshot snapshotAtStart) {
+                                       int originalHeld, boolean wholeStack,
+                                       RepairBrain.Snapshot snapshotAtStart) {
             if (!HelperBridge.isWindows()) return false;
             if (activeDrop.get() != null || activeFlow.get() != null) return false;
             BottleDropFlow flow = new BottleDropFlow(bottleSlot, bottleView, originalHeld,
+                    wholeStack,
                     new BottleDropFlow.Listener() {
                         public void onDropFinished(RepairBrain.NativeResult result) {
                             pendingDropResult = result;
@@ -547,15 +549,18 @@ public class ArmorRepairHandler {
         }
 
         @Override
-        public void dropHeldItem() {
+        public void dropHeldItem(boolean dropAll) {
             // EXACTLY the vanilla runTick Q path: EntityPlayerSP.dropOneItem
-            // sends C07PacketPlayerDigging(DROP_ITEM) and spawns the local
-            // EntityItem - the same packet and the same drop a real key press
-            // produces. One item per call (no Ctrl).
-            player.dropOneItem(false);
+            // sends C07PacketPlayerDigging(DROP_ITEM) for one item or
+            // (v4.4.3 whole-stack) C07PacketPlayerDigging(DROP_ALL_ITEMS) for
+            // the entire held stack - the same packet and the same drop the
+            // real Q press (Q vs Ctrl+Q) produces.
+            player.dropOneItem(dropAll);
             if (ArmorRepairConfig.debug) {
-                ArmorRepair.LOGGER.info("[drop] C07PacketPlayerDigging(DROP_ITEM) - one item "
-                        + "of the held stack dropped");
+                ArmorRepair.LOGGER.info("[drop] C07PacketPlayerDigging("
+                        + (dropAll ? "DROP_ALL_ITEMS" : "DROP_ITEM") + ") - "
+                        + (dropAll ? "the whole held stack" : "one item")
+                        + " dropped");
             }
         }
 

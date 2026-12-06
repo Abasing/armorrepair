@@ -3,7 +3,7 @@ package net.zaminmc.armorrepair.helper;
 import net.zaminmc.armorrepair.RepairBrain;
 
 /**
- * v4.3.0 EXE-mode BOTTLE DROP - one empty glass bottle from the hotbar,
+ * v4.3.0 EXE-mode BOTTLE DROP - empty glass bottles from the hotbar,
  * performed entirely with real input through the helper exe:
  *
  *   1. digit key    -> vanilla hotbar select + C09: the bottle is HELD
@@ -11,8 +11,11 @@ import net.zaminmc.armorrepair.RepairBrain;
  *                      verified bottle stack (id AND count) - an unverified
  *                      state is a hard abort, never a press
  *   3. drop key     -> vanilla runTick Q path: EntityPlayerSP.dropOneItem
- *                      (C07 DROP_ITEM + the local EntityItem), one item
+ *                      (C07 DROP_ITEM), ONE item per tap
  *   4. VERIFY       -> the slot's stack count must have dropped
+ *                      (v4.4.3 whole-stack: steps 3+4 repeat until the slot
+ *                      is EMPTY - the tap loop of a real player emptying a
+ *                      stack, no modifier chord, works with every exe)
  *   5. digit key    -> the previously held slot is selected again
  *
  * NO screens are opened, the cursor is never touched, no guard is needed
@@ -37,6 +40,7 @@ public final class BottleDropFlow implements Runnable {
     private final int bottleSlot;             // hotbar index 0-8
     private final RepairBrain.ItemView bottleView; // the verified bottle stack
     private final int originalHeld;           // the held slot to restore
+    private final boolean wholeStack;         // v4.4.3: tap until the slot is EMPTY
     private final Listener listener;
     private final boolean heldNeedsSelect;
     private final java.util.concurrent.atomic.AtomicBoolean cancelled =
@@ -45,22 +49,26 @@ public final class BottleDropFlow implements Runnable {
     private static final long ACTION_WAIT_MS = 450;
     private static final long SCREEN_WAIT_MS = 600;
     private static final long POLL_MS = 5;
+    /** Whole-stack tap-loop bound (glass bottles never stack this high). */
+    private static final int MAX_TAPS = 64;
 
     /** Production constructor: the real client port and helper link. */
     public BottleDropFlow(int bottleSlot, RepairBrain.ItemView bottleView,
-                          int originalHeld, Listener listener) {
+                          int originalHeld, boolean wholeStack, Listener listener) {
         this(McPort.INSTANCE, BridgeLink.INSTANCE, bottleSlot, bottleView,
-                originalHeld, listener);
+                originalHeld, wholeStack, listener);
     }
 
     /** Full constructor - the headless test injects its simulator here. */
     BottleDropFlow(GamePort port, HelperLink link, int bottleSlot,
-                   RepairBrain.ItemView bottleView, int originalHeld, Listener listener) {
+                   RepairBrain.ItemView bottleView, int originalHeld, boolean wholeStack,
+                   Listener listener) {
         this.port = port;
         this.link = link;
         this.bottleSlot = bottleSlot;
         this.bottleView = bottleView;
         this.originalHeld = originalHeld;
+        this.wholeStack = wholeStack;
         this.listener = listener;
         this.heldNeedsSelect = originalHeld != bottleSlot;
     }
@@ -126,16 +134,38 @@ public final class BottleDropFlow implements Runnable {
                     + (bottleSlot + 1) + " now holds " + held + ") - nothing was dropped");
         }
 
-        // 3. the drop: one item, the vanilla Q path
-        link.key(dropVk);
-
-        // 4. VERIFY: the stack count dropped
-        waitFor("bottle dropped", ACTION_WAIT_MS, new Condition() {
-            public boolean holds() {
-                RepairBrain.ItemView now = port.hotbarView(bottleSlot);
-                return !now.isPresent() || now.count < bottleView.count;
+        // 3+4. the drop, the vanilla Q path - one item per tap, verified
+        // after every tap. v4.4.3 whole-stack: tap until the slot is EMPTY
+        // (a real player taps Q once per item; no modifier chord is needed,
+        // so this works with every helper exe version).
+        if (wholeStack) {
+            for (int taps = 0; ; taps++) {
+                RepairBrain.ItemView before = port.hotbarView(bottleSlot);
+                if (!before.isPresent() || before.id != bottleView.id) {
+                    break; // the slot is empty (or holds something else) - done
+                }
+                if (taps >= MAX_TAPS) {
+                    throw new Abort("the bottle stack did not empty after " + MAX_TAPS
+                            + " drop presses - stopping, the rest stays");
+                }
+                link.key(dropVk);
+                final int beforeCount = before.count;
+                waitFor("bottle dropped", ACTION_WAIT_MS, new Condition() {
+                    public boolean holds() {
+                        RepairBrain.ItemView now = port.hotbarView(bottleSlot);
+                        return !now.isPresent() || now.count < beforeCount;
+                    }
+                });
             }
-        });
+        } else {
+            link.key(dropVk);
+            waitFor("bottle dropped", ACTION_WAIT_MS, new Condition() {
+                public boolean holds() {
+                    RepairBrain.ItemView now = port.hotbarView(bottleSlot);
+                    return !now.isPresent() || now.count < bottleView.count;
+                }
+            });
+        }
 
         // 5. restore the previously held slot
         if (heldNeedsSelect && originalHeld >= 0) {
@@ -144,7 +174,9 @@ public final class BottleDropFlow implements Runnable {
                 link.key(vk);
             }
         }
-        String note = "dropped the empty bottle from hotbar slot " + (bottleSlot + 1);
+        String note = wholeStack
+                ? "dropped the empty-bottle stack from hotbar slot " + (bottleSlot + 1)
+                : "dropped the empty bottle from hotbar slot " + (bottleSlot + 1);
         return new RepairBrain.NativeResult(true, null, note);
     }
 

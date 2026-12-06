@@ -91,6 +91,8 @@ public final class ArmorRepairConfig {
      *  from the hotbar (the leftover of a drunk potion). Water bottles are
      *  potion items and are never touched. */
     public static boolean dropEmptyBottles = true;
+    /** v4.4.3: drop the WHOLE empty-bottle stack in one op (not one item). */
+    public static boolean dropWholeStack = true;
 
     /** "exe" = external helper drives the game (default, Abaser-style);
      *  "packet" = legacy mod-side clicks. */
@@ -241,9 +243,17 @@ public final class ArmorRepairConfig {
                 "v4.3.0: when you are calm (no attacks, item uses or damage for a couple\n"
                         + "of seconds), the mod holds ONE empty glass bottle from the hotbar\n"
                         + "and drops it - the leftover of a drunk potion, without you ever\n"
-                        + "opening the inventory. One bottle per drop, your held item is\n"
-                        + "restored right after. Potions are NEVER dropped (a water bottle is\n"
-                        + "a potion item, not a bottle). Set false to keep the bottles.");
+                        + "opening the inventory. Your held item is restored right after.\n"
+                        + "v4.4.3: a successful drop re-arms after a short gap, so every\n"
+                        + "bottle slot in the hotbar clears within the same calm window.\n"
+                        + "Potions are NEVER dropped (a water bottle is a potion item, not a\n"
+                        + "bottle). Set false to keep the bottles.");
+        dropWholeStack = c.getBoolean("dropWholeStack", "general", dropWholeStack,
+                "v4.4.3: drop the WHOLE empty-bottle stack in one op instead of one\n"
+                        + "item: the packet path sends the vanilla C07 DROP_ALL_ITEMS packet\n"
+                        + "(the exact Ctrl+Q code path) and the exe path taps the drop key\n"
+                        + "until the slot is empty. Set false for the old one-item-per-op\n"
+                        + "behaviour.");
         preferHealPotion = c.getBoolean("preferHealPotion", "general", preferHealPotion,
                 "Unused since v4.2.2 (kept for compatibility): the hold-only flow ends\n"
                         + "with the piece HELD in the staging slot and never selects a potion.");
@@ -400,6 +410,7 @@ public final class ArmorRepairConfig {
                 settleTicks, humanize, guiAssist, exeMode(), preferHealPotion,
                 Math.max(1, Math.min(9, repairSlot)) - 1, true, repairWaitTicks,
                 wearBackOnTimeout, autoRepairBelow, autoRetryTicks, dropEmptyBottles,
+                dropWholeStack,
                 modeConst, RepairMacro.MACRO.getKeyCode());
     }
 
@@ -412,6 +423,7 @@ public final class ArmorRepairConfig {
                 + " repairWait=" + repairWaitTicks + "t wearBackOnTimeout=" + wearBackOnTimeout
                 + " autoBelow=" + autoRepairBelow + "% autoRetry=" + autoRetryTicks + "t"
                 + " dropEmptyBottles=" + dropEmptyBottles
+                + " dropWholeStack=" + dropWholeStack
                 + " qol[chat=" + doubleTapChat + " chests=" + doubleTapChests
                 + " cinematic=" + blockCinematic + "]"
                 + " debug=" + debug;

@@ -112,7 +112,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "4.4.2";
+    public static final String VERSION = "4.4.3";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -249,11 +249,12 @@ public final class RepairBrain {
         void setHeld(int hotbarIndex);
 
         /**
-         * v4.3.0: drop ONE item of the held stack - exactly the vanilla Q
-         * press (EntityPlayerSP.dropOneItem(false), the C07 DROP_ITEM packet
-         * + the local EntityItem, the same code a real key press runs).
+         * v4.3.0: drop from the held stack - exactly the vanilla Q press
+         * (EntityPlayerSP.dropOneItem: the C07 DROP_ITEM packet for one
+         * item, or v4.4.3 whole-stack: the C07 DROP_ALL_ITEMS packet for the
+         * entire held stack - the same code the real Ctrl+Q press runs).
          */
-        void dropHeldItem();
+        void dropHeldItem(boolean dropAll);
 
         /** Send a chat message (the repair command). */
         void sendChat(String message);
@@ -281,13 +282,14 @@ public final class RepairBrain {
         /**
          * v4.3.0: launch the external-exe BOTTLE DROP on the background
          * executor: select the bottle slot with a real key press, press the
-         * drop key (one item), select the previous held slot again. The mod
+         * drop key (one item per tap; v4.4.3 whole-stack: taps until the
+         * slot is EMPTY), select the previous held slot again. The mod
          * verifies every step through the port - the exe only ever posts
          * keys. Returns false when the helper could not be started (the
          * brain falls back to the packet-mode drop).
          */
         boolean startNativeDrop(int bottleSlot, ItemView bottleView, int originalHeld,
-                                Snapshot snapshotAtStart);
+                                boolean wholeStack, Snapshot snapshotAtStart);
 
         /** v3.0.0: cancel a running native flow (world/player changed). */
         void cancelNativeFlow();
@@ -421,6 +423,8 @@ public final class RepairBrain {
          * potions (a water bottle is a potion item, not a bottle).
          */
         public final boolean dropEmptyBottles;
+        /** v4.4.3: drop the WHOLE empty-bottle stack in one op (not one item). */
+        public final boolean dropWholeStack;
 
         public Settings(boolean enabled, String command, String successPattern,
                         String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
@@ -429,6 +433,7 @@ public final class RepairBrain {
                         boolean preferHealPotion, int repairSlotIndex, boolean autoWearBack,
                         int repairWaitTicks, boolean wearBackOnTimeout,
                         int autoRepairBelowPct, int autoRetryTicks, boolean dropEmptyBottles,
+                        boolean dropWholeStack,
                         int mode, int macroKeyCode) {
             this.enabled = enabled;
             this.command = command;
@@ -450,6 +455,7 @@ public final class RepairBrain {
             this.autoRepairBelowPct = Math.max(0, Math.min(99, autoRepairBelowPct));
             this.autoRetryTicks = Math.max(0, autoRetryTicks);
             this.dropEmptyBottles = dropEmptyBottles;
+            this.dropWholeStack = dropWholeStack;
             this.mode = mode == MODE_SEMI || mode == MODE_FULL ? mode : MODE_MANUAL;
             this.autoSend = this.mode != MODE_MANUAL;
             this.macroKeyCode = macroKeyCode;
@@ -1045,9 +1051,19 @@ public final class RepairBrain {
      *  the bottle drop may touch the held slot. */
     public static final int COMBAT_CALM_TICKS = 40; // 2 s
 
+    /** v4.4.3: after a SUCCESSFUL bottle drop the next one may start after
+     *  this gap (another empty bottle in the hotbar + the player still calm)
+     *  instead of the full cooldown - a calm player clears every bottle slot
+     *  within seconds instead of one per cooldown window. A FAILED drop
+     *  keeps the full cooldown (the 5 s quiet-down for aborts stays). */
+    public static final int BOTTLE_REPEAT_GAP_TICKS = 10; // 0.5 s
+
     /**
-     * v4.3.0: hold-and-drop ONE empty glass bottle from the hotbar - the
-     * leftover of a drunk potion. Gated hard: idle brain, cooldown passed,
+     * v4.3.0: hold-and-drop the empty glass bottles from the hotbar - the
+     * leftovers of drunk potions. ONE SLOT per op (v4.4.3: its WHOLE stack
+     * with dropWholeStack); a success re-arms after
+     * {@link #BOTTLE_REPEAT_GAP_TICKS}, so every bottle slot clears within
+     * the same calm window. Gated hard: idle brain, cooldown passed,
      * and the player CALM (no attacks, item uses or damage for
      * {@link #COMBAT_CALM_TICKS}) - the op swaps the held item and must
      * never fight spam clicking for the hand. Exe mode presses real keys
@@ -1070,7 +1086,8 @@ public final class RepairBrain {
         bottleHeldRestore = s.selectedHotbar;
         bottleHeldChanged = false;
         if (cfg.exeMode && s.nativeAvailable) {
-            if (out.startNativeDrop(bottleSlot, bottleView, bottleHeldRestore, s)) {
+            if (out.startNativeDrop(bottleSlot, bottleView, bottleHeldRestore,
+                    cfg.dropWholeStack, s)) {
                 dropStartedAt = ticks;
                 state = S_DROP;
                 out.log("debug", "bottle drop: exe op started (slot " + (bottleSlot + 1)
@@ -1111,9 +1128,12 @@ public final class RepairBrain {
                     abortBottle(out, "the held item is not the bottle anymore");
                     return;
                 }
-                out.log("info", "drop: pressing the drop key once over the empty bottle in "
-                        + "slot " + (bottleSlot + 1) + " [vanilla Q: C07 DROP_ITEM]");
-                out.dropHeldItem();
+                out.log("info", "drop: pressing the drop key over the empty bottle in "
+                        + "slot " + (bottleSlot + 1)
+                        + (cfg.dropWholeStack
+                            ? " [vanilla Ctrl+Q: C07 DROP_ALL_ITEMS - the whole stack]"
+                            : " [vanilla Q: C07 DROP_ITEM - one item]"));
+                out.dropHeldItem(cfg.dropWholeStack);
                 step = 2;
                 waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
                 return;
@@ -1139,7 +1159,10 @@ public final class RepairBrain {
     }
 
     private void finishBottle(Output out) {
-        cooldownUntil = ticks + cfg.cooldownTicks;
+        // v4.4.3: a SUCCESSFUL drop re-arms after a short gap - the next
+        // empty-bottle slot drops within the same calm window instead of
+        // waiting the full cooldown (failure keeps the long quiet-down)
+        cooldownUntil = ticks + BOTTLE_REPEAT_GAP_TICKS;
         // v4.3.1: console only - the player watched the bottle drop; a chat
         // line for it is noise
         out.log("info", "bottle drop done: the empty bottle left hotbar slot "
@@ -1940,6 +1963,9 @@ public final class RepairBrain {
         if (r.success) {
             // v4.3.1: console only - the drop itself is visible in game
             out.log("info", "=== exe bottle drop DONE: " + r.note + " ===");
+            // v4.4.3: success re-arms after the short repeat gap (the next
+            // bottle slot drops within the same calm window)
+            cooldownUntil = ticks + BOTTLE_REPEAT_GAP_TICKS;
         } else {
             out.log("warn", "=== exe bottle drop FAILED: " + r.failReason + " ===");
             if (r.note != null && r.note.startsWith("MANUAL")) {
@@ -1949,8 +1975,8 @@ public final class RepairBrain {
                 out.log("warn", "exe bottle drop failed - the empty bottle stays in slot "
                         + (bottleSlot + 1));
             }
+            cooldownUntil = ticks + cfg.cooldownTicks;
         }
-        cooldownUntil = ticks + cfg.cooldownTicks;
         bottleSlot = -1;
         bottleView = null;
         state = S_IDLE;

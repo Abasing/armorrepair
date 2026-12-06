@@ -20,7 +20,8 @@ Client-side armor repair for Forge 1.8.9 with three modes - pick one with
   (`autoRepairBelow`, default 30%), with a chat hint BEFORE it swaps anything.
 
 When you are calm, the mod also drops the empty bottles that drunk potions
-leave in your hotbar, one per pass. Every action is announced, every step is
+leave in your hotbar - whole stacks, and every bottle slot in one calm
+window (4.4.3). Every action is announced, every step is
 verified. A restoration is only ever reported as done when the synced view
 CONFIRMS both sides - the repaired piece back on your body AND the repair
 slot empty of it; a wear-back that did not land is reported as the failure
@@ -44,7 +45,7 @@ The jar also carries two extras, so one mod does everything:
 
 The external helper exe performs every game-visible action at the OS level
 (real E key, real cursor moves, real digit keys); a headless end-to-end
-test (401 checks) runs the real flow engine against a two-layer simulator
+test (415 checks) runs the real flow engine against a two-layer simulator
 of the OS/LWJGL input layer and the vanilla mechanics on every push.
 The [CHANGELOG](CHANGELOG.md) has the full history.
 
@@ -194,15 +195,21 @@ manual and semi never trigger themselves.
 
 Drinking a potion leaves an empty glass bottle in the hotbar slot. When you
 are calm - no attacks, item uses or damage for two seconds - the mod holds
-one bottle, presses Q once (the vanilla drop) and gives you your held item
-back. One bottle per pass; since 4.3.1 the drop is visible in game and the
-chat stays quiet (the console logs it).
+one bottle, presses Q (the vanilla drop) and gives you your held item back.
+Since 4.4.3 the WHOLE stack drops in one op (`dropWholeStack`, default on:
+the packet path sends the vanilla C07 DROP_ALL_ITEMS packet - the exact
+Ctrl+Q code path - and the exe path taps Q once per item, verified every
+tap, until the slot is empty), and a successful drop re-arms after a short
+gap, so every bottle slot in the hotbar clears within the same calm window
+instead of one bottle per cooldown. Since 4.3.1 the drop is visible in game
+and the chat stays quiet (the console logs it).
 
 - only the bare bottle item is matched: **potions are never dropped** - a
   water bottle is a potion item, not a bottle.
 - no inventory screen is opened and the held-item swap is verified before
   the drop: if you moved things mid-drop, the op aborts with nothing lost.
-- off when you set `dropEmptyBottles: false`.
+- off when you set `dropEmptyBottles: false`; one-item-per-op returns with
+  `dropWholeStack: false`.
 
 ## The AimHelper
 
@@ -303,6 +310,7 @@ shown by `/armorrepair status`. Highlights:
 | `autoRepairBelow` | `30` | auto-trigger the flow under this durability percent (full mode; 0 = off) |
 | `autoRetryTicks` | `600` | backoff after an auto run without a confirmed repair |
 | `dropEmptyBottles` | `true` | hold-and-drop empty potion bottles when you are calm |
+| `dropWholeStack` | `true` | drop the WHOLE bottle stack in one op (the vanilla Ctrl+Q path) |
 | `guardInput` | `true` | block your clicks/keys on the flow's screens |
 | `doubleTapChat` | `true` | the chat opens on the second T press |
 | `doubleTapChests` | `true` | chests/ender chests open on the second right-click |

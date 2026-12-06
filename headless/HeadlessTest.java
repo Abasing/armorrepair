@@ -97,6 +97,7 @@ public final class HeadlessTest {
         scenarioBrainExeTruthCheck();
         scenarioPacketBottleDrop();
         scenarioExeBottleDrop();
+        scenarioExeWholeStackDrop();
         scenarioBrainBottleGating();
         scenarioPacketSemiDoubleSend();
         scenarioPacketSemiFirstSendRepairs();
@@ -1299,10 +1300,13 @@ public final class HeadlessTest {
     /**
      * THE v4.3.0 BOTTLE DROP, packet mode: an empty glass bottle sits in the
      * hotbar (the leftover of a drunk potion); when the player is calm the
-     * brain selects that slot, presses the drop key ONCE (the vanilla C07)
-     * and restores the held slot - no inventory screen, no clicks, and the
+     * brain selects that slot, presses the drop key (the vanilla C07) and
+     * restores the held slot - no inventory screen, no clicks, and the
      * splash potion in slot 2 is NEVER touched (a water bottle is a potion
-     * item, not a bottle).
+     * item, not a bottle). v4.4.3: a WHOLE stack drops in one op (the C07
+     * DROP_ALL_ITEMS packet, the exact Ctrl+Q code path) and a successful
+     * drop re-arms after the short repeat gap, so the next bottle slot
+     * clears within the same calm window.
      */
     private static void scenarioPacketBottleDrop() {
         PacketSim sim = new PacketSim();
@@ -1332,17 +1336,37 @@ public final class HeadlessTest {
                 sim.chatKinds.isEmpty());
         check("bottle drop: the brain NEVER called sendChat", sim.sentChats.isEmpty());
 
-        // a second bottle after the cooldown: one per pass
-        sim.hotbar[5] = new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0);
-        sim.bottleSlot = 5;
-        for (int i = 0; i < 120 && sim.dropped == 1; i++) {
+        // a second bottle in ANOTHER slot: v4.4.3 re-arms after the SHORT
+        // repeat gap (no full cooldown wait) - the next slot clears in the
+        // same calm window
+        sim.hotbar[6] = new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0);
+        sim.bottleSlot = 6;
+        for (int i = 0; i < 120 && sim.dropped < 2; i++) {
             brain.tick(sim.snapshot(), sim);
         }
         for (int i = 0; i < 20 && brain.isBusy(); i++) {
             brain.tick(sim.snapshot(), sim);
         }
-        check("bottle drop: the next bottle is dropped after the cooldown",
-                sim.dropped == 2 && sim.hotbar[5] != null && sim.hotbar[5].id == -1);
+        check("bottle drop: the next slot drops after the SHORT repeat gap",
+                sim.dropped == 2 && sim.hotbar[6] != null && sim.hotbar[6].id == -1);
+        check("bottle drop: both slots cleared in one calm window",
+                sim.hotbar[5] != null && sim.hotbar[5].id == -1
+                        && sim.hotbar[6] != null && sim.hotbar[6].id == -1);
+
+        // v4.4.3 whole-stack: a 3-stack drops in ONE op (one DROP_ALL_ITEMS)
+        sim.hotbar[5] = new RepairBrain.ItemView(SimGame.BOTTLE, 3, 0, 0);
+        sim.bottleSlot = 5;
+        for (int i = 0; i < 120 && sim.dropped < 3; i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        for (int i = 0; i < 20 && brain.isBusy(); i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        check("whole stack: the 3-stack is gone in ONE op",
+                sim.dropped == 3 && sim.hotbar[5] != null && sim.hotbar[5].id == -1);
+        check("whole stack: the sword is the held item again", sim.currentItem == 0);
+        check("whole stack: the potion was never touched",
+                sim.hotbar[1] != null && sim.hotbar[1].id == SimGame.POTION);
     }
 
     /**
@@ -1350,6 +1374,9 @@ public final class HeadlessTest {
      * {@link BottleDropFlow} selects the bottle slot with a real key press,
      * presses Q (the vanilla drop path), verifies the drop and restores the
      * held slot. No screen is ever opened and no command is ever sent.
+     * v4.4.3: with whole-stack the flow TAPS the drop key until the slot is
+     * EMPTY - the same taps a real player makes, one verified item per tap,
+     * no modifier chord, works with every helper exe version.
      */
     private static void scenarioExeBottleDrop() throws Exception {
         SimGame game = new SimGame();
@@ -1358,7 +1385,7 @@ public final class HeadlessTest {
         SimLink link = new SimLink(game);
         final RepairBrain.NativeResult[] cap = new RepairBrain.NativeResult[1];
         BottleDropFlow flow = new BottleDropFlow(game, link, 5,
-                new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0), 0,
+                new RepairBrain.ItemView(SimGame.BOTTLE, 1, 0, 0), 0, true,
                 new BottleDropFlow.Listener() {
                     public void onDropFinished(RepairBrain.NativeResult r) {
                         cap[0] = r;
@@ -1381,6 +1408,63 @@ public final class HeadlessTest {
         check("exe bottle drop: the potion was never touched",
                 game.slots[37] != null && game.slots[37].id == SimGame.POTION);
         game.shutdown();
+    }
+
+    /**
+     * v4.4.3 THE WHOLE-STACK EXE DROP: a 3-stack of empty bottles empties in
+     * ONE op - three real Q taps, each verified (count dropped) before the
+     * next, the held slot restored at the end. And with whole-stack OFF the
+     * flow keeps the v4.3.0 behaviour: exactly ONE item per op.
+     */
+    private static void scenarioExeWholeStackDrop() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.slots[41] = new SimGame.Stack(SimGame.BOTTLE, 3, 0, 0);  // hotbar slot 6
+        SimLink link = new SimLink(game);
+        final RepairBrain.NativeResult[] cap = new RepairBrain.NativeResult[1];
+        BottleDropFlow flow = new BottleDropFlow(game, link, 5,
+                new RepairBrain.ItemView(SimGame.BOTTLE, 3, 0, 0), 0, true,
+                new BottleDropFlow.Listener() {
+                    public void onDropFinished(RepairBrain.NativeResult r) {
+                        cap[0] = r;
+                    }
+                });
+        flow.run();
+        RepairBrain.NativeResult r = cap[0];
+
+        check("exe whole stack: success", r != null && r.success);
+        check("exe whole stack: the note says the STACK was dropped",
+                r != null && r.note != null && r.note.contains("stack"));
+        check("exe whole stack: the slot is EMPTY after one op", game.slots[41] == null);
+        check("exe whole stack: exactly THREE C07 drops (one real tap per item)",
+                countEvents(game, "C07 DROP_ITEM") == 3);
+        check("exe whole stack: the sword is the held item again", game.currentItem == 0);
+        check("exe whole stack: no screen was ever opened",
+                !hasEvent(game, "C16 OPEN_INVENTORY"));
+        check("exe whole stack: the potion was never touched",
+                game.slots[37] != null && game.slots[37].id == SimGame.POTION);
+        game.shutdown();
+
+        // whole-stack OFF: the v4.3.0 one-item behaviour
+        SimGame game2 = new SimGame();
+        game2.standardBody();
+        game2.slots[41] = new SimGame.Stack(SimGame.BOTTLE, 3, 0, 0);
+        SimLink link2 = new SimLink(game2);
+        final RepairBrain.NativeResult[] cap2 = new RepairBrain.NativeResult[1];
+        BottleDropFlow flow2 = new BottleDropFlow(game2, link2, 5,
+                new RepairBrain.ItemView(SimGame.BOTTLE, 3, 0, 0), 0, false,
+                new BottleDropFlow.Listener() {
+                    public void onDropFinished(RepairBrain.NativeResult r2) {
+                        cap2[0] = r2;
+                    }
+                });
+        flow2.run();
+        check("one-item mode: success", cap2[0] != null && cap2[0].success);
+        check("one-item mode: exactly ONE C07 drop", countEvents(game2, "C07 DROP_ITEM") == 1);
+        check("one-item mode: TWO bottles stay in the slot",
+                game2.slots[41] != null && game2.slots[41].id == SimGame.BOTTLE
+                        && game2.slots[41].count == 2);
+        game2.shutdown();
     }
 
     /**
@@ -1848,14 +1932,15 @@ public final class HeadlessTest {
         }
 
         public boolean startNativeDrop(int bottleSlot, RepairBrain.ItemView bottleView,
-                                       int originalHeld, RepairBrain.Snapshot s) {
+                                       int originalHeld, boolean wholeStack,
+                                       RepairBrain.Snapshot s) {
             return false;   // no exe drop in the recording world
         }
 
         public void cancelNativeDrop() {
         }
 
-        public void dropHeldItem() {
+        public void dropHeldItem(boolean dropAll) {
         }
 
         public void chatLine(String kind, String message) {
@@ -1930,22 +2015,25 @@ public final class HeadlessTest {
         }
 
         public boolean startNativeDrop(int bottleSlot, RepairBrain.ItemView bottleView,
-                                       int originalHeld, RepairBrain.Snapshot s) {
+                                       int originalHeld, boolean wholeStack,
+                                       RepairBrain.Snapshot s) {
             return false;   // the exe bottle drop is tested separately
         }
 
         public void cancelNativeDrop() {
         }
 
-        public void dropHeldItem() {
+        public void dropHeldItem(boolean dropAll) {
             dropped++;
-            // the vanilla Q path: one item of the HELD stack
+            // the vanilla Q path: one item of the HELD stack - v4.4.3
+            // whole-stack: dropOneItem(true), the C07 DROP_ALL_ITEMS packet
+            // (the exact Ctrl+Q code path) empties the ENTIRE held stack
             RepairBrain.ItemView held = hotbar[currentItem];
             if (held != null && held.isPresent()) {
-                hotbar[currentItem] = held.count > 1
-                        ? new RepairBrain.ItemView(held.id, held.count - 1, held.damage,
-                            held.maxDamage)
-                        : emptyView();
+                hotbar[currentItem] = dropAll || held.count <= 1
+                        ? emptyView()
+                        : new RepairBrain.ItemView(held.id, held.count - 1, held.damage,
+                            held.maxDamage);
             }
         }
 
@@ -2125,7 +2213,7 @@ public final class HeadlessTest {
                 false, // humanize OFF - deterministic
                 true, true, true,
                 repairSlotIndex, autoWearBack, repairWaitTicks, wearBackOnTimeout,
-                autoRepairBelowPct, autoRetryTicks, dropEmptyBottles, mode, 15));
+                autoRepairBelowPct, autoRetryTicks, dropEmptyBottles, true, mode, 15));
     }
 
     private static RepairBrain.ItemView emptyView() {
