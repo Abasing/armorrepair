@@ -162,6 +162,10 @@ final class SimGame implements GamePort {
     int screen = SCREEN_NONE;
     String chatField = "";
     volatile boolean playerAlive = true;
+    /** v4.4.4: LWJGL's keyboard state for the modifier keys - the pump
+     *  updates it on control-VK down/up messages, exactly what
+     *  GuiScreen.isCtrlKeyDown() reads in the vanilla client. */
+    boolean ctrlDown = false;
     int cursorX = 600, cursorY = 400;        // the player's cursor (screen coords)
 
     // keybinds (LWJGL keycodes - defaults: E=18 inventory, T=20 chat, TAB=15 macro, 1..9 = 2..10)
@@ -338,13 +342,21 @@ final class SimGame implements GamePort {
             keybindTicks[dropKey] = 0;
             Stack held = slots[36 + currentItem];
             if (held != null) {
-                // vanilla Q: ONE item leaves the held stack (a new Stack object -
-                // Stack.count is final, the sim replaces the stack like the
-                // server's WindowItems sync would)
-                slots[36 + currentItem] = held.count > 1
-                        ? new Stack(held.id, held.count - 1, held.damage, held.maxDamage)
-                        : null;
-                events.add("C07 DROP_ITEM (slot " + (36 + currentItem) + ", one item)");
+                if (ctrlDown) {
+                    // vanilla Ctrl+Q: dropOneItem(true) - the WHOLE held
+                    // stack in one press (C07 DROP_ALL_ITEMS)
+                    slots[36 + currentItem] = null;
+                    events.add("C07 DROP_ALL_ITEMS (slot " + (36 + currentItem)
+                            + ", whole stack of " + held.count + ")");
+                } else {
+                    // vanilla Q: ONE item leaves the held stack (a new Stack object -
+                    // Stack.count is final, the sim replaces the stack like the
+                    // server's WindowItems sync would)
+                    slots[36 + currentItem] = held.count > 1
+                            ? new Stack(held.id, held.count - 1, held.damage, held.maxDamage)
+                            : null;
+                    events.add("C07 DROP_ITEM (slot " + (36 + currentItem) + ", one item)");
+                }
             }
         }
         // ---- v4.2.0: the handler's macro drain (RepairMacro.consumeAndSend,

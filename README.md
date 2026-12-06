@@ -45,7 +45,7 @@ The jar also carries two extras, so one mod does everything:
 
 The external helper exe performs every game-visible action at the OS level
 (real E key, real cursor moves, real digit keys); a headless end-to-end
-test (415 checks) runs the real flow engine against a two-layer simulator
+test (420 checks) runs the real flow engine against a two-layer simulator
 of the OS/LWJGL input layer and the vanilla mechanics on every push.
 The [CHANGELOG](CHANGELOG.md) has the full history.
 
@@ -195,13 +195,14 @@ manual and semi never trigger themselves.
 
 Drinking a potion leaves an empty glass bottle in the hotbar slot. When you
 are calm - no attacks, item uses or damage for two seconds - the mod holds
-one bottle, presses Q (the vanilla drop) and gives you your held item back.
-Since 4.4.3 the WHOLE stack drops in one op (`dropWholeStack`, default on:
-the packet path sends the vanilla C07 DROP_ALL_ITEMS packet - the exact
-Ctrl+Q code path - and the exe path taps Q once per item, verified every
-tap, until the slot is empty), and a successful drop re-arms after a short
-gap, so every bottle slot in the hotbar clears within the same calm window
-instead of one bottle per cooldown. Since 4.3.1 the drop is visible in game
+one bottle and drops it the way you would. Since 4.4.4 ONE op clears the
+WHOLE hotbar: every slot that still holds a bottle is chained inside the
+same op (select, drop, next slot; your held item is restored once at the
+end), and each stack drops with the vanilla Ctrl+Q path - the packet mode
+sends the C07 DROP_ALL_ITEMS packet, the exe mode posts one real Ctrl+Q
+chord per stack (helper 4.2.0+; an older helper exe falls back to tapping
+Q once per item, verified every tap). The whole-stack setting is
+`dropWholeStack` (default on). Since 4.3.1 the drop is visible in game
 and the chat stays quiet (the console logs it).
 
 - only the bare bottle item is matched: **potions are never dropped** - a
@@ -310,7 +311,7 @@ shown by `/armorrepair status`. Highlights:
 | `autoRepairBelow` | `30` | auto-trigger the flow under this durability percent (full mode; 0 = off) |
 | `autoRetryTicks` | `600` | backoff after an auto run without a confirmed repair |
 | `dropEmptyBottles` | `true` | hold-and-drop empty potion bottles when you are calm |
-| `dropWholeStack` | `true` | drop the WHOLE bottle stack in one op (the vanilla Ctrl+Q path) |
+| `dropWholeStack` | `true` | drop the WHOLE bottle stack per slot (the vanilla Ctrl+Q path), chain every bottle slot in one op |
 | `guardInput` | `true` | block your clicks/keys on the flow's screens |
 | `doubleTapChat` | `true` | the chat opens on the second T press |
 | `doubleTapChests` | `true` | chests/ender chests open on the second right-click |

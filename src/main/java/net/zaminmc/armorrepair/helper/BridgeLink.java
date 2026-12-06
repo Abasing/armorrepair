@@ -34,6 +34,15 @@ public final class BridgeLink implements HelperLink {
     }
 
     @Override
+    public boolean chord(int modVk, int keyVk) throws Failure {
+        try {
+            return HelperBridge.chord(modVk, keyVk);
+        } catch (HelperBridge.HelperException e) {
+            throw new Failure(e.getMessage(), e);
+        }
+    }
+
+    @Override
     public int[] hover(int screenX, int screenY) throws Failure {
         try {
             return HelperBridge.hover(screenX, screenY);

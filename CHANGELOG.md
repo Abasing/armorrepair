@@ -3,6 +3,26 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.4.4]
+
+### Changed
+
+- **ONE op clears the WHOLE hotbar of bottles**: the drop op no longer
+  handles a single slot - it chains through every hotbar slot that still
+  holds the verified bottle id (select, drop, next slot), restoring your
+  held item once at the end. The packet path drops slot after slot inside
+  one S_BOTTLE op; the exe path does the same with real key presses. A
+  fight that left bottles in 4 slots now clears in a couple of seconds
+  instead of one calm window per slot.
+- **the exe-mode whole-stack drop is one real Ctrl+Q chord per stack**
+  (new helper protocol command `MCHORD`, helper 4.2.0): the modifier is
+  held down past the key's release so the client tick that drains the
+  press reads it as held - the whole stack drops in ONE press instead of
+  one verified tap per item. A helper exe older than 4.2.0 answers
+  ERR UNKNOWN, the mod memoizes that and falls back to the per-item taps
+  (every existing helper version keeps working). The bundled
+  ArmorRepairHelper.exe is rebuilt at 4.2.0.
+
 ## [4.4.3]
 
 ### Changed

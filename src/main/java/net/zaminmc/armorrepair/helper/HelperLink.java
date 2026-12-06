@@ -40,6 +40,20 @@ public interface HelperLink {
     void key(int vk) throws Failure;
 
     /**
+     * v4.4.4: hold {@code modVk} down, tap {@code keyVk}, release
+     * {@code modVk} - the vanilla Ctrl+Q whole-stack drop as ONE real
+     * input chord (the modifier stays down past the key's release so the
+     * client tick that drains the press reads it as held). Requires
+     * helper 4.2.0+ (protocol command MCHORD).
+     *
+     * @return false when the helper predates MCHORD (it answers
+     *         {@code ERR UNKNOWN}; memoized) - the caller falls back to
+     *         tapping the key once per item, which works with every
+     *         helper version
+     */
+    boolean chord(int modVk, int keyVk) throws Failure;
+
+    /**
      * Move the cursor onto a slot with a REAL input event (SendInput
      * absolute move); the coordinates are SCREEN coordinates.
      *

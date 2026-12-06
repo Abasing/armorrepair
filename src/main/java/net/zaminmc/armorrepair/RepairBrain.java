@@ -112,7 +112,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "4.4.3";
+    public static final String VERSION = "4.4.4";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -1137,7 +1137,7 @@ public final class RepairBrain {
                 step = 2;
                 waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
                 return;
-            case 2: { // verify the count dropped, then restore the held slot
+            case 2: { // verify the count dropped, then the next slot or restore
                 ItemView now = s.hotbar[bottleSlot];
                 int nowCount = now != null && now.isPresent() ? now.count : 0;
                 if (nowCount >= bottleView.count) {
@@ -1146,6 +1146,22 @@ public final class RepairBrain {
                 }
                 out.log("info", "drop confirmed: the bottle is gone from slot "
                         + (bottleSlot + 1));
+                // v4.4.4: chain to the NEXT hotbar slot that still holds the
+                // bottle - one op clears the whole hotbar, the held item is
+                // restored once at the very end (the scan uses the LIVE
+                // snapshot, so it only ever touches verified bottle slots)
+                for (int i = 0; i < 9; i++) {
+                    ItemView v = s.hotbar[i];
+                    if (i != bottleSlot && v != null && v.isPresent()
+                            && v.id == bottleView.id) {
+                        bottleSlot = i;
+                        bottleView = v;
+                        step = 0; // select + re-verify the next slot
+                        waitUntil = flowTicks
+                                + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
+                        return;
+                    }
+                }
                 if (bottleHeldRestore >= 0 && bottleHeldRestore != bottleSlot
                         && s.selectedHotbar != bottleHeldRestore) {
                     out.setHeld(bottleHeldRestore);

@@ -312,6 +312,37 @@ public final class HelperBridge {
     }
 
     /**
+     * v4.4.4: hold {@code modVk} down, tap {@code keyVk}, release
+     * {@code modVk} (MCHORD, helper 4.2.0+) - the vanilla Ctrl+Q
+     * whole-stack drop as one real input chord.
+     *
+     * @return false when the running helper predates MCHORD (it answers
+     *         ERR UNKNOWN; memoized for the process lifetime) - callers
+     *         fall back to tapping the key once per item
+     * @throws HelperException on transport problems (the helper is declared
+     *         dead and the caller treats the op as failed)
+     */
+    public static boolean chord(int modVk, int keyVk) throws HelperException {
+        if (!chordSupported) return false;
+        try {
+            command("MCHORD 0x" + Integer.toHexString(modVk)
+                    + " 0x" + Integer.toHexString(keyVk));
+            return true;
+        } catch (HelperException e) {
+            String m = e.getMessage();
+            if (m != null && m.contains("ERR UNKNOWN")) {
+                // a pre-4.2.0 helper: MCHORD is not in its command table
+                chordSupported = false;
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    /** Memoized MCHORD capability (false once the helper answered ERR UNKNOWN). */
+    private static volatile boolean chordSupported = true;
+
+    /**
      * Real window rects never exceed the 16-bit virtual-desktop coordinate
      * space. A reply outside it means the helper measured geometry no
      * window ever had - live build 9 reported a client origin of

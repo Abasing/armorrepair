@@ -50,7 +50,7 @@ check() { # <line-no> <expected>
     fi
 }
 
-check  1 "OK 4.1.1-mock"
+check  1 "OK 4.2.0-mock"
 check  2 "PONG"
 check  3 "OK"                                   # MSAVE
 check  4 "OK 100 200 100 200"                   # MHOVER + readback (arrived exactly)
@@ -81,6 +81,35 @@ OUT2=$(printf 'MHOVER -5 100\nMHOVER 5000 100\nQUIT\n' | ./helper_mock 2>/dev/nu
 # MKEY without a vk must fail on the parse path.
 OUT3=$(printf 'MKEY\nQUIT\n' | ./helper_mock 2>/dev/null)
 [ "$(echo "$OUT3" | sed -n 1p)" = "ERR ARGS" ] && echo "ok   MKEY without vk" || { echo "FAIL MKEY parse"; fail=1; }
+
+# ---- v4.2.0: MCHORD - hold modifier, tap key, release modifier (Ctrl+Q)
+ERRC_TMP=$(mktemp); ERRC2_TMP=$(mktemp)
+OUTC=$(printf 'MCHORD 0xA2 0x51\nQUIT\n' | ./helper_mock 2>"$ERRC_TMP"; true)
+ERRC=$ERRC_TMP
+[ "$(echo "$OUTC" | sed -n 1p)" = "OK" ] && echo "ok   MCHORD 0xA2 0x51: OK" || { echo "FAIL MCHORD: got [$(echo "$OUTC" | sed -n 1p)]"; fail=1; }
+# the exact message order: mod down, key down, key up, mod up
+order=$(grep -o "POST msg=[0-9]* wp=[0-9]*" "$ERRC" | tr '\n' '|')
+case "$order" in
+  "POST msg=256 wp=162|POST msg=256 wp=81|POST msg=257 wp=81|POST msg=257 wp=162|"*)
+    echo "ok   MCHORD posts Ctrl down, Q down, Q up, Ctrl up - in order";;
+  *) echo "FAIL MCHORD message order: [$order]"; fail=1;;
+esac
+# parse/validation refusals - and the modifier must NEVER be left down
+OUTC2=$(printf 'MCHORD 0xA2\nMCHORD\nMCHORD 0xA2 0x999\nMCHORD 0xA2 0xA2\nMCHORD 0x0 0x51\nQUIT\n' \
+    | ./helper_mock 2>"$ERRC2_TMP"; true)
+ERRC2=$ERRC2_TMP
+[ "$(echo "$OUTC2" | sed -n 1p)" = "ERR ARGS" ] && echo "ok   MCHORD with one vk: ERR ARGS" || { echo "FAIL MCHORD 1vk: [$(echo "$OUTC2" | sed -n 1p)]"; fail=1; }
+[ "$(echo "$OUTC2" | sed -n 2p)" = "ERR ARGS" ] && echo "ok   MCHORD without vks: ERR ARGS" || { echo "FAIL MCHORD 0vk: [$(echo "$OUTC2" | sed -n 2p)]"; fail=1; }
+[ "$(echo "$OUTC2" | sed -n 3p)" = "ERR VK" ] && echo "ok   MCHORD with invalid key vk: ERR VK" || { echo "FAIL MCHORD badvk: [$(echo "$OUTC2" | sed -n 3p)]"; fail=1; }
+[ "$(echo "$OUTC2" | sed -n 4p)" = "ERR VK" ] && echo "ok   MCHORD mod==key: ERR VK" || { echo "FAIL MCHORD samevk: [$(echo "$OUTC2" | sed -n 4p)]"; fail=1; }
+[ "$(echo "$OUTC2" | sed -n 5p)" = "ERR VK" ] && echo "ok   MCHORD mod=0: ERR VK" || { echo "FAIL MCHORD mod0: [$(echo "$OUTC2" | sed -n 5p)]"; fail=1; }
+if grep -q "msg=257 wp=162" "$ERRC2" || grep -q "msg=256 wp=162" "$ERRC2"; then
+    echo "FAIL MCHORD refusals left the modifier state touched (posted a Ctrl event)"
+    fail=1
+else
+    echo "ok   MCHORD refusals never touch the modifier"
+fi
+rm -f "$ERRC_TMP" "$ERRC2_TMP" 2>/dev/null || true
 
 # MREST without a previous MSAVE: protocol 4.1.0 answers ERR NOSAVE on both
 # builds (the mock tracks the save state now).

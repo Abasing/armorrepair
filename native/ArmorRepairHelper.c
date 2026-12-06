@@ -60,6 +60,10 @@
  *   MSAVE                    -> OK   (save the current cursor position)
  *   MREST                    -> OK   (restore the saved cursor position)
  *   MKEY <vk> [holdMs]       -> OK   (WM_KEYDOWN + WM_KEYUP, default 18 ms)
+ *   MCHORD <modVk> <keyVk>   -> OK   (v4.2.0: hold mod, tap key, release mod -
+ *                                     the vanilla Ctrl+Q whole-stack drop as
+ *                                     one chord; the mod is NEVER left down
+ *                                     on a failed key post)
  *   MCHAR <text...>          -> OK   (WM_CHAR per character)
  *   SLEEP <ms>               -> OK   (debug convenience, 0..10000)
  *   QUIT                     -> OK, then exit 0
@@ -114,7 +118,7 @@ typedef struct { long x, y; } POINT;
 #define SM_CXVIRTUALSCREEN 78
 #define SM_CYVIRTUALSCREEN 79
 
-static const char *HELPER_VERSION_S = "4.1.1-mock";
+static const char *HELPER_VERSION_S = "4.2.0-mock";
 static HWND g_hwnd = (HWND) 0x1234;
 static DWORD g_parentPid = 4242;
 static long g_mockCursorX = 111, g_mockCursorY = 222;
@@ -270,7 +274,7 @@ static void leaveWindowContext(void) {}
 #include <string.h>
 #include <stdarg.h>
 
-#define HELPER_VERSION_S "4.1.1"
+#define HELPER_VERSION_S "4.2.0"
 
 static DWORD g_parentPid = 0;
 static HWND  g_hwnd = NULL;      /* the Minecraft window */
@@ -982,6 +986,48 @@ int main(int argc, char **argv) {
                 } else if (postKey(vk, 0)) {
                     doSleep((DWORD) holdMs);
                     if (postKey(vk, 1)) out("OK"); else out("ERR SEND");
+                } else {
+                    out("ERR SEND");
+                }
+            }
+        } else if (strcmp(cmd, "MCHORD") == 0) {
+            /* v4.2.0: MCHORD <modVk> <keyVk> -> OK - hold the modifier,
+             * tap the key, release the modifier. The vanilla Ctrl+Q
+             * whole-stack drop as ONE real input chord. The modifier
+             * stays down ~40 ms after the key's WM_KEYUP so the client
+             * tick that drains the key press (keyBindDrop.isPressed())
+             * reads the modifier as still held (GuiScreen.isCtrlKeyDown
+             * polls the keyboard state). A failed key post releases the
+             * modifier again - a stuck Ctrl would break every later
+             * keypress of the session. */
+            char modStr[64], keyStr[64];
+            if (sscanf(line, "%*s %63s %63s", modStr, keyStr) != 2) {
+                out("ERR ARGS");
+            } else {
+                unsigned long modVk = strtoul(modStr, NULL, 0);
+                unsigned long keyVk = strtoul(keyStr, NULL, 0);
+                if (modVk == 0 || modVk > 0xFE || keyVk == 0 || keyVk > 0xFE
+                        || modVk == keyVk) {
+                    out("ERR VK");
+                } else if (postKey(modVk, 0)) {
+                    doSleep(10);
+                    if (postKey(keyVk, 0)) {
+                        doSleep(18);
+                        if (postKey(keyVk, 1)) {
+                            doSleep(40);
+                            if (postKey(modVk, 1)) {
+                                out("OK");
+                            } else {
+                                out("ERR SEND");
+                            }
+                        } else {
+                            postKey(modVk, 1); /* never leave the modifier down */
+                            out("ERR SEND");
+                        }
+                    } else {
+                        postKey(modVk, 1); /* never leave the modifier down */
+                        out("ERR SEND");
+                    }
                 } else {
                     out("ERR SEND");
                 }

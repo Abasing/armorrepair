@@ -90,6 +90,26 @@ final class SimLink implements HelperLink {
         pump.postKey(vk);   // MKEY: WM_KEYDOWN + WM_KEYUP, ~18 ms apart
     }
 
+    /** Fault knob: false models a helper that predates protocol 4.2.0 -
+     *  chord() answers false (ERR UNKNOWN) and the flow must fall back to
+     *  per-item taps. */
+    boolean chordSupported = true;
+
+    @Override
+    public boolean chord(int modVk, int keyVk) throws Failure {
+        gate();
+        commandCount++;
+        if (!chordSupported) {
+            sent.add("chord 0x" + Integer.toHexString(modVk) + " 0x"
+                    + Integer.toHexString(keyVk) + " -> ERR UNKNOWN");
+            return false;   // the old helper does not know MCHORD
+        }
+        sent.add("chord 0x" + Integer.toHexString(modVk) + " 0x"
+                + Integer.toHexString(keyVk));
+        pump.postChord(modVk, keyVk);
+        return true;
+    }
+
     @Override
     public int[] hover(int screenX, int screenY) throws Failure {
         gate();

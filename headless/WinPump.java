@@ -127,6 +127,27 @@ final class WinPump {
         tick();
     }
 
+    /**
+     * v4.4.4 MCHORD: hold <modVk> down, tap <keyVk>, release <modVk>. The
+     * messages queue in order - the modifier's WM_KEYDOWN is pumped (its
+     * keyboard state goes down) BEFORE the key press drains, and the
+     * modifier's WM_KEYUP comes after the key's WM_KEYUP, so the keybind
+     * poll that reads the press sees the modifier held - the modeled twin
+     * of the real chord's timing (the helper releases the modifier ~40 ms
+     * after the key so the client tick drains the press while Ctrl is
+     * still logically down).
+     */
+    void postChord(int modVk, int keyVk) {
+        post(WM_KEYDOWN, modVk);
+        tick();
+        post(WM_KEYDOWN, keyVk);
+        tick();
+        post(WM_KEYUP, keyVk);
+        tick();
+        post(WM_KEYUP, modVk);
+        tick();
+    }
+
     /** MCHAR: one WM_CHAR per character, then a frame consumes the batch. */
     void postCharRun(String text) {
         for (int i = 0; i < text.length(); i++) {
@@ -260,6 +281,11 @@ final class WinPump {
         retained_state = state;
         retained_char = 0;
         virt_key_down_buffer[vk] = (byte) state;
+        // v4.4.4: the modifier state the vanilla client reads via
+        // GuiScreen.isCtrlKeyDown() (Keyboard.isKeyDown) - keep it in sync
+        if (vk == 0xA2 || vk == 0xA3) {
+            game.ctrlDown = down;
+        }
     }
 
     /**

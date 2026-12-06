@@ -33,6 +33,13 @@ mocked Win32 call):
 
 ## Version history
 
+- 4.2.0 - new `MCHORD <modVk> <keyVk>` command: hold the modifier, tap the
+  key, release the modifier - the vanilla Ctrl+Q whole-stack drop as ONE
+  real input chord. The modifier stays down ~40 ms after the key's
+  WM_KEYUP so the client tick that drains the key press reads it as held
+  (GuiScreen.isCtrlKeyDown). A failed key post releases the modifier again
+  - a stuck Ctrl would break every later keypress. A pre-4.2.0 helper
+  answers ERR UNKNOWN and the mod falls back to per-item taps.
 - fix (build 14, protocol still 4.0.0) - `readWindowRect` handed an
   uninitialized `POINT` to `ClientToScreen`, which transforms the point it
   is GIVEN instead of writing the client origin into it: live 4.2.0-13
