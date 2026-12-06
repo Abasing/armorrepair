@@ -193,13 +193,12 @@ public final class ArmorRepairConfig {
                         + "Toggle at runtime with /armorrepair safety on|off.");
         repairSlot = clamp(c.getInt("repairSlot", "general", repairSlot,
                 1, 9,
-                "v4.3.0: the hotbar slot the repair flow uses (1-9 as shown in game,\n"
-                        + "default 3). The most damaged piece is swapped into THIS slot and\n"
-                        + "held; when it holds an item, that item first moves to the last\n"
-                        + "empty hotbar slot (announced in chat, and returned after the\n"
-                        + "re-equip). With no empty hotbar slot the piece is swapped directly\n"
-                        + "with the occupier (v4.3.1) - vanilla relocates it to the first free\n"
-                        + "inventory slot and the outcome line names where it went."), 1, 9);
+                "v4.4.2: the hotbar slot the repair flow uses (1-9 as shown in game,\n"
+                        + "default 3). The most damaged piece is swapped into THIS slot while\n"
+                        + "it is empty; when it holds an item, the LAST FREE hotbar slot\n"
+                        + "stages instead and the item stays exactly where it is (v4.4.2:\n"
+                        + "the flow never moves an existing hotbar item). With no free\n"
+                        + "hotbar slot the request is refused before anything is clicked."), 1, 9);
         mode = c.getString("mode", "general", mode,
                 "v4.4.0 THE REPAIR MODE - one of:\n"
                         + "  manual - the repair key (default Y) puts the most damaged piece\n"

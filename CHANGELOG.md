@@ -3,6 +3,24 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.4.2]
+
+### Changed
+
+- **the repair flow NEVER moves an existing hotbar item** (the 4.4.2
+  no-displacement rule): the repair slot (default hotbar slot 3) is used
+  while it is EMPTY; when it holds an item - your sword, a potion, blocks -
+  the LAST FREE hotbar slot stages instead and the item stays exactly where
+  it is, before and after the repair. With a completely full hotbar the
+  request is refused with a clean chat line BEFORE anything is clicked
+  (`/armorrepair slot N` picks another repair slot). The v4.3.0 relocation
+  dance and the v4.3.1 direct occupied-swap displacement (vanilla's
+  getFirstEmptyStack jump - the "my item moved" bug) are removed.
+- **faster with an occupied repair slot**: the relocation cycles are gone -
+  an occupied repair slot now costs exactly the same two inventory opens
+  (unequip + wear-back) as a free one, instead of two extra open/close
+  round-trips per relocation.
+
 ## [4.4.1]
 
 ### Fixed

@@ -24,12 +24,13 @@ leave in your hotbar, one per pass. Every action is announced, every step is
 verified. A restoration is only ever reported as done when the synced view
 CONFIRMS both sides - the repaired piece back on your body AND the repair
 slot empty of it; a wear-back that did not land is reported as the failure
-it is, naming the slot the piece still sits in. When an empty hotbar slot
-exists, the repair slot's occupier moves to a named slot and comes right
-back; with a FULL hotbar the piece is swapped directly with the occupier
-through the same number-key swap - vanilla puts the occupier into the first
-free inventory slot and the outcome line names where it went. No empty-slot
-requirement: you manage your inventory space.
+it is, naming the slot the piece still sits in. And the flow NEVER moves an
+existing hotbar item (4.4.2): the repair slot is used while it is EMPTY;
+when it holds an item, the last FREE hotbar slot stages instead and the
+occupier stays exactly where it is - with a completely full hotbar the
+request is refused before anything is clicked. That also makes an occupied
+repair slot exactly as fast as a free one: the relocation round-trips of
+older versions are gone.
 
 The jar also carries two extras, so one mod does everything:
 
@@ -43,7 +44,7 @@ The jar also carries two extras, so one mod does everything:
 
 The external helper exe performs every game-visible action at the OS level
 (real E key, real cursor moves, real digit keys); a headless end-to-end
-test (378 checks) runs the real flow engine against a two-layer simulator
+test (401 checks) runs the real flow engine against a two-layer simulator
 of the OS/LWJGL input layer and the vanilla mechanics on every push.
 The [CHANGELOG](CHANGELOG.md) has the full history.
 
@@ -84,12 +85,10 @@ In exe mode the flow is:
 
 ```
 double-Y (the keybind) - or the auto trigger under autoRepairBelow
- ├─ IF the repair slot (default 3) holds an item:
- │    WITH an empty hotbar slot: that item swaps to the last empty slot
- │    (announced in chat, and put back after the re-equip)
- │    WITH a FULL hotbar: the piece swaps DIRECTLY with the occupier
- │    (vanilla relocates it to the first free inventory slot; the
- │    outcome line names where it went - no empty-slot requirement)
+ ├─ IF the repair slot (default 3) holds an item: the flow stages into the
+ │    last FREE hotbar slot instead (announced in chat) - the item in the
+ │    repair slot STAYS where it is, nothing of yours is ever moved;
+ │    a completely FULL hotbar refuses the request before anything happens
  ├─ inventory key pressed through the exe (the vanilla E path: C16 + screen)
  ├─ cursor moves onto the armor slot (real SendInput)
  ├─ hover VERIFIED via GuiContainer.theSlot   <- hard abort if it is not
@@ -108,7 +107,7 @@ double-Y (the keybind) - or the auto trigger under autoRepairBelow
  │    10 s without a repair        -> the piece is re-equipped UNREPAIRED
  │                                      with a clear warning
  │                                      (wearBackOnTimeout, default on)
- └─ the repair slot's item returns to its slot, your cursor is restored
+ └─ your cursor is restored (the only thing that ever moved is the piece)
 ```
 
 The 4.2.1 lesson, updated for 4.4.0: a command sent in the SAME packet
@@ -150,16 +149,13 @@ Default **Y**, rebindable under Options > Controls > Armor Repair.
 - exactly ONE piece per trigger: the equipped piece with the **lowest
   remaining durability in percent** (ties: largest absolute damage). Pieces
   at 100% are never touched.
-- uses the configured **repair slot** (default hotbar slot 3): the piece is
-  swapped into THAT slot. When the slot holds an item, the item first moves
-  to the last empty hotbar slot (a pure two-way hotbar swap, announced in
-  chat) and returns right after the re-equip. With NO empty hotbar slot the
-  piece is swapped DIRECTLY with the occupier (4.3.1): vanilla relocates it
-  to the first free inventory slot - or pure-swaps it when it is itself
-  armor of that slot's type - and the outcome line names where it went. A
-  COMPLETELY full inventory makes the swap a vanilla no-op: the flow
-  verifies, fails cleanly and nothing moved. You manage your inventory
-  space; nothing is ever refused for a full hotbar.
+- uses the configured **repair slot** (default hotbar slot 3) while it is
+  empty: the piece is swapped into THAT slot. When the slot holds an item,
+  the LAST FREE hotbar slot stages instead and the item stays exactly where
+  it is (4.4.2 - the flow never moves an existing hotbar item, before or
+  after the repair). With NO free hotbar slot the request is refused with
+  a clean chat line BEFORE anything is clicked - free one slot (or pick
+  another repair slot with `/armorrepair slot N`) and try again.
 - spam protection: presses are drained while a flow runs or the cooldown
   (1 s default) is active - a hammered key can never queue a burst.
 
@@ -301,7 +297,7 @@ shown by `/armorrepair status`. Highlights:
 | `command` | `/repair hand` | the command the macro key press sends (semi/full: sent twice by the flow) |
 | `cooldownTicks` | `20` | anti-spam cooldown after every flow |
 | `requireDoublePress` | `true` | the repair key must be pressed twice (safety) |
-| `repairSlot` | `3` | the hotbar slot the repair flow uses (1-9) |
+| `repairSlot` | `3` | the hotbar slot the repair flow uses (1-9; used while empty, otherwise the last free slot stages) |
 | `repairWaitTicks` | `200` | how long the wear-back watch waits (10 s) |
 | `wearBackOnTimeout` | `true` | re-equip unrepaired on timeout (with a warning) |
 | `autoRepairBelow` | `30` | auto-trigger the flow under this durability percent (full mode; 0 = off) |

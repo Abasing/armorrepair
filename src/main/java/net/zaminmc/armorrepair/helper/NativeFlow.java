@@ -158,30 +158,16 @@ public final class NativeFlow implements Runnable {
     private final GamePort port;
     private final HelperLink link;
     private final int armorIndex;      // 0=helmet..3=boots
-    private final int hotbarE;         // the staging hotbar slot (the configured repairSlot)
-    private final int fallbackSlot;    // v4.3.0: empty hotbar slot the staging slot's stack moved to (-1 = none)
-    private final RepairBrain.ItemView displacedView; // v4.3.0: the stack that was in the staging slot (null = empty)
+    private final int hotbarE;         // the staging hotbar slot (a FREE slot - the brain never stages into an occupied one)
     private final int originalHeld;    // hotbar index the player had selected
     private final int armorItemId;     // the item id of the piece being repaired
     private final Listener listener;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
-    /**
-     * v4.3.1: true when the flow swaps the armor DIRECTLY with the OCCUPIED
-     * staging slot (the staging slot held a stack and there was no empty
-     * hotbar slot to relocate it to). The digit press over the armor slot is
-     * then EXPECTED to displace the occupier (vanilla moves it to the first
-     * free inventory slot, or pure-swaps same-type armor) - the pre-press
-     * checks are relaxed accordingly and a no-op swap (completely full
-     * inventory) is diagnosed precisely.
-     */
-    private final boolean occupiedSwap;
     /** True while the flow guards its screens (config guardInput). */
     private final boolean guard;
 
     private final long startedAt = System.nanoTime();
     private boolean armorMoved;
-    /** v4.3.0: the staging slot's stack was relocated to the fallback slot. */
-    private boolean relocated;
     private String failReason;
     /**
      * Set when a number-key swap landed on the wrong slot (the player's
@@ -194,32 +180,26 @@ public final class NativeFlow implements Runnable {
      * Production constructor: the real client port, the real helper link and
      * the guardInput setting from the config.
      */
-    public NativeFlow(RepairBrain brain, int armorIndex, int hotbarE, int fallbackSlot,
-                      RepairBrain.ItemView displacedView, int originalHeld,
+    public NativeFlow(RepairBrain brain, int armorIndex, int hotbarE,
+                      int originalHeld,
                       RepairBrain.ItemView armorView, Listener listener) {
-        this(brain, McPort.INSTANCE, BridgeLink.INSTANCE, armorIndex, hotbarE, fallbackSlot,
-                displacedView, originalHeld, armorView, listener, ArmorRepairConfig.guardInput);
+        this(brain, McPort.INSTANCE, BridgeLink.INSTANCE, armorIndex, hotbarE,
+                originalHeld, armorView, listener, ArmorRepairConfig.guardInput);
     }
 
     /** Full constructor - the headless test injects its simulator here. */
     NativeFlow(RepairBrain brain, GamePort port, HelperLink link, int armorIndex, int hotbarE,
-               int fallbackSlot, RepairBrain.ItemView displacedView, int originalHeld,
+               int originalHeld,
                RepairBrain.ItemView armorView, Listener listener, boolean guard) {
         this.brain = brain;
         this.port = port;
         this.link = link;
         this.armorIndex = armorIndex;
         this.hotbarE = hotbarE;
-        this.fallbackSlot = fallbackSlot;
-        this.displacedView = displacedView;
         this.originalHeld = originalHeld;
         this.armorItemId = armorView != null && armorView.isPresent() ? armorView.id : -1;
         this.listener = listener;
         this.guard = guard;
-        // v4.3.1: an occupied staging slot with no fallback slot = the armor
-        // is swapped directly with the occupier (derived, no new parameter -
-        // the brain already encodes the plan in fallbackSlot/displacedView)
-        this.occupiedSwap = fallbackSlot < 0 && displacedView != null;
     }
 
     public void cancel() {
@@ -287,20 +267,12 @@ public final class NativeFlow implements Runnable {
         if (err != null) throw new Abort("helper unavailable: " + err);
 
         // the staging slot's key must be a keyboard key the exe can post
+        // (v4.4.2: the brain already staged into a FREE pressable slot - this
+        // is the defensive re-check at execute time)
         int hotVk = port.hotbarKeyVk(hotbarE);
         int hotLwjgl = port.hotbarKeyLwjgl(hotbarE);
         if (hotVk < 0 || hotLwjgl < 0) throw new Abort("hotbar slot " + (hotbarE + 1)
                 + " is bound to a mouse button - cannot select it with the helper");
-
-        // v4.3.0: the fallback slot's key too, when the staging slot was occupied
-        int fbVk = -1, fbLwjgl = -1;
-        if (fallbackSlot >= 0 && displacedView != null) {
-            fbVk = port.hotbarKeyVk(fallbackSlot);
-            fbLwjgl = port.hotbarKeyLwjgl(fallbackSlot);
-            if (fbVk < 0 || fbLwjgl < 0) throw new Abort("hotbar slot " + (fallbackSlot + 1)
-                    + " (the fallback for the stack in slot " + (hotbarE + 1)
-                    + ") is bound to a mouse button - cannot relocate with the helper");
-        }
 
         // wait until the player has no screen open (they may just have closed chat)
         waitFor("no screen open", SCREEN_WAIT_MS, new Condition() {
@@ -313,15 +285,8 @@ public final class NativeFlow implements Runnable {
         link.saveCursor(); // the player's cursor is put back at the end
 
         log("info", "EXE flow: " + pieceName() + " -> hotbar " + hotbarE
-                + (fallbackSlot >= 0 ? " (slot " + (hotbarE + 1) + " first moves to slot "
-                    + (fallbackSlot + 1) + ")" : "")
-                + " (verified hover + digit swap, cursor is restored afterwards)");
-
-        // ---- phase A0: relocate the staging slot's stack (hotbar<->hotbar) -
-        if (fallbackSlot >= 0 && displacedView != null) {
-            relocateHotbarItem(hotbarE, fallbackSlot, displacedView, fbVk, fbLwjgl);
-            relocated = true;
-        }
+                + " (free slot, verified hover + digit swap, cursor is restored"
+                + " afterwards; no existing hotbar item is moved)");
 
         // ---- phase A: armor -> hotbar (inventory, verified hover, digit) --
         swapWithArmorSlot(false, hotVk, hotLwjgl);
@@ -441,10 +406,6 @@ public final class NativeFlow implements Runnable {
         // the hold (watch=false above skips phase D via the hold note)
         if (watch) {
             swapWithArmorSlot(true, hotVk, hotLwjgl);
-            if (relocated && displacedView != null) {
-                relocateHotbarItem(fallbackSlot, hotbarE, displacedView, hotVk, hotLwjgl);
-                relocated = false;
-            }
             // restore the previously held slot
             if (originalHeld >= 0 && originalHeld != hotbarE && heldNow() != originalHeld) {
                 int vk = port.hotbarKeyVk(originalHeld);
@@ -479,7 +440,6 @@ public final class NativeFlow implements Runnable {
     /** Digit-press phases: what the pre-press check must guarantee. */
     private static final int PHASE_UNEQUIP = 0;  // armor -> empty staging slot
     private static final int PHASE_RESTORE = 1;  // staging slot -> empty armor slot
-    private static final int PHASE_RELOCATE = 2; // hotbar <-> hotbar (both known)
 
     /**
      * One verified swap between the armor slot and the staging hotbar slot:
@@ -514,7 +474,7 @@ public final class NativeFlow implements Runnable {
 
         int containerSlot = 5 + armorIndex;
         pressVerifiedDigit(containerSlot, hotbarE, hotVk, hotLwjgl,
-                restore ? PHASE_RESTORE : PHASE_UNEQUIP, null);
+                restore ? PHASE_RESTORE : PHASE_UNEQUIP);
 
         if (!restore) {
             waitArmorMovedToStage();
@@ -533,87 +493,6 @@ public final class NativeFlow implements Runnable {
     }
 
     /**
-     * v4.3.0: move one known stack between two KNOWN hotbar slots with a
-     * verified hover + digit swap (hotbar<->hotbar mode-2 is a pure two-way
-     * exchange - the vanilla relocation jump can never happen). Used to move
-     * the staging slot's occupier out of the way before the armor swap and
-     * back into place after the wear-back.
-     *
-     * @param fromIdx the hotbar slot that currently holds the stack
-     * @param toIdx   the hotbar slot to move it into (must be empty)
-     * @param toVk    the DIGIT of the destination slot (mode 2 swaps the
-     *                hovered slot with the digit's slot)
-     */
-    private void relocateHotbarItem(int fromIdx, int toIdx, RepairBrain.ItemView expected,
-                                    int toVk, int toLwjgl)
-            throws Abort, HelperLink.Failure {
-        RepairBrain.ItemView current = port.hotbarView(fromIdx);
-        if (!current.isPresent() || (expected != null && current.id != expected.id)) {
-            // nothing to do (the stack moved on its own before the flow got here)
-            log("info", "relocate: hotbar " + (fromIdx + 1) + " no longer holds the expected"
-                    + " stack (" + current + ") - nothing to move");
-            return;
-        }
-        if (port.hotbarView(toIdx).isPresent()) {
-            throw new Abort("hotbar slot " + (toIdx + 1) + " (the relocation target) is no "
-                    + "longer empty (picked something up?) - nothing was pressed, nothing was moved");
-        }
-        openOwnInventory();
-        waitFor("inventory screen (relocate)", SCREEN_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return port.screenKind() == GamePort.SCREEN_INVENTORY;
-            }
-        });
-        if (!port.hotbarView(fromIdx).isPresent()) {
-            closeOwnInventory();
-            log("info", "relocate: the stack left hotbar " + (fromIdx + 1)
-                    + " before the click - nothing to move");
-            return;
-        }
-        pressVerifiedDigit(36 + fromIdx, toIdx, toVk, toLwjgl, PHASE_RELOCATE, expected);
-        // wait for the stack to land in the destination slot
-        long deadline = System.currentTimeMillis() + ACTION_WAIT_MS;
-        while (true) {
-            checkCancelled();
-            requirePlayer();
-            RepairBrain.ItemView dest = port.hotbarView(toIdx);
-            if (dest.isPresent() && (expected == null || dest.id == expected.id)
-                    && !port.hotbarView(fromIdx).isPresent()) {
-                log("info", "relocate confirmed: the stack is now in hotbar " + (toIdx + 1)
-                        + ", hotbar " + (fromIdx + 1) + " is free");
-                break;
-            }
-            if (System.currentTimeMillis() > deadline) {
-                closeOwnInventory();
-                RepairBrain.ItemView from = port.hotbarView(fromIdx);
-                if (from.isPresent() && (expected == null || from.id == expected.id)
-                        && !port.hotbarView(toIdx).isPresent()) {
-                    throw new Abort("the relocation swap was not applied by the server (the "
-                            + "stack is still in hotbar " + (fromIdx + 1) + ")");
-                }
-                RepairBrain.ItemView stagedNow = port.hotbarView(toIdx);
-                if (stagedNow.isPresent() && (expected == null || stagedNow.id != expected.id)) {
-                    misfireNote = "MANUAL: the relocation digit hit the slot under your cursor - "
-                            + "hotbar " + (toIdx + 1) + " now holds a " + stagedNow.id
-                            + " (item " + stagedNow.count + "). Open the inventory and put it "
-                            + "back by hand (the stack from hotbar " + (fromIdx + 1)
-                            + " may have moved too).";
-                    throw new Abort("the relocation digit hit a different slot");
-                }
-                throw new Abort("the relocation swap did not land (from hotbar " + (fromIdx + 1)
-                        + " to " + (toIdx + 1) + ")");
-            }
-            sleep(POLL_MS);
-        }
-        closeOwnInventory();
-        waitFor("inventory closed (relocate)", SCREEN_WAIT_MS, new Condition() {
-            public boolean holds() {
-                return port.screenKind() == GamePort.SCREEN_NONE;
-            }
-        });
-    }
-
-    /**
      * THE click-safety-critical method: aim the cursor at the armor slot and
      * press the staging slot's digit key - but ONLY after the game itself
      * confirms the armor slot as the hovered one AND the exchange is still a
@@ -623,8 +502,7 @@ public final class NativeFlow implements Runnable {
      * into the hotbar).
      */
     private void pressVerifiedDigit(int containerSlot, int digitSlot, int digitVk,
-                                    int digitLwjgl, int phase,
-                                    RepairBrain.ItemView expectedStack)
+                                    int digitLwjgl, int phase)
             throws Abort, HelperLink.Failure {
         long deadline = System.currentTimeMillis() + HOVER_VERIFY_MS;
         int hoverRefusals = 0;
@@ -666,8 +544,7 @@ public final class NativeFlow implements Runnable {
                     + " targetScreen=" + target[0] + "," + target[1]
                     + " cursorReadback=" + arrived[0] + "," + arrived[1]
                     + " cursorPhysical=" + arrived[2] + "," + arrived[3]
-                    + (phase == PHASE_RESTORE ? " phase=restore"
-                        : phase == PHASE_RELOCATE ? " phase=relocate" : " phase=unequip"));
+                    + (phase == PHASE_RESTORE ? " phase=restore" : " phase=unequip"));
             diagChain(port.coordDiagnostics(containerSlot));
             try {
                 long attemptDeadline = System.currentTimeMillis() + 200;
@@ -686,24 +563,19 @@ public final class NativeFlow implements Runnable {
                         // through getFirstEmptyStack (the "sword jump"), and
                         // a filled armor slot would be displaced the same way
                         // - so the digit is pressed ONLY when both sides of
-                        // the exchange are exactly as planned. The abort
-                        // leaves everything untouched. (v4.3.1: the occupied
-                        // staging swap EXPECTS the digit slot to hold the
-                        // displaced stack - only a different stack aborts.)
+                        // the exchange are exactly as planned (the staging
+                        // slot EMPTY, the armor slot holding the piece). The
+                        // abort leaves everything untouched.
                         if (phase == PHASE_UNEQUIP && port.hotbarView(digitSlot).isPresent()) {
-                            RepairBrain.ItemView now = port.hotbarView(digitSlot);
-                            if (!occupiedSwap || displacedView == null
-                                    || now.id != displacedView.id) {
-                                throw new Abort("hotbar slot " + (digitSlot + 1)
-                                        + " is no longer the expected staging state (picked "
-                                        + "something up?) - nothing was pressed, nothing was moved");
-                            }
+                            throw new Abort("hotbar slot " + (digitSlot + 1)
+                                    + " is no longer empty (picked something up?) - nothing "
+                                    + "was pressed, nothing was moved");
                         }
                         if (phase == PHASE_RESTORE && port.armorView(armorIndex).isPresent()) {
                             RepairBrain.ItemView body = port.armorView(armorIndex);
-                            // v4.3.1: a same-type piece on the body (a spare
-                            // the occupied swap put there) pure-swaps cleanly
-                            // with the held piece (vanilla mode-2: both sides
+                            // a same-type piece on the body (a spare the flow
+                            // or the player put there) pure-swaps cleanly with
+                            // the held piece (vanilla mode-2: both sides
                             // accept each other's stacks); a FOREIGN occupant
                             // is still a hard stop
                             if (body.id != armorItemId) {
@@ -712,26 +584,11 @@ public final class NativeFlow implements Runnable {
                                         + "nothing was moved");
                             }
                         }
-                        if (phase == PHASE_RELOCATE) {
-                            if (port.hotbarView(digitSlot).isPresent()) {
-                                throw new Abort("hotbar slot " + (digitSlot + 1)
-                                        + " (the relocation target) is no longer empty - "
-                                        + "nothing was pressed, nothing was moved");
-                            }
-                            RepairBrain.ItemView from = port.hotbarView(containerSlot - 36);
-                            if (!from.isPresent() || (expectedStack != null
-                                    && from.id != expectedStack.id)) {
-                                throw new Abort("the stack to relocate is no longer in hotbar "
-                                        + (containerSlot - 36 + 1) + " - nothing was pressed, "
-                                        + "nothing was moved");
-                            }
-                        }
                         // verified - announce the key to the guard and post it
                         if (guard) InputGuard.expectKey(digitLwjgl);
                         link.key(digitVk);
                         log("debug", "hover verified, digit " + (digitSlot + 1)
                                 + (phase == PHASE_RESTORE ? " pressed (restore)"
-                                    : phase == PHASE_RELOCATE ? " pressed (relocate)"
                                     : " pressed"));
                         return;
                     }
@@ -749,11 +606,8 @@ public final class NativeFlow implements Runnable {
                         + " as hovered)"
                         + (hoverRefusals > 0 ? " [" + hoverRefusals + " hover refusal(s), last: "
                             + lastRefusal + "]" : ""));
-                throw new Abort("could not aim the cursor at "
-                        + (phase == PHASE_RELOCATE
-                            ? "hotbar slot " + (containerSlot - 36 + 1)
-                            : "the " + pieceName() + " slot")
-                        + " (the game shows " + (hovered >= 0
+                throw new Abort("could not aim the cursor at the " + pieceName()
+                        + " slot (the game shows " + (hovered >= 0
                                 ? "slot " + hovered : "no slot")
                         + " as hovered)"
                         + (hoverRefusals > 0 ? " - the helper refused " + hoverRefusals
@@ -858,16 +712,6 @@ public final class NativeFlow implements Runnable {
         }
         RepairBrain.ItemView stage = port.hotbarView(hotbarE);
         if (stage.isPresent()) {
-            // v4.3.1: the occupied staging swap with a COMPLETELY full
-            // inventory is a vanilla clean no-op - the occupier cannot be
-            // displaced, so the armor never left the body. Diagnose it as
-            // what it is (nothing was moved) instead of a cursor misfire.
-            if (occupiedSwap && displacedView != null && stage.id == displacedView.id
-                    && armorSlotOccupied()) {
-                throw new Abort("the inventory has no free slot for the stack in hotbar "
-                        + (hotbarE + 1) + " - the server could not displace it, nothing "
-                        + "was moved (free one inventory slot and try again)");
-            }
             misfireNote = "MANUAL: the swap hit the slot under your cursor - hotbar "
                     + (hotbarE + 1) + " now holds a " + stage.id + " (item " + stage.count
                     + ", damage " + stage.damage + "). Open the inventory, hover the empty slot "
@@ -905,7 +749,7 @@ public final class NativeFlow implements Runnable {
         if (armorInStage() && !armorSlotOccupied()
                 && port.screenKind() == GamePort.SCREEN_INVENTORY) {
             log("warn", "the restore digit did not land - aiming and pressing it once more");
-            pressVerifiedDigit(containerSlot, digitSlot, hotVk, hotLwjgl, PHASE_RESTORE, null);
+            pressVerifiedDigit(containerSlot, digitSlot, hotVk, hotLwjgl, PHASE_RESTORE);
             waitFor("armor back in its slot (retry)", ACTION_WAIT_MS, new Condition() {
                 public boolean holds() {
                     return armorSlotOccupied();
@@ -1107,12 +951,12 @@ public final class NativeFlow implements Runnable {
                         + ") and the player is dead/switched - check your hotbar slot "
                         + (hotbarE + 1) + " for the " + pieceName());
             }
-            if (!armorMoved && armorSlotOccupied() && !relocated) {
+            if (!armorMoved && armorSlotOccupied()) {
                 // the piece is on the body and the flow never moved it out
                 // (or already restored it): nothing of ours is left to undo.
                 // v4.3.1: the "staging slot must be free of the piece" half
-                // of the old guard is gone - a same-id spare that the
-                // occupied swap exchanged reads identically and would have
+                // of the old guard is gone - a same-id spare that a same-type
+                // exchange left behind reads identically and would have
                 // triggered a pointless second swap (piece back to staging)
                 closeFlowScreen();
                 if (misfireNote != null) {
@@ -1122,27 +966,6 @@ public final class NativeFlow implements Runnable {
                 log("warn", "EXE flow failed (" + a.getMessage()
                         + ") - the " + pieceName() + " is on the body, nothing left to undo");
                 return result(false, a.getMessage(), "nothing was moved");
-            }
-            if (relocated && !armorInStage() && armorSlotOccupied()) {
-                // only the staging slot's stack was relocated - put it back
-                closeFlowScreen();
-                String err = link.ensureAlive();
-                if (err == null) {
-                    int toVk = port.hotbarKeyVk(hotbarE);
-                    if (toVk >= 0 && displacedView != null) {
-                        relocateHotbarItem(fallbackSlot, hotbarE, displacedView, toVk,
-                                port.hotbarKeyLwjgl(hotbarE));
-                        relocated = false;
-                        log("warn", "EXE flow rolled back (" + a.getMessage()
-                                + ") - the staging slot's stack is back in slot "
-                                + (hotbarE + 1));
-                        return result(false, a.getMessage(), misfireNote != null
-                                ? misfireNote : "rolled back, nothing lost");
-                    }
-                }
-                return catastrophic(a.getMessage() + " - and the stack from hotbar slot "
-                        + (hotbarE + 1) + " is still in hotbar slot " + (fallbackSlot + 1)
-                        + "; move it back by hand");
             }
             if (!armorInStage()) {
                 return catastrophic(a.getMessage() + " - and the " + pieceName()
@@ -1183,16 +1006,6 @@ public final class NativeFlow implements Runnable {
                         + " back onto your body");
             }
             swapWithArmorSlot(true, hotVk, hotLwjgl);
-            // v4.3.0: the staging slot's relocated stack goes back too
-            if (relocated && displacedView != null) {
-                try {
-                    relocateHotbarItem(fallbackSlot, hotbarE, displacedView, hotVk, hotLwjgl);
-                    relocated = false;
-                } catch (Throwable rt) {
-                    log("warn", "the staging slot's stack could not be returned: " + rt
-                            + " - it is still in hotbar slot " + (fallbackSlot + 1));
-                }
-            }
             // restore the previously held slot
             if (originalHeld >= 0 && originalHeld != hotbarE && heldNow() != originalHeld) {
                 int vk = port.hotbarKeyVk(originalHeld);
