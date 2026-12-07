@@ -126,7 +126,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "4.4.5";
+    public static final String VERSION = "4.4.6";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -674,6 +674,20 @@ public final class RepairBrain {
 
     public boolean isBusy() {
         return state != S_IDLE;
+    }
+
+    /**
+     * v4.4.6: true while a PACKET-mode flow is in a click phase (move,
+     * verify, restore - the phases that send window clicks and keep the
+     * inventory screen open; the send/watch states run with NO screen and
+     * never lock). The host uses this to lock the player's keyboard/mouse
+     * input for the duration ({@code lockInputDuringFlow}) - the stray
+     * input that used to close the screen mid-swap, swap random slots or
+     * corrupt the verifications cannot happen anymore.
+     */
+    public boolean isPacketClickPhase() {
+        int st = state;
+        return st == S_MOVE || st == S_VERIFY_MOVE || st == S_RESTORE;
     }
 
     public String stateName() {

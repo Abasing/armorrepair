@@ -9,6 +9,7 @@ import net.minecraft.util.MathHelper;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent.ClientTickEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent.Phase;
+import net.zaminmc.armorrepair.helper.FlowInputLock;
 
 /**
  * The original aim-assist tick handler - with two additions on top of the
@@ -17,7 +18,9 @@ import net.minecraftforge.fml.common.gameevent.TickEvent.Phase;
  * and the assist only runs with NO screen open (v4.4.1) - inventory, chests
  * and every other container menu included. A camera rotation behind an open
  * GUI happens invisibly in the container view and visibly wrong in third
- * person; vanilla gates its own keybinds the same way.
+ * person; vanilla gates its own keybinds the same way. v4.4.6: the assist
+ * also stands down while the repair flow's input lock holds the player - a
+ * rotating camera and a moving-armor flow would fight for the mouse.
  */
 public class AimAssistHandler {
    private final Minecraft mc = Minecraft.getMinecraft();
@@ -30,6 +33,9 @@ public class AimAssistHandler {
             if (AimHelper.aimAssistEnabled) {
                if (this.mc.currentScreen != null) {
                   return;
+               }
+               if (FlowInputLock.isActive()) {
+                  return; // the repair flow owns the input while it grabs armor
                }
                if (this.mc.gameSettings.keyBindAttack.isKeyDown()
                      || !AimHelper.config.requireClick) {

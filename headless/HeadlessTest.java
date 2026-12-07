@@ -111,6 +111,7 @@ public final class HeadlessTest {
         scenarioExeSemiFallbackRefused();
         scenarioExeSemiForeignCommand();
         scenarioExeSemiMouseBoundMacro();
+        scenarioFlowInputLockState();
 
         System.out.println();
         for (String f : failureLines) {
@@ -124,6 +125,36 @@ public final class HeadlessTest {
     }
 
     // ------------------------------------------------------------ scenarios
+
+    /**
+     * v4.4.6: the flow input lock's pure state machine (the headless JVM
+     * has no Minecraft classes - the screen/mouse layers are exercised in
+     * the live game; here the transitions and the decisions are verified:
+     * the lock state, the mouse-cancel decision and the valve bookkeeping).
+     */
+    private static void scenarioFlowInputLockState() {
+        FlowInputLock.setActive(false); // start clean
+        check("lock: starts inactive", !FlowInputLock.isActive());
+        check("lock: no mouse cancel while inactive", !FlowInputLock.shouldCancelMouse());
+        FlowInputLock.setActive(true);
+        check("lock: active after setActive(true)", FlowInputLock.isActive());
+        check("lock: in-game mouse cancel decision ON", FlowInputLock.shouldCancelMouse());
+        check("lock: valve not released", !FlowInputLock.isValveReleased());
+        FlowInputLock.setActive(false);
+        check("lock: released after setActive(false)", !FlowInputLock.isActive());
+        check("lock: mouse cancel decision OFF", !FlowInputLock.shouldCancelMouse());
+        // re-engage: the valve state resets with the transition
+        FlowInputLock.setActive(true);
+        check("lock: re-engaged", FlowInputLock.isActive());
+        check("lock: valve still not released after re-engage",
+                !FlowInputLock.isValveReleased());
+        FlowInputLock.setActive(false);
+        check("lock: clean end", !FlowInputLock.isActive());
+        // the brain's phase decision feeds the lock: IDLE must never lock
+        RepairBrain idleBrain = brain(160);
+        check("lock: an idle brain never reports a click phase",
+                !idleBrain.isPacketClickPhase());
+    }
 
     /** Captures the single result a flow produces. */
     private static final class Capture implements NativeFlow.Listener {

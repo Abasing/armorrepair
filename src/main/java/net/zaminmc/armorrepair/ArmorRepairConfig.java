@@ -104,6 +104,18 @@ public final class ArmorRepairConfig {
      *  its screens open (accidental drops and slot swaps become impossible;
      *  only ever active during a flow - normal screens are untouched). */
     public static boolean guardInput = true;
+    /** v4.4.6 THE FLOW INPUT LOCK: while a PACKET-mode flow is grabbing
+     *  armor (its click phases - the inventory open, the swap clicks, the
+     *  wear-back), the player's keyboard and mouse are LOCKED. This is the
+     *  fix for the live report "sometimes the inventory is left open for
+     *  longer, and sometimes the armor is not equipped properly": stray
+     *  input can no longer close the flow's screen mid-swap (reopen loops),
+     *  swap a random slot with a digit, drop the hovered item with Q or
+     *  corrupt the verification with a click. The send/watch phases (no
+     *  screen) never lock, the exe mode keeps its own guard, a hard valve
+     *  releases the input after 15 s no matter what, and Esc always bails
+     *  out of the flow's screen. */
+    public static boolean lockInputDuringFlow = true;
 
     // ---- v4.4.0: the AimHelper (the aim-assist feature) --------------------
     /** Whether the aim assist starts enabled (toggle in game with G,
@@ -263,6 +275,14 @@ public final class ArmorRepairConfig {
                         + "can never drop or relocate items mid-flow. The block is only ever\n"
                         + "active while a flow runs; screens you open yourself are untouched.\n"
                         + "The helper's own key presses are exempted.");
+        lockInputDuringFlow = c.getBoolean("lockInputDuringFlow", "general",
+                lockInputDuringFlow,
+                "v4.4.6: while the flow is grabbing armor (inventory open, swap\n"
+                        + "clicks running) YOUR keyboard and mouse are locked - the stray\n"
+                        + "key or click that used to close the screen mid-swap, swap a\n"
+                        + "random slot or corrupt the re-equip verification cannot happen\n"
+                        + "anymore. The send/watch phases (no screen) never lock, the input\n"
+                        + "self-releases after 15 s no matter what, and Esc always bails.");
         aimAssistEnabled = c.getBoolean("enabled", "aimhelper", aimAssistEnabled,
                 "v4.4.0: whether the AimHelper (the aim-assist feature) starts enabled.\n"
                         + "Toggle in game with G or /aimhelper on|off.");
@@ -418,6 +438,7 @@ public final class ArmorRepairConfig {
         return "enabled=" + enabled + " mode=" + mode + " command=\"" + command
                 + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
                 + "t guiAssist=" + guiAssist + " guardInput=" + guardInput
+                + " lockInput=" + lockInputDuringFlow
                 + " doublePress=" + requireDoublePress
                 + " repairSlot=" + repairSlot
                 + " repairWait=" + repairWaitTicks + "t wearBackOnTimeout=" + wearBackOnTimeout

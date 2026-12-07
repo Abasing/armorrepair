@@ -3,6 +3,34 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.4.6]
+
+### Fixed
+
+- **Your input can no longer fight the repair flow** (the live report:
+  "sometimes the inventory is left open for longer, AND sometimes the armor
+  is not equipped properly"). Root cause: in packet mode the flow opened a
+  VANILLA inventory screen and your own input landed on the same screen
+  mid-swap - a digit key swapped a random slot (`GuiContainer.
+  checkHotbarKeys`), Q dropped the hovered item, E/Esc closed the screen
+  (the flow re-opened it - the "stays open longer" reopen loop), and a
+  click picked up items mid-verification (the verification saw a state it
+  never produced and aborted, or wore the piece back wrong).
+  The new **flow input lock** (config `lockInputDuringFlow`, default ON)
+  blocks your keyboard and mouse for the few seconds a grab phase runs, in
+  three layers - each verified against the shipped Forge 1.8.9 bytecode:
+  every inventory screen opened during a phase (the flow's OR yours) becomes
+  a fully-locked twin (all keys dead, all clicks dead, ONLY Esc bails);
+  in-game mouse events are canceled (Forge skips the WHOLE vanilla mouse
+  processing for a canceled event - attack/use/pick never fire); and all
+  keys are force-unpressed every tick, which beats every polled consumer
+  (movement, the Q drop - the world tick reads them before the next input
+  loop). The send/watch phases (no screen) never lock - you play, fight and
+  aim through them; the exe mode keeps its own announced-key guard; a hard
+  valve releases the input after 15 s no matter what; and the lock never
+  carries across a world change. The AimHelper stands down while the lock
+  holds (a rotating camera and a moving-armor flow would fight).
+
 ## [4.4.5]
 
 ### Changed

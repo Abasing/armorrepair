@@ -60,6 +60,7 @@ The [CHANGELOG](CHANGELOG.md) has the full history.
 - [The repair macro key](#the-repair-macro-key)
 - [The empty-bottle drop](#the-empty-bottle-drop)
 - [The AimHelper](#the-aimhelper)
+- [The flow input lock](#the-flow-input-lock)
 - [Input QoL](#input-qol)
 - [Commands](#commands)
 - [Config](#config)
@@ -236,6 +237,38 @@ does nothing, the same way vanilla gates its own keybinds.
   restarts. The GUI's Apply button saves too.
 - `/aimhelper on|off` enables or disables it (same as the G key).
 
+## The flow input lock
+
+v4.4.6, config `lockInputDuringFlow` (default ON) - the fix for the live
+report "sometimes the inventory is left open for longer, AND sometimes the
+armor is not equipped properly": in packet mode the flow's swaps used to
+run on a VANILLA inventory screen, so your own input landed on the same
+screen mid-swap - a digit key swapped a random slot, Q dropped the hovered
+item, E/Esc closed the screen (the flow re-opened it - the "stays open
+longer" loop), and a click picked up items mid-verification (the
+verification saw a state it never produced and the wear-back failed).
+
+While a packet-mode grab phase runs (the inventory open, the swap clicks,
+the wear-back - a couple of seconds at most), your keyboard and mouse are
+LOCKED, in three layers (each verified against the shipped Forge 1.8.9
+bytecode):
+
+- every inventory screen opened during a phase - the flow's OR yours -
+  becomes a fully-locked twin: all keys dead, all clicks dead, ONLY Esc
+  bails out (the flow's bounded reopen attempts take over from there);
+- in-game mouse events are canceled - Forge 1.8.9 skips the WHOLE vanilla
+  mouse processing for a canceled event, so attack/use/pick never fire;
+- all keys are force-unpressed every tick - movement and the Q item drop
+  are polled in the world tick which runs BEFORE the next input loop, so
+  they never start.
+
+The send/watch phases (no screen - the repair command goes out, the flow
+waits for the damage to drop) never lock: you play, fight and aim through
+them, and the AimHelper stands down only while the lock actually holds.
+The exe mode keeps its own announced-key guard. A hard valve releases the
+input after 15 s no matter what (you are never frozen by a stuck flow),
+and the lock never carries across a world change.
+
 ## Input QoL
 
 Three small guards around the vanilla input paths, all on by default and
@@ -318,6 +351,7 @@ shown by `/armorrepair status`. Highlights:
 | `dropEmptyBottles` | `true` | hold-and-drop empty potion bottles when you are calm |
 | `dropWholeStack` | `true` | drop the WHOLE bottle stack per slot (the vanilla Ctrl+Q path), chain every bottle slot in one op |
 | `guardInput` | `true` | block your clicks/keys on the flow's screens |
+| `lockInputDuringFlow` | `true` | lock your keyboard/mouse while a packet-mode grab phase runs |
 | `doubleTapChat` | `true` | the chat opens on the second T press |
 | `doubleTapChests` | `true` | chests/ender chests open on the second right-click |
 | `blockCinematic` | `true` | the cinematic camera is forced off whenever something turns it on |

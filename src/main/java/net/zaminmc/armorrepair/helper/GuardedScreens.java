@@ -37,8 +37,19 @@ public final class GuardedScreens {
     private GuardedScreens() {
     }
 
+    /**
+     * Marker for every screen this mod can put up during a flow. The hosts
+     * (exe-mode guard and the v4.4.6 packet-mode input lock) check this so
+     * an already-replaced screen is never replaced again, and the input
+     * lock's takeover leaves our own twins alone.
+     */
+    public interface ArmorRepairScreen {
+        // marker only
+    }
+
     /** The player's inventory, click-dead and key-filtered during a flow. */
-    public static final class GuardedInventory extends GuiInventory {
+    public static final class GuardedInventory extends GuiInventory
+            implements ArmorRepairScreen {
 
         public GuardedInventory(EntityPlayerSP player) {
             super(player);
@@ -85,6 +96,51 @@ public final class GuardedScreens {
             if (!ArmorRepairConfig.guardInput) {
                 super.mouseReleased(mouseX, mouseY, state);
             }
+        }
+    }
+
+    /**
+     * v4.4.6: the PACKET-mode flow's screen - COMPLETELY dead. The packet
+     * flow clicks through windowClick packets and presses no keys at all,
+     * so unlike the exe twin nothing needs to pass through: every key is
+     * swallowed (digits, Q, E) and every mouse action is dead. ONLY escape
+     * closes the screen (the panic bail - the flow's bounded reopen
+     * attempts take over from there). This is what keeps the player's
+     * stray input from turning the swap/verify machinery into a reopen
+     * loop or a corrupted verification (the live "inventory left open
+     * longer / armor not equipped properly" report).
+     */
+    public static final class LockedInventory extends GuiInventory
+            implements ArmorRepairScreen {
+
+        public LockedInventory(EntityPlayerSP player) {
+            super(player);
+        }
+
+        @Override
+        protected void keyTyped(char typedChar, int keyCode) throws IOException {
+            if (keyCode == 1) { // escape - the one panic key that always works
+                this.mc.thePlayer.closeScreen();
+                return;
+            }
+            // everything else is dead by design - the flow clicks via packets
+        }
+
+        @Override
+        protected void mouseClicked(int mouseX, int mouseY, int mouseButton)
+                throws IOException {
+            // dead by design - see the class comment
+        }
+
+        @Override
+        protected void mouseClickMove(int mouseX, int mouseY, int clickedMouseButton,
+                                      long timeSinceLastClick) {
+            // dead by design
+        }
+
+        @Override
+        protected void mouseReleased(int mouseX, int mouseY, int state) {
+            // dead by design
         }
     }
 }

@@ -20,10 +20,13 @@ import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraftforge.client.event.ClientChatReceivedEvent;
 import net.minecraftforge.client.event.GuiOpenEvent;
+import net.minecraftforge.client.event.MouseEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 import net.zaminmc.armorrepair.helper.BottleDropFlow;
 import net.zaminmc.armorrepair.helper.DiagnoseFlow;
+import net.zaminmc.armorrepair.helper.FlowInputLock;
+import net.zaminmc.armorrepair.helper.FlowLockHost;
 import net.zaminmc.armorrepair.helper.GuardedScreens;
 import net.zaminmc.armorrepair.helper.HelperBridge;
 import net.zaminmc.armorrepair.helper.InputGuard;
@@ -203,9 +206,25 @@ public class ArmorRepairHandler {
             pendingDropResult = null;
             brain.abort();
             lastPlayer = player;
+            FlowInputLock.setActive(false); // never carry a lock across worlds
             synchronized (pendingReplies) {
                 pendingReplies.clear();
             }
+        }
+
+        // ---- v4.4.6: the flow input lock -----------------------------------
+        // While a PACKET-mode flow is in a click phase the player's keyboard
+        // and mouse are locked (the stray input that used to close the screen
+        // mid-swap, swap random slots or corrupt the verifications). The
+        // send/watch phases (no screen) and the exe mode play free. tick()
+        // unpresses all keys FIRST - so the macro/keybind drains below see
+        // nothing while the lock holds (a TAB spam mid-grab must not fire
+        // /repair hand at whatever is held).
+        FlowInputLock.setActive(ArmorRepairConfig.lockInputDuringFlow
+                && !ArmorRepairConfig.exeMode()
+                && brain.isPacketClickPhase());
+        if (FlowInputLock.isActive()) {
+            FlowLockHost.tick(mc);
         }
 
         // ---- v4.0.0: the repair keybind ---------------------------------
@@ -305,6 +324,10 @@ public class ArmorRepairHandler {
     @SubscribeEvent
     public void onGuiOpen(GuiOpenEvent event) {
         if (event == null || event.gui == null) return;
+        // v4.4.6: the flow input lock first (packet-mode click phases) - the
+        // flow's screens become the fully-locked twin (all keys dead, all
+        // clicks dead, ONLY Esc bails) and chat opens are canceled.
+        if (FlowLockHost.onGuiOpen(event)) return;
         if (!ArmorRepairConfig.guardInput || !InputGuard.isActive()) return;
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.thePlayer == null) return;
@@ -312,8 +335,24 @@ public class ArmorRepairHandler {
         // sends the command with no screen up) - only the inventory twin
         // is ever swapped in.
         if (event.gui instanceof GuiInventory
-                && !(event.gui instanceof GuardedScreens.GuardedInventory)) {
+                && !(event.gui instanceof GuardedScreens.ArmorRepairScreen)) {
             event.gui = new GuardedScreens.GuardedInventory(mc.thePlayer);
+        }
+    }
+
+    /**
+     * v4.4.6: while the flow input lock holds the player, every in-game
+     * mouse event is canceled - Forge 1.8.9 posts MouseEvent before the
+     * vanilla processing and skips ALL of it (setKeyBindState, onTick -
+     * attack/use/pick never fire) when the event is canceled.
+     * Bytecode-verified against the shipped forgeBin.
+     */
+    @SubscribeEvent
+    public void onMouseInput(MouseEvent event) {
+        if (event == null) return;
+        if (FlowInputLock.shouldCancelMouse()
+                && Minecraft.getMinecraft().currentScreen == null) {
+            event.setCanceled(true);
         }
     }
 
