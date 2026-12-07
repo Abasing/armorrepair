@@ -3,6 +3,23 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.4.5]
+
+### Changed
+
+- **faster armor repair**: the swap confirms (unequip and wear-back) are
+  polled every tick instead of waiting out fixed delays - the flow moves on
+  the moment the synced inventory shows the step landed, with the same
+  total patience for server sync lag as before. The 0.75 s gap between the
+  two repair sends (semi/full) is polled too: when the first send already
+  repaired the piece, the wear-back starts right away instead of after the
+  gap.
+- **the repair key re-arms faster after a confirmed repair**: a verified
+  re-equip re-arms the key after 0.5 s instead of the full 1 s cooldown
+  (the same rule the bottle drop uses) - the whole set repairs one piece
+  after another. Failures, timeouts and restorations that did not land
+  keep the full cooldown.
+
 ## [4.4.4]
 
 ### Changed

@@ -101,6 +101,8 @@ public final class HeadlessTest {
         scenarioBrainBottleGating();
         scenarioPacketSemiDoubleSend();
         scenarioPacketSemiFirstSendRepairs();
+        scenarioPacketSemiFastGap();
+        scenarioSuccessFastRearm();
         scenarioPacketFullAutoTrigger();
         scenarioExeSemiAutoSend();
         scenarioExeSemiDoubleTapTimeout();
@@ -1618,6 +1620,103 @@ public final class HeadlessTest {
                 sim.armor[3] != null && sim.armor[3].id == SimGame.HELMET
                         && sim.armor[3].damage == 0);
         check("semi gap: the brain returned to IDLE", !brain.isBusy());
+    }
+
+    /**
+     * v4.4.5 THE FASTER SEMI REPAIR: the send gap is POLLED every tick, so
+     * when the first send's repair lands mid-gap the flow skips send #2 and
+     * starts the wear-back IMMEDIATELY - the restore swap goes out well
+     * before the old fixed 15-tick gap would have expired. Same verified
+     * end state, none of the dead waiting.
+     */
+    private static void scenarioPacketSemiFastGap() {
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 200, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        brain.requestManualRepair(sim.snapshot(), sim, false);
+        int firstSendAt = -1;
+        int restoreAt = -1;
+        boolean repaired = false;
+        for (int i = 0; i < 200 && !(restoreAt >= 0 && !brain.isBusy()); i++) {
+            if (firstSendAt >= 0 && !repaired && sim.sentChats.size() == 1) {
+                // the server repairs the held piece on the tick after send #1
+                sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+                repaired = true;
+            }
+            brain.tick(sim.snapshot(), sim);
+            if (firstSendAt < 0 && sim.sentChats.size() == 1) firstSendAt = i;
+            if (sim.swapClicks.size() == 2 && restoreAt < 0) restoreAt = i;
+        }
+        check("fast gap: the first send went out", firstSendAt >= 0);
+        check("fast gap: the second send was SKIPPED", sim.sentChats.size() == 1);
+        check("fast gap: the wear-back started BEFORE the old fixed gap expired",
+                restoreAt >= 0 && firstSendAt >= 0
+                        && restoreAt - firstSendAt < RepairBrain.SEND_GAP_TICKS);
+        check("fast gap: the helmet is back on the body REPAIRED",
+                sim.armor[3] != null && sim.armor[3].id == SimGame.HELMET
+                        && sim.armor[3].damage == 0);
+        check("fast gap: the brain returned to IDLE", !brain.isBusy());
+        check("fast gap: the success line reports the repair",
+                sim.chatKinds.contains("success")
+                        && sim.chatMessages.toString().contains("repaired"));
+    }
+
+    /**
+     * v4.4.5 THE FAST RE-ARM: after a CONFIRMED repaired re-equip the
+     * repair key works again after the short repeat gap (10 ticks) instead
+     * of the full cooldown (20) - the whole set repairs one piece after
+     * another with none of the old dead second. A FAILED flow keeps the
+     * full quiet-down.
+     */
+    private static void scenarioSuccessFastRearm() {
+        // a verified semi repair first (the helmet, sent twice)
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 200, true,
+                0, 600, false, RepairBrain.MODE_SEMI);
+        brain.requestManualRepair(sim.snapshot(), sim, false);
+        runPacketTicks(brain, sim, 60);   // swap + hold + both sends
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        runPacketTicks(brain, sim, 200);
+        check("re-arm: the first repair finished verified", !brain.isBusy()
+                && sim.armor[3] != null && sim.armor[3].damage == 0);
+        // the next piece is refused while the repeat gap runs...
+        check("re-arm: refused during the repeat gap",
+                "cooldown".equals(brain.requestManualRepair(sim.snapshot(), sim, false)));
+        // ...and accepted the tick the gap has passed - the chest (80% left)
+        // is now the most damaged piece
+        for (int i = 0; i < RepairBrain.REPAIR_REPEAT_GAP_TICKS; i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        check("re-arm: accepted right after the gap",
+                brain.requestManualRepair(sim.snapshot(), sim, false) == null);
+        for (int i = 0; i < 200 && !(!brain.isBusy() && sim.swapClicks.size() >= 4); i++) {
+            if (sim.sentChats.size() == 3 && sim.hotbar[8] != null
+                    && sim.hotbar[8].id == SimGame.CHEST) {
+                // the server repairs the held chest on the tick after send #1
+                sim.hotbar[8] = new RepairBrain.ItemView(SimGame.CHEST, 1, 0, 500);
+            }
+            brain.tick(sim.snapshot(), sim);
+        }
+        check("re-arm: the chest was staged, repaired and worn back",
+                sim.armor[2] != null && sim.armor[2].id == SimGame.CHEST
+                        && sim.armor[2].damage == 0 && sim.swapClicks.size() == 4);
+        check("re-arm: the success line reports the chest",
+                sim.chatKinds.contains("success")
+                        && sim.chatMessages.toString().contains("chestplate"));
+
+        // a FAILED flow keeps the full quiet-down: past the repeat gap the
+        // next request is STILL refused
+        PacketSim fail = new PacketSim();
+        fail.rejectSwap = true;
+        RepairBrain failBrain = brain(160);
+        failBrain.requestManualRepair(fail.snapshot(), fail, false);
+        runPacketTicks(failBrain, fail, 200);
+        check("re-arm: the failed flow ended", !failBrain.isBusy());
+        for (int i = 0; i < RepairBrain.REPAIR_REPEAT_GAP_TICKS; i++) {
+            failBrain.tick(fail.snapshot(), fail);
+        }
+        check("re-arm: a failure keeps the full cooldown",
+                "cooldown".equals(failBrain.requestManualRepair(fail.snapshot(), fail, false)));
     }
 
     /**

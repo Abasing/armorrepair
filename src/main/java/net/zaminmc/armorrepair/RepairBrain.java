@@ -62,6 +62,20 @@ import java.util.regex.PatternSyntaxException;
  * one. The 4.3.1 direct-swap displacement (vanilla's addItemStackToInventory
  * relocation jump) went with it - that WAS the "my item moved" bug.
  *
+ * v4.4.5 FASTER ARMOR REPAIR: the waits v4.4.2 left behind are polls now,
+ * not fixed naps. The swap confirms (unequip AND wear-back) are checked
+ * EVERY tick from one step after the click - the flow moves on the moment
+ * the synced view confirms, with the old total patience kept as the
+ * give-up bound for server sync lag. The send gap is polled every tick
+ * too: when the first send already repaired the piece, the wear-back
+ * starts as soon as the damage drops instead of after the fixed gap
+ * (send #2 still goes out exactly at gap end when nothing dropped - the
+ * ghost-item race handling is untouched). And a CONFIRMED repaired
+ * re-equip re-arms the repair key after the short repeat gap the bottle
+ * drop has used since v4.4.3 instead of the full cooldown - the whole
+ * set repairs in roughly half the dead time; every other ending (failure,
+ * timeout, a restoration that did not land) keeps the full cooldown.
+ *
  * v4.4.0 THE THREE REPAIR MODES (config "mode", /armorrepair mode):
  * MANUAL (default) - Y stages + holds; the player repairs (macro key or
  * chat) and the piece goes back on when the damage drops. SEMI - Y stages
@@ -112,7 +126,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "4.4.4";
+    public static final String VERSION = "4.4.5";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -517,6 +531,20 @@ public final class RepairBrain {
     private long pendingDeadline;
     /** Earliest tick at which the next manual repair may start. */
     private long cooldownUntil;
+    /**
+     * v4.4.5: give-up bound of the early-confirm poll for the unequip swap.
+     * The confirm is checked every tick; the bound keeps the old total
+     * patience (step + 3x verify) before the swap is declared rejected.
+     */
+    private long verifyGiveUpAt;
+    /** v4.4.5: the sync-lag debug line of the unequip poll logs once. */
+    private boolean verifyLagLogged;
+    /**
+     * v4.4.5: tick of the last restore swap click. A re-click never lands
+     * sooner than verifyDelayTicks after it - a second swap over a landed
+     * but unsynced restore would toggle the piece back OFF the body.
+     */
+    private long lastSwapClickAt;
 
     // ---- /armorrepair test (v2.1.0) --------------------------------------
     /** The currently running flow is a test flow (one piece, no counters). */
@@ -1220,6 +1248,9 @@ public final class RepairBrain {
         this.step = 0;
         this.retriesLeft = 2;
         this.reassertsLeft = 3;
+        this.verifyGiveUpAt = 0;
+        this.verifyLagLogged = false;
+        this.lastSwapClickAt = 0;
         this.screenOpenByUs = false;
         this.screenOpenTries = 0;
         this.flowStartedAt = ticks;
@@ -1434,7 +1465,14 @@ public final class RepairBrain {
         out.clickSwap(armorSlot, hotbarE);
         state = S_VERIFY_MOVE;
         step = 1;
-        waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
+        // v4.4.5: the confirm is POLLED, not waited out - first check one
+        // step after the click, then every tick, so the flow moves on the
+        // moment the synced view confirms the swap. The give-up bound keeps
+        // the old total patience (step + 3x verify) for server sync lag.
+        waitUntil = flowTicks + delay(cfg.stepDelayTicks);
+        verifyGiveUpAt = flowTicks + delay(cfg.stepDelayTicks
+                + 3 * cfg.verifyDelayTicks);
+        verifyLagLogged = false;
     }
 
     private void stepVerifyMove(Snapshot s, Output out) {
@@ -1487,10 +1525,17 @@ public final class RepairBrain {
                 return;
             }
             if (inArmorSlot.sameStack(armorSnapshot) && !inE.isPresent()) {
-                // view still shows the original state - the swap was rejected/undone
-                if (retriesLeft-- > 0) {
-                    out.log("debug", "armor swap not visible yet (sync lag?), waiting longer");
-                    waitUntil = flowTicks + delay(cfg.verifyDelayTicks);
+                // v4.4.5: view still shows the original state - the swap was
+                // rejected/undone, or the sync is still in flight. Poll every
+                // tick until the give-up bound before declaring it rejected.
+                // (Unlike the old retry loop this poll no longer eats the
+                // restore re-click budget - the wear-back keeps both.)
+                if (flowTicks < verifyGiveUpAt) {
+                    if (!verifyLagLogged) {
+                        verifyLagLogged = true;
+                        out.log("debug", "armor swap not visible yet (sync lag?), polling");
+                    }
+                    waitUntil = flowTicks + 1;
                     return;
                 }
                 fail(out, "the server did not apply the armor swap (rejected/undone by the "
@@ -1513,10 +1558,23 @@ public final class RepairBrain {
      * first send can land as the ghost-item no-op the 4.2.1 failure taught
      * us about (the server has not caught up with the held-item change
      * yet); the second one - sent after the gap, against the settled sync -
-     * repairs. When the first send DID repair the piece (the damage drops
-     * during the gap) the second send is skipped.
+     * repairs. v4.4.5: the gap is POLLED every tick - when the first send
+     * DID repair the piece (the damage drops mid-gap) the flow skips the
+     * second send and starts the wear-back immediately instead of waiting
+     * the gap out.
      */
-    private static final int SEND_GAP_TICKS = 15;
+    public static final int SEND_GAP_TICKS = 15;
+
+    /**
+     * v4.4.5: a CONFIRMED repaired re-equip (the piece verified back on the
+     * body) re-arms the repair key after this gap instead of the full
+     * cooldown - the same rule the bottle drop has used since v4.4.3. The
+     * whole set repairs in roughly half the dead time: piece done, press
+     * the key again, the next piece goes. Every other ending - failure,
+     * timeout, a restoration that did not land - keeps the full
+     * cooldownTicks quiet-down.
+     */
+    public static final int REPAIR_REPEAT_GAP_TICKS = 10; // 0.5 s
 
     /**
      * v4.4.0 SEMI/FULL modes, packet path: the flow sends the configured
@@ -1526,9 +1584,9 @@ public final class RepairBrain {
      * piece must still be held in the staging slot at every send.
      */
     private void stepSend(Snapshot s, Output out) {
-        if (flowTicks < waitUntil) return;
         switch (step) {
             case 0: // the piece must still be staged, then send #1
+                if (flowTicks < waitUntil) return;
                 if (!stagedPieceIntact(s)) {
                     pieceLeftDuringSend(s, out);
                     return;
@@ -1538,12 +1596,15 @@ public final class RepairBrain {
                 step = 1;
                 waitUntil = flowTicks + delay(SEND_GAP_TICKS);
                 return;
-            case 1: // the gap: when send #1 already repaired it, skip send #2
-                ItemView stage = s.hotbar[hotbarE];
+            case 1: // the gap, POLLED every tick (v4.4.5): when send #1
+                    // already repaired the piece the flow skips send #2 the
+                    // moment the damage drops; send #2 still goes out exactly
+                    // at gap end when nothing dropped
                 if (!stagedPieceIntact(s)) {
                     pieceLeftDuringSend(s, out);
                     return;
                 }
+                ItemView stage = s.hotbar[hotbarE];
                 if (stage.damage < watchStartDamage) {
                     out.log("info", "the repair landed after the first send (damage "
                             + watchStartDamage + " -> " + stage.damage + ") - the second "
@@ -1554,12 +1615,14 @@ public final class RepairBrain {
                     waitUntil = flowTicks + delay(cfg.settleTicks);
                     return;
                 }
-                out.log("info", "sending the repair command (2/2): " + cfg.command);
-                out.sendChat(cfg.command);
-                watchDeadline = flowTicks + cfg.repairWaitTicks;
-                state = S_WATCH;
-                step = 0;
-                waitUntil = flowTicks;
+                if (flowTicks >= waitUntil) {
+                    out.log("info", "sending the repair command (2/2): " + cfg.command);
+                    out.sendChat(cfg.command);
+                    watchDeadline = flowTicks + cfg.repairWaitTicks;
+                    state = S_WATCH;
+                    step = 0;
+                    waitUntil = flowTicks;
+                }
                 return;
             default:
                 reset("send step overflow", out);
@@ -1634,7 +1697,14 @@ public final class RepairBrain {
                         + " [player-style number-key swap]");
                 out.clickSwap(armorSlot, hotbarE);
                 step = 1;
-                waitUntil = flowTicks + delay(cfg.stepDelayTicks + cfg.verifyDelayTicks);
+                // v4.4.5: the same early-confirm poll as the unequip swap -
+                // confirmed the moment the synced view shows the piece back
+                // on the body. A RE-CLICK never lands sooner than
+                // verifyDelayTicks after the last click: a second swap over
+                // a landed-but-unsynced restore would toggle the piece back
+                // OFF the body.
+                waitUntil = flowTicks + delay(cfg.stepDelayTicks);
+                lastSwapClickAt = flowTicks;
                 return;
             case 1: {
                 // v4.3.1 THE RESTORATION VERIFICATION - never assume the
@@ -1677,12 +1747,19 @@ public final class RepairBrain {
                 }
                 if (!bodyHasPiece && stageStillHoldsPiece) {
                     // the view still shows the original state - the swap was
-                    // rejected/undone by the server
+                    // rejected/undone by the server. v4.4.5: the confirm is
+                    // polled every tick, but a re-click waits out the settle
+                    // window since the last click first.
+                    if (flowTicks - lastSwapClickAt < cfg.verifyDelayTicks) {
+                        waitUntil = flowTicks + 1;
+                        return;
+                    }
                     if (retriesLeft-- > 0) {
                         out.log("warn", "the " + PIECE_NAMES[armorIndex] + " is still in "
                                 + "hotbar slot " + (hotbarE + 1) + " - the restore swap did "
                                 + "not land, re-sending it once");
                         out.clickSwap(armorSlot, hotbarE);
+                        lastSwapClickAt = flowTicks;
                         waitUntil = flowTicks + delay(cfg.verifyDelayTicks);
                         return;
                     }
@@ -1746,13 +1823,17 @@ public final class RepairBrain {
     private void finish(Output out, Snapshot s) {
         closeOurScreen(s, out); // never leave the player's inventory screen open
         long dur = ticks - flowStartedAt;
-        cooldownUntil = ticks + cfg.cooldownTicks;
         // v4.3.1: THE TRUTH CHECK - the outcome wording is derived from the
         // synced inventory state, never from what the flow attempted. The
         // mod must never claim "back on your body" while the piece is still
         // sitting in the repair slot.
         boolean onBody = s.slotView(armorSlot).isPresent()
                 && s.slotView(armorSlot).sameType(armorSnapshot);
+        // v4.4.5: a CONFIRMED repaired re-equip re-arms after the short
+        // repeat gap (the bottle drop's rule); everything else - failures,
+        // timeouts, restorations that did not land - keeps the full cooldown
+        cooldownUntil = ticks + (!rollback && "repaired".equals(outcome) && onBody
+                ? REPAIR_REPEAT_GAP_TICKS : cfg.cooldownTicks);
         boolean wasAuto = autoRequested;
         if (autoRequested && (!"repaired".equals(outcome) || !onBody)) {
             // an automatic flow that did not CONFIRM a repaired re-equip
@@ -1960,6 +2041,11 @@ public final class RepairBrain {
             } else if (r.note != null && r.note.startsWith("WARN:")) {
                 out.chatLine("warn", r.note.substring(5).trim());
             } else {
+                if (wornClaim && onBody && !stillInStage) {
+                    // v4.4.5: a CONFIRMED repaired re-equip re-arms after the
+                    // short repeat gap - the next piece goes right away
+                    cooldownUntil = ticks + REPAIR_REPEAT_GAP_TICKS;
+                }
                 out.chatLine("success", note);
             }
             out.log("info", "=== exe flow DONE: " + r.note + " (flow " + dur + " ticks) ===");

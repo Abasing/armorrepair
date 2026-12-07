@@ -31,7 +31,12 @@ when it holds an item, the last FREE hotbar slot stages instead and the
 occupier stays exactly where it is - with a completely full hotbar the
 request is refused before anything is clicked. That also makes an occupied
 repair slot exactly as fast as a free one: the relocation round-trips of
-older versions are gone.
+older versions are gone. And since 4.4.5 the cycle itself is faster: every
+step confirms as soon as the synced inventory shows it instead of waiting
+out fixed delays, the semi/full send gap ends the moment the first send
+repairs the piece, and a verified repair re-arms the key after half a
+second instead of the full cooldown - the whole set repairs one piece
+after another.
 
 The jar also carries two extras, so one mod does everything:
 
@@ -45,7 +50,7 @@ The jar also carries two extras, so one mod does everything:
 
 The external helper exe performs every game-visible action at the OS level
 (real E key, real cursor moves, real digit keys); a headless end-to-end
-test (420 checks) runs the real flow engine against a two-layer simulator
+test (433 checks) runs the real flow engine against a two-layer simulator
 of the OS/LWJGL input layer and the vanilla mechanics on every push.
 The [CHANGELOG](CHANGELOG.md) has the full history.
 
