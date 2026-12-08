@@ -3,6 +3,7 @@ package net.zaminmc.armorrepair.helper;
 import java.util.ArrayList;
 import java.util.List;
 
+import net.zaminmc.armorrepair.ManualProfile;
 import net.zaminmc.armorrepair.RepairBrain;
 
 /**
@@ -112,6 +113,12 @@ public final class HeadlessTest {
         scenarioExeSemiForeignCommand();
         scenarioExeSemiMouseBoundMacro();
         scenarioFlowInputLockState();
+        scenarioProfileReplay();
+        scenarioProfileLearns();
+        scenarioProfileOffKeepsLearning();
+        scenarioProfilePersistence();
+        scenarioRecoverySweep();
+        scenarioInventoryClosedGuarantee();
 
         System.out.println();
         for (String f : failureLines) {
@@ -163,6 +170,242 @@ public final class HeadlessTest {
         public void onNativeFinished(RepairBrain.NativeResult r) {
             this.result = r;
         }
+    }
+
+    // ------------------------------------------------- v4.5.0 profiling
+
+    /**
+     * v4.5.0 MANUAL-MODE PROFILING, the replay: the profile already holds
+     * the player's learned press (~1.5 s = 30 ticks median). The next manual
+     * flow must NOT send anything before the learned delay, then send the
+     * repair command EXACTLY ONCE (the replay), and when the repair lands
+     * wear the piece back and count the replay as successful. No macro
+     * press is simulated - the flow's send is the mimicry.
+     */
+    private static void scenarioProfileReplay() {
+        System.out.println("\n--- v4.5.0 profile replay: the learned press is mimicked ---");
+        ManualProfile profile = new ManualProfile();
+        profile.recordSample(30, "macro");
+        profile.recordSample(30, "macro");
+        profile.recordSample(31, "macro");
+        check("profile replay: the median delay is 30 ticks",
+                profile.learnedDelayTicks() == 30);
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainProfiled(160, "(?i)(has been repaired)", 8, 200,
+                true, profile);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("profile replay: flow started", reason == null && brain.isBusy());
+        int sendAt = -1;
+        for (int i = 0; i < 120 && brain.isBusy(); i++) {
+            brain.tick(sim.snapshot(), sim);
+            if (!sim.sentChats.isEmpty()) {
+                sendAt = i;
+                break;
+            }
+        }
+        check("profile replay: the replay fired DURING the watch",
+                brain.stateName().startsWith("WATCH"));
+        check("profile replay: the replay fired at the learned delay (~30 ticks), never before it",
+                sendAt >= 29 && sendAt <= 40);
+        check("profile replay: exactly ONE send went out", sim.sentChats.size() == 1
+                && "/repair hand".equals(sim.sentChats.get(0)));
+        check("profile replay: the replay was counted", profile.replaysSent == 1);
+        // the server applies the repair (the durability sync after the command)
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        runPacketTicks(brain, sim, 300);
+        check("profile replay: the brain returned to IDLE", !brain.isBusy());
+        check("profile replay: the helmet is back on the body REPAIRED",
+                sim.armor[3] != null && sim.armor[3].isPresent()
+                        && sim.armor[3].damage == 0);
+        check("profile replay: the staging slot is empty",
+                sim.hotbar[8] == null || !sim.hotbar[8].isPresent());
+        check("profile replay: the replay counted as SUCCESSFUL",
+                profile.replaySuccesses == 1);
+        check("profile replay: no SECOND send after the repair landed",
+                sim.sentChats.size() == 1);
+    }
+
+    /**
+     * v4.5.0 PROFILING, the learning: an EMPTY profile - nothing is replayed
+     * - and the player's own macro press during the watch becomes the first
+     * exact sample (source "macro", the delay from the hold to the press).
+     */
+    private static void scenarioProfileLearns() {
+        System.out.println("\n--- v4.5.0 profile learns: the player's press is recorded ---");
+        ManualProfile profile = new ManualProfile();
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainProfiled(160, "(?i)(has been repaired)", 8, 200,
+                true, profile);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("profile learns: flow started", reason == null && brain.isBusy());
+        int ticksToHold = 0;
+        while (brain.isBusy() && !brain.stateName().startsWith("WATCH")
+                && ticksToHold < 60) {
+            brain.tick(sim.snapshot(), sim);
+            ticksToHold++;
+        }
+        check("profile learns: the piece is staged and held",
+                brain.stateName().startsWith("WATCH"));
+        // the player presses their repair key 40 ticks into the watch
+        for (int i = 0; i < 40; i++) {
+            brain.tick(sim.snapshot(), sim);
+        }
+        sim.macroPressed = true;
+        brain.tick(sim.snapshot(), sim);
+        sim.macroPressed = false;
+        check("profile learns: the macro press became ONE sample",
+                profile.sampleCount() == 1 && profile.playerSamples == 1
+                        && "macro".equals(profile.recentSource(0)));
+        check("profile learns: the sample delay is 41 ticks (40 + the press tick)",
+                profile.recentDelay(0) == 41);
+        check("profile learns: NO command was replayed (the profile was empty at "
+                        + "watch start - nothing to mimic)", sim.sentChats.isEmpty());
+        // the server-side repair lands, the wear-back runs
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        runPacketTicks(brain, sim, 300);
+        check("profile learns: the helmet is back on the body",
+                sim.armor[3] != null && sim.armor[3].isPresent());
+        check("profile learns: still exactly ONE sample (the repair itself did not "
+                        + "double-record)", profile.sampleCount() == 1);
+    }
+
+    /**
+     * v4.5.0 PROFILING off: the learned press is NOT replayed - but the
+     * profile STILL learns from the manual repair (the requested "even when
+     * off the profiling should still improve it"). The repair here is a
+     * typed chat command (no macro press) -> a "chat" source sample.
+     */
+    private static void scenarioProfileOffKeepsLearning() {
+        System.out.println("\n--- v4.5.0 profile off: no replay, learning continues ---");
+        ManualProfile profile = new ManualProfile();
+        profile.recordSample(30, "macro");
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainProfiled(160, "(?i)(has been repaired)", 8, 200,
+                false, profile);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("profile off: flow started", reason == null && brain.isBusy());
+        for (int i = 0; i < 100 && brain.isBusy(); i++) {
+            brain.tick(sim.snapshot(), sim);
+            if (i == 50) {
+                // the player types the command themselves - the damage drops
+                sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+            }
+        }
+        check("profile off: the brain returned to IDLE", !brain.isBusy());
+        check("profile off: the learned press was NOT replayed",
+                sim.sentChats.isEmpty());
+        check("profile off: the repair still flowed through (no replay needed)",
+                sim.armor[3] != null && sim.armor[3].isPresent()
+                        && sim.armor[3].damage == 0);
+        check("profile off: the chat repair was STILL recorded (learning continues)",
+                profile.sampleCount() == 2 && profile.chatSamples == 1
+                        && "chat".equals(profile.recentSource(0)));
+    }
+
+    /** v4.5.0: the profile serialization round-trip (the persistence model). */
+    private static void scenarioProfilePersistence() {
+        System.out.println("\n--- v4.5.0 profile persistence: save/load round-trip ---");
+        ManualProfile p = new ManualProfile();
+        p.recordSample(20, "macro");
+        p.recordSample(40, "chat");
+        p.recordSample(30, "macro");
+        p.recordSample(22, "macro");
+        p.noteReplaySent();
+        p.noteReplayResult(true);
+        ManualProfile loaded = ManualProfile.load(p.saveDelays(), p.saveSources(),
+                p.emaDelayTicks(), p.replaysSent, p.replaySuccesses,
+                p.playerSamples, p.chatSamples);
+        check("profile persist: the sample count survives",
+                loaded.sampleCount() == 4);
+        check("profile persist: the median survives", loaded.learnedDelayTicks() == 26);
+        check("profile persist: the sources survive (oldest first)",
+                "macro".equals(loaded.recentSource(3))
+                        && "chat".equals(loaded.recentSource(2)));
+        check("profile persist: the counters survive",
+                loaded.replaysSent == 1 && loaded.replaySuccesses == 1
+                        && loaded.playerSamples == 3 && loaded.chatSamples == 1);
+        check("profile persist: a hand-mangled load cannot crash",
+                ManualProfile.load(new int[]{10}, new String[]{"weird", "macro"},
+                        99, -5, -1, -2, -3).sampleCount() == 1);
+    }
+
+    // ------------------------------------------------- v4.5.0 recovery sweep
+
+    /**
+     * v4.5.0 THE RECOVERY SWEEP: a wear-back the server dropped (the
+     * intense-PvP close-failure chain) leaves the piece stranded in the
+     * staging slot - the flow enqueues it and, once idle and clickable, the
+     * sweep re-equips it with the same verified swap and clears the record.
+     */
+    private static void scenarioRecoverySweep() {
+        System.out.println("\n--- v4.5.0 recovery: a stranded piece re-equips itself ---");
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainProfiled(160, "(?i)(has been repaired)", 8, 100,
+                false, null);
+        String reason = brain.requestManualRepair(sim.snapshot(), sim, false);
+        check("recovery: flow started", reason == null && brain.isBusy());
+        runPacketTicks(brain, sim, 60);          // swap + hold + enter WATCH
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        sim.rejectAfter = 1;                      // every wear-back click is dropped
+        runPacketTicks(brain, sim, 300);          // the flow fails to restore
+        check("recovery: the flow ended with the piece STRANDED in the staging slot",
+                !brain.isBusy() && sim.hotbar[8] != null
+                        && sim.hotbar[8].id == SimGame.HELMET
+                        && (sim.armor[3] == null || !sim.armor[3].isPresent()));
+        int clicksAfterFlow = sim.swapClicks.size();
+        // the server starts accepting clicks again (the fight moved on)
+        sim.rejectAfter = -1;
+        runIdleTicks(brain, sim, 120);
+        check("recovery: the sweep re-equipped the piece",
+                sim.armor[3] != null && sim.armor[3].isPresent()
+                        && sim.armor[3].id == SimGame.HELMET);
+        check("recovery: the staging slot is empty again",
+                sim.hotbar[8] == null || !sim.hotbar[8].isPresent());
+        check("recovery: the sweep clicked the SAME swap (one click + re-clicks)",
+                sim.swapClicks.size() >= clicksAfterFlow + 1);
+        check("recovery: the player was WARNED once about the re-equip",
+                sim.chatMessages.toString().contains("recovering"));
+        // the sweep is done - more idle ticks change nothing
+        int clicksSettled = sim.swapClicks.size();
+        runIdleTicks(brain, sim, 60);
+        check("recovery: no loop after the sweep finished",
+                sim.swapClicks.size() == clicksSettled);
+        check("recovery: the held slot ended at the pre-flow item",
+                sim.currentItem == 0);
+    }
+
+    /**
+     * v4.5.0 THE INVENTORY-CLOSED GUARANTEE: every flow terminal path calls
+     * ensureInventoryClosed - the "inventory left open after the flow"
+     * report can never happen without the mod noticing and closing it.
+     */
+    private static void scenarioInventoryClosedGuarantee() {
+        System.out.println("\n--- v4.5.0 flow ends: the terminal paths close the screen ---");
+        // (a) the happy path
+        PacketSim sim = new PacketSim();
+        RepairBrain brain = brainProfiled(160, "(?i)(has been repaired)", 8, 100,
+                false, null);
+        brain.requestManualRepair(sim.snapshot(), sim, false);
+        runPacketTicks(brain, sim, 60);
+        sim.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        runPacketTicks(brain, sim, 300);
+        check("ensure-closed: the terminal paths called ensureInventoryClosed",
+                sim.ensureClosedCalls >= 1);
+        check("ensure-closed: the happy path leaves NO screen open",
+                !sim.invOpen);
+        // (b) the failure path (the server rejects the restore)
+        PacketSim sim2 = new PacketSim();
+        RepairBrain brain2 = brainProfiled(160, "(?i)(has been repaired)", 8, 100,
+                false, null);
+        brain2.requestManualRepair(sim2.snapshot(), sim2, false);
+        runPacketTicks(brain2, sim2, 60);
+        sim2.hotbar[8] = new RepairBrain.ItemView(SimGame.HELMET, 1, 0, 300);
+        sim2.rejectAfter = 1;
+        runPacketTicks(brain2, sim2, 300);
+        check("ensure-closed: the FAILED flow also called ensureInventoryClosed",
+                sim2.ensureClosedCalls >= 1);
+        check("ensure-closed: the failed flow leaves NO screen open",
+                !sim2.invOpen);
     }
 
     /**
@@ -2134,6 +2377,9 @@ public final class HeadlessTest {
 
         public void testLine(String kind, String message) {
         }
+
+        public void ensureInventoryClosed(String reason) {
+        }
     }
 
     /**
@@ -2155,6 +2401,13 @@ public final class HeadlessTest {
         /** v4.3.0: the snapshot's empty-bottle slot and combat-calm state. */
         int bottleSlot = -1;
         int ticksSinceCombat = Integer.MAX_VALUE;
+        /** v4.5.0: true for the tick the PLAYER's macro key pressed (the
+         *  profile watches this through Snapshot.macroKeyPressed). */
+        boolean macroPressed;
+        /** v4.5.0: screen ownership tracking (mirrors the live handler). */
+        boolean flowOwnedScreen;
+        /** v4.5.0: how often the terminal paths called ensureInventoryClosed. */
+        int ensureClosedCalls;
         final List<int[]> swapClicks = new ArrayList<int[]>();
         final List<String> sentChats = new ArrayList<String>();
         final List<String> chatKinds = new ArrayList<String>();
@@ -2173,7 +2426,8 @@ public final class HeadlessTest {
             for (int i = 0; i < 9; i++) keyUsable[i] = true;
             return new RepairBrain.Snapshot(true, true, invOpen, currentItem,
                     hotbar, main, armor, new String[0],
-                    !invOpen, false, keyUsable, 1, bottleSlot, ticksSinceCombat);
+                    !invOpen, false, keyUsable, 1, bottleSlot, ticksSinceCombat,
+                    macroPressed);
         }
 
         public boolean startNativeFlow(int armorIndex, int hotbarE,
@@ -2293,10 +2547,21 @@ public final class HeadlessTest {
 
         public void openInventory() {
             invOpen = true;
+            flowOwnedScreen = true; // v4.5.0: the flow owns this screen
         }
 
         public void closeInventory() {
             invOpen = false;
+            flowOwnedScreen = false;
+        }
+
+        /** v4.5.0: the terminal-path guarantee (mirrors the live handler). */
+        public void ensureInventoryClosed(String reason) {
+            ensureClosedCalls++;
+            if (flowOwnedScreen && invOpen) {
+                invOpen = false;
+            }
+            flowOwnedScreen = false;
         }
 
         public void chatLine(String kind, String message) {
@@ -2384,6 +2649,31 @@ public final class HeadlessTest {
                 true, true, true,
                 repairSlotIndex, autoWearBack, repairWaitTicks, wearBackOnTimeout,
                 autoRepairBelowPct, autoRetryTicks, dropEmptyBottles, true, mode, 15));
+    }
+
+    /**
+     * v4.5.0: a MANUAL-mode brain with profiling wired to the given profile
+     * (null = no profile). The watch reads and records through it.
+     */
+    private static RepairBrain brainProfiled(int repairTimeoutTicks, String pattern,
+                                             int repairSlotIndex, int repairWaitTicks,
+                                             boolean manualProfile,
+                                             ManualProfile profile) {
+        return new RepairBrain(new RepairBrain.Settings(
+                true, "/repair hand", pattern,
+                new String[]{
+                        "do not have permission", "don't have permission",
+                        "no permission", "not permitted", "command.notpermitted",
+                        "permission denied", "insufficient permission",
+                        "unknown command", "invalid command", "unknown or incomplete command",
+                        "must be holding", "must hold", "nothing to repair",
+                        "cannot repair", "can't repair", "cannot afford", "not enough"},
+                repairTimeoutTicks, 20, 4, 1, 1,
+                false, // humanize OFF - deterministic
+                true, true, true,
+                repairSlotIndex, true, repairWaitTicks, true,
+                0, 600, false, true, RepairBrain.MODE_MANUAL, 15,
+                manualProfile), profile);
     }
 
     private static RepairBrain.ItemView emptyView() {

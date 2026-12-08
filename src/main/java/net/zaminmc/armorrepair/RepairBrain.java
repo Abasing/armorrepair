@@ -62,6 +62,27 @@ import java.util.regex.PatternSyntaxException;
  * one. The 4.3.1 direct-swap displacement (vanilla's addItemStackToInventory
  * relocation jump) went with it - that WAS the "my item moved" bug.
  *
+ * v4.5.0 MANUAL-MODE PROFILING (config "manualProfile", /armorrepair
+ * profile on|off|reset): in MANUAL mode the flow RECORDS how the player
+ * repairs - the delay between the hold and their macro-key press (or their
+ * typed command), sample after sample - and, when the option is ON, REPLAYS
+ * that learned press on the next flow: the same command after the learned
+ * delay (median of the last 8 samples, clamped; the second send after the
+ * send gap catches the ghost-item race, like semi mode). Learning NEVER
+ * stops: with the option OFF nothing is replayed, but every manual repair
+ * still lands in the profile (config/armorrepair-profile.cfg, survives
+ * restarts), so turning it on later starts from data it already has.
+ *
+ * v4.5.0 THE RECOVERY SWEEP (the intense-PvP edge cases): when a flow ends
+ * without the piece back on the body (the server dropped the wear-back
+ * clicks mid-fight, a death reset the flow, ...) the piece is ENQUEUED for
+ * recovery - whenever the brain is idle, the container is clickable and the
+ * piece still sits in its staging slot with its armor slot empty, the same
+ * verified swap re-equips it (bounded retries, one piece at a time, never
+ * while another flow runs). This is the self-healing answer to "sometimes
+ * multiple armor pieces are unequipped": a wear-back that did not land is
+ * no longer a piece stranded in the hotbar until the player notices.
+ *
  * v4.4.5 FASTER ARMOR REPAIR: the waits v4.4.2 left behind are polls now,
  * not fixed naps. The swap confirms (unequip AND wear-back) are checked
  * EVERY tick from one step after the click - the flow moves on the moment
@@ -126,7 +147,7 @@ import java.util.regex.PatternSyntaxException;
  */
 public final class RepairBrain {
 
-    public static final String VERSION = "4.4.6";
+    public static final String VERSION = "4.5.0";
 
     /** Container slot ids of the armor slots, indexed 0=helmet..3=boots. */
     public static final int[] ARMOR_SLOTS = {5, 6, 7, 8};
@@ -205,12 +226,20 @@ public final class RepairBrain {
          * fight the player's spam clicking for the hand.
          */
         public final int ticksSinceCombat;
+        /**
+         * v4.5.0: true when the player's repair MACRO key sent the command
+         * THIS tick (the host drains the keybind before building the
+         * snapshot). The manual-mode watch uses it to timestamp the exact
+         * "when did the player press the repair button" sample for the
+         * {@link ManualProfile}.
+         */
+        public final boolean macroKeyPressed;
 
         public Snapshot(boolean playerActive, boolean canClick, boolean invScreenOpen,
                         int selectedHotbar,
                         ItemView[] hotbar, ItemView[] main, ItemView[] armor, String[] replies) {
             this(playerActive, canClick, invScreenOpen, selectedHotbar, hotbar, main, armor,
-                    replies, false, false, null, -1, -1, Integer.MAX_VALUE);
+                    replies, false, false, null, -1, -1, Integer.MAX_VALUE, false);
         }
 
         public Snapshot(boolean playerActive, boolean canClick, boolean invScreenOpen,
@@ -220,7 +249,7 @@ public final class RepairBrain {
                         boolean[] hotbarKeyUsable, int healPotionSlot) {
             this(playerActive, canClick, invScreenOpen, selectedHotbar, hotbar, main, armor,
                     replies, screenClear, nativeAvailable, hotbarKeyUsable, healPotionSlot,
-                    -1, Integer.MAX_VALUE);
+                    -1, Integer.MAX_VALUE, false);
         }
 
         public Snapshot(boolean playerActive, boolean canClick, boolean invScreenOpen,
@@ -229,6 +258,18 @@ public final class RepairBrain {
                         boolean screenClear, boolean nativeAvailable,
                         boolean[] hotbarKeyUsable, int healPotionSlot,
                         int bottleSlot, int ticksSinceCombat) {
+            this(playerActive, canClick, invScreenOpen, selectedHotbar, hotbar, main, armor,
+                    replies, screenClear, nativeAvailable, hotbarKeyUsable, healPotionSlot,
+                    bottleSlot, ticksSinceCombat, false);
+        }
+
+        /** v4.5.0: the full constructor (the macroKeyPressed telemetry). */
+        public Snapshot(boolean playerActive, boolean canClick, boolean invScreenOpen,
+                        int selectedHotbar,
+                        ItemView[] hotbar, ItemView[] main, ItemView[] armor, String[] replies,
+                        boolean screenClear, boolean nativeAvailable,
+                        boolean[] hotbarKeyUsable, int healPotionSlot,
+                        int bottleSlot, int ticksSinceCombat, boolean macroKeyPressed) {
             this.playerActive = playerActive;
             this.canClick = canClick;
             this.invScreenOpen = invScreenOpen;
@@ -243,6 +284,7 @@ public final class RepairBrain {
             this.healPotionSlot = healPotionSlot;
             this.bottleSlot = bottleSlot;
             this.ticksSinceCombat = ticksSinceCombat;
+            this.macroKeyPressed = macroKeyPressed;
         }
 
         /** View of a container slot in 5..44 (armor, main inventory + hotbar). */
@@ -320,6 +362,16 @@ public final class RepairBrain {
 
         /** Diagnostic logging; level is "debug", "info", "warn" or "error". */
         void log(String level, String message);
+
+        /**
+         * v4.5.0: called at the end of EVERY flow terminal path. The host
+         * closes the player's inventory screen when the FLOW was the one
+         * that left it open (its own openInventory calls, or the helper
+         * exe's E press) - the "inventory left open after the flow" report
+         * can no longer happen through any ending. The reason names the
+         * ending for the log.
+         */
+        void ensureInventoryClosed(String reason);
 
         /**
          * Test-mode report line (/armorrepair test). kind is "info", "pass"
@@ -439,7 +491,15 @@ public final class RepairBrain {
         public final boolean dropEmptyBottles;
         /** v4.4.3: drop the WHOLE empty-bottle stack in one op (not one item). */
         public final boolean dropWholeStack;
+        /**
+         * v4.5.0: MANUAL-mode profiling. true = the flow replays the learned
+         * repair press (the median delay, then the command through the exact
+         * macro path) and keeps learning; false = it only keeps learning.
+         * Samples are recorded even when off - see {@link ManualProfile}.
+         */
+        public final boolean manualProfile;
 
+        /** Compatibility constructor: profiling off (the headless default). */
         public Settings(boolean enabled, String command, String successPattern,
                         String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
                         int verifyDelayTicks, int stepDelayTicks, int settleTicks,
@@ -449,6 +509,24 @@ public final class RepairBrain {
                         int autoRepairBelowPct, int autoRetryTicks, boolean dropEmptyBottles,
                         boolean dropWholeStack,
                         int mode, int macroKeyCode) {
+            this(enabled, command, successPattern, failurePatterns,
+                    repairTimeoutTicks, cooldownTicks, verifyDelayTicks,
+                    stepDelayTicks, settleTicks, humanize, guiAssist, exeMode,
+                    preferHealPotion, repairSlotIndex, autoWearBack,
+                    repairWaitTicks, wearBackOnTimeout, autoRepairBelowPct,
+                    autoRetryTicks, dropEmptyBottles, dropWholeStack,
+                    mode, macroKeyCode, false);
+        }
+
+        public Settings(boolean enabled, String command, String successPattern,
+                        String[] failurePatterns, int repairTimeoutTicks, int cooldownTicks,
+                        int verifyDelayTicks, int stepDelayTicks, int settleTicks,
+                        boolean humanize, boolean guiAssist, boolean exeMode,
+                        boolean preferHealPotion, int repairSlotIndex, boolean autoWearBack,
+                        int repairWaitTicks, boolean wearBackOnTimeout,
+                        int autoRepairBelowPct, int autoRetryTicks, boolean dropEmptyBottles,
+                        boolean dropWholeStack,
+                        int mode, int macroKeyCode, boolean manualProfile) {
             this.enabled = enabled;
             this.command = command;
             this.successPattern = successPattern == null ? "" : successPattern;
@@ -473,6 +551,7 @@ public final class RepairBrain {
             this.mode = mode == MODE_SEMI || mode == MODE_FULL ? mode : MODE_MANUAL;
             this.autoSend = this.mode != MODE_MANUAL;
             this.macroKeyCode = macroKeyCode;
+            this.manualProfile = manualProfile;
         }
     }
 
@@ -485,8 +564,10 @@ public final class RepairBrain {
             S_WATCH = 6,  // v4.3.0: piece held, watching for the repair
             S_BOTTLE = 8,   // v4.3.0: packet-mode bottle drop op
             S_DROP = 9,     // v4.3.0: exe-mode bottle drop op (waiting for the result)
-            S_SEND = 10;    // v4.4.0: semi/full mode - the flow sends the repair
+            S_SEND = 10,    // v4.4.0: semi/full mode - the flow sends the repair
                             // command itself (twice, see stepSend)
+            S_RECOVERY = 11; // v4.5.0: the recovery sweep re-equips a piece a
+                             // finished flow left in its staging slot
 
     /**
      * v4.4.0 THE THREE REPAIR MODES (config key "mode"):
@@ -514,6 +595,13 @@ public final class RepairBrain {
 
     private final Settings cfg;
     private final Pattern successRegex;
+    /**
+     * v4.5.0: the manual-mode profile (null = profiling unavailable). The
+     * SAME instance must be kept across /armorrepair reloads - the host
+     * keeps it and passes it into every new brain, so the learned samples
+     * survive a config reload (and, persisted, a restart).
+     */
+    private final ManualProfile profile;
 
     /** Global tick counter, one per tick() call. */
     private long ticks = 0;
@@ -593,6 +681,43 @@ public final class RepairBrain {
      */
     private boolean restoreFailed;
 
+    // ---- v4.5.0 the recovery sweep -----------------------------------------
+    /**
+     * One piece a finished flow left OUT of its armor slot (a wear-back the
+     * server dropped mid-fight, a flow a death reset, ...). tickIdle runs
+     * the S_RECOVERY sweep for it: the same verified number-key swap puts
+     * it back on the body once the container is clickable again - bounded
+     * re-clicks, one piece at a time, never while a real flow runs.
+     */
+    private static final class RecoveryRecord {
+        final int armorSlot;      // container slot 5..8 the piece belongs to
+        final int armorIndex;     // 0=helmet..3=boots
+        final ItemView piece;     // the exact staged stack (id/count/damage)
+        final int stagingSlot;    // hotbar index it sits in
+        int clicksLeft = 3;       // total re-clicks across the sweep
+        long giveUpAtTick;        // the sweep stops helping after this
+        boolean announced;        // the one chat warning was shown
+
+        RecoveryRecord(int armorSlot, int armorIndex, ItemView piece,
+                       int stagingSlot, long nowTick) {
+            this.armorSlot = armorSlot;
+            this.armorIndex = armorIndex;
+            this.piece = piece;
+            this.stagingSlot = stagingSlot;
+            this.giveUpAtTick = nowTick + 1200; // 60 s of sweep patience
+        }
+    }
+
+    /** Pieces waiting for the recovery sweep (oldest first, capped at 4). */
+    private final java.util.ArrayDeque<RecoveryRecord> recoveryQueue =
+            new java.util.ArrayDeque<RecoveryRecord>();
+    /** The record the S_RECOVERY sweep is currently working on. */
+    private RecoveryRecord recovering;
+    /** Poll bookkeeping for the recovery verify (mirrors S_RESTORE). */
+    private long recoveryClickAt;
+    private int recoveryWaitUntil;
+    private boolean recoveryLagLogged;
+
     // ---- v4.3.0 wear-back watch ---------------------------------------------
     /** Damage of the held piece when the watch started. */
     private int watchStartDamage;
@@ -600,6 +725,20 @@ public final class RepairBrain {
     private long watchDeadline;
     /** How the watch ended: "repaired", "timeout", "player", "gone" or null. */
     private String outcome;
+
+    // ---- v4.5.0 manual-mode profiling (watch-phase bookkeeping) -------------
+    /** flowTick the watch started (the delay samples measure from here). */
+    private long watchStartFlowTick;
+    /** true while a learned replay is scheduled / pending its second send. */
+    private boolean replayArmed;
+    /** flowTick at which the next replay send fires. */
+    private long replayAtTick;
+    /** Second (ghost-race) send budget for the current replay. */
+    private int replaysLeft;
+    /** Sends the replay made this watch (for the result bookkeeping). */
+    private int replaysSentThisWatch;
+    /** The player's macro-key sample was already recorded this watch. */
+    private boolean macroSampleRecorded;
 
     // ---- v4.3.0 automatic trigger -------------------------------------------
     /** The running/last flow was started by the auto trigger. */
@@ -659,7 +798,13 @@ public final class RepairBrain {
     }
 
     public RepairBrain(Settings settings) {
+        this(settings, null);
+    }
+
+    /** v4.5.0: with the manual-mode profile (may be null). */
+    public RepairBrain(Settings settings, ManualProfile profile) {
         this.cfg = settings;
+        this.profile = profile;
         this.runtimeEnabled = settings.enabled;
         Pattern p;
         try {
@@ -687,7 +832,8 @@ public final class RepairBrain {
      */
     public boolean isPacketClickPhase() {
         int st = state;
-        return st == S_MOVE || st == S_VERIFY_MOVE || st == S_RESTORE;
+        return st == S_MOVE || st == S_VERIFY_MOVE || st == S_RESTORE
+                || st == S_RECOVERY;
     }
 
     public String stateName() {
@@ -702,6 +848,7 @@ public final class RepairBrain {
             case S_BOTTLE: return "BOTTLE(step " + step + ")";
             case S_DROP: return "DROP(exe bottle drop running)";
             case S_SEND: return "SEND(repair command)";
+            case S_RECOVERY: return "RECOVERY(re-equipping a stranded piece)";
             default: return "?";
         }
     }
@@ -829,6 +976,23 @@ public final class RepairBrain {
         if (piece < 0) {
             return test ? "no damaged piece" : "nothing to repair";
         }
+        // v4.5.0: WHY this piece - the full durability picture, always in the
+        // debug log file (the "multiple armor pieces taken out and why"
+        // tracking starts at the selection)
+        StringBuilder sel = new StringBuilder("selection: ");
+        for (int i = 0; i < 4; i++) {
+            ItemView v = s.armor[3 - i];
+            sel.append(PIECE_NAMES[i]).append("=");
+            if (!v.isPresent() || v.maxDamage <= 0) {
+                sel.append("none");
+            } else {
+                sel.append((v.maxDamage - v.damage) * 100 / v.maxDamage)
+                        .append("% (").append(v.damage).append("/").append(v.maxDamage).append(")");
+            }
+            sel.append(i == 3 ? "" : " ");
+        }
+        out.log("debug", sel.toString() + " -> " + PIECE_NAMES[piece]
+                + " (lowest remaining durability, " + bestPct + "% left)");
         // v4.4.2: the flow NEVER moves an existing hotbar item. The staging
         // slot is the CONFIGURED repairSlot while it is empty; when it holds
         // an item, the LAST free pressable hotbar slot stages instead - the
@@ -1047,6 +1211,7 @@ public final class RepairBrain {
             case S_MOVE: stepMove(s, out); break;
             case S_VERIFY_MOVE: stepVerifyMove(s, out); break;
             case S_RESTORE: stepRestore(s, out); break;
+            case S_RECOVERY: stepRecovery(s, out); break;
             default: reset("illegal state " + state, out); break;
         }
     }
@@ -1058,6 +1223,13 @@ public final class RepairBrain {
     private void tickIdle(Snapshot s, Output out) {
         if (!s.playerActive) {
             pendingManual = false;
+            return;
+        }
+        // v4.5.0: the recovery sweep has TOP priority - a stranded piece is
+        // re-equipped before anything else (before a queued manual request,
+        // before the auto trigger, before the bottle drop), so a flow never
+        // pulls a second piece off the body while one is still out.
+        if (pendingRecovery(s, out)) {
             return;
         }
         if (!pendingManual) {
@@ -1080,6 +1252,248 @@ public final class RepairBrain {
         if (err != null) {
             String msg = reasonMessage(err);
             if (msg != null) out.chatLine(reasonKind(err), msg);
+        }
+    }
+
+    /**
+     * v4.5.0: start the recovery sweep for the oldest stranded piece when
+     * the world allows it (idle brain, clickable container, the piece still
+     * verifiably in its staging slot and its armor slot still free). The
+     * sweep also clears itself silently when the PLAYER re-equipped the
+     * piece, and gives up when the record expired.
+     *
+     * @return true when this tick was spent on recovery (or the queue head
+     *         was cleared silently) - the caller does nothing else
+     */
+    private boolean pendingRecovery(Snapshot s, Output out) {
+        if (isBusy() || recoveryQueue.isEmpty() || recovering != null) {
+            return false;
+        }
+        RecoveryRecord r = recoveryQueue.peek();
+        // silent self-clears first: the player fixed it, or the piece is gone
+        boolean onBody = s.slotView(r.armorSlot).isPresent()
+                && s.slotView(r.armorSlot).sameType(r.piece);
+        boolean inStage = s.hotbar[r.stagingSlot] != null
+                && s.hotbar[r.stagingSlot].isPresent()
+                && s.hotbar[r.stagingSlot].sameType(r.piece);
+        if (onBody) {
+            recoveryQueue.poll(); // the player re-equipped it - nothing to do
+            out.log("info", "recovery: the " + PIECE_NAMES[r.armorIndex]
+                    + " is already back on the body - record cleared");
+            return recoveryQueue.isEmpty(); // spend this tick only when more work remains
+        }
+        if (!inStage) {
+            recoveryQueue.poll(); // the piece left the staging slot on its own
+            int found = locateStack(s, r.piece);
+            out.log("warn", "recovery: the " + PIECE_NAMES[r.armorIndex]
+                    + " left its staging slot before the sweep ran"
+                    + (found >= 0 ? " (it is now in " + slotName(found) + ")"
+                        : " - check your inventory"));
+            return recoveryQueue.isEmpty();
+        }
+        if (ticks > r.giveUpAtTick) {
+            recoveryQueue.poll();
+            out.log("error", "recovery: gave up on the " + PIECE_NAMES[r.armorIndex]
+                    + " (still in hotbar slot " + (r.stagingSlot + 1)
+                    + " after 60s) - move it back by hand");
+            return recoveryQueue.isEmpty();
+        }
+        // the real sweep: the armor slot must be EMPTY (a foreign stack there
+        // would be displaced by the click - the inviolable rule)
+        if (!s.canClick || s.slotView(r.armorSlot).isPresent()) {
+            return false; // wait (no state change - checked again next idle tick)
+        }
+        recovering = recoveryQueue.poll();
+        recoveryWaitUntil = 0;
+        recoveryLagLogged = false;
+        waitUntil = flowTicks; // neutralize any stale step gate from the last flow
+        state = S_RECOVERY;
+        step = 0;
+        if (!recovering.announced) {
+            recovering.announced = true;
+            out.chatLine("warn", "recovering: putting the " + PIECE_NAMES[r.armorIndex]
+                    + " from hotbar slot " + (r.stagingSlot + 1) + " back on your body");
+        }
+        out.log("warn", "=== RECOVERY: re-equipping the " + PIECE_NAMES[r.armorIndex]
+                + " from hotbar slot " + (r.stagingSlot + 1) + " into armor slot "
+                + r.armorSlot + " (" + recovering.clicksLeft + " clicks left, "
+                + r.piece + ") ===");
+        return true;
+    }
+
+    /**
+     * v4.5.0: the recovery sweep - ONE verified number-key swap (the exact
+     * S_RESTORE machinery, tightened): the staged piece goes back into its
+     * armor slot, the confirm is polled, bounded re-clicks recover a dropped
+     * click. Success clears the record (and the sweep continues with the
+     * next stranded piece on a later idle tick); final failure gives up for
+     * THIS record (the player is told where the piece sits).
+     */
+    private void stepRecovery(Snapshot s, Output out) {
+        RecoveryRecord r = recovering;
+        if (r == null) {
+            reset("recovery record lost", out);
+            return;
+        }
+        switch (step) {
+            case 0: // verify preconditions one more time, then the swap click
+                if (flowTicks < waitUntil || flowTicks < recoveryWaitUntil) return;
+                boolean onBodyNow = s.slotView(r.armorSlot).isPresent()
+                        && s.slotView(r.armorSlot).sameType(r.piece);
+                boolean inStageNow = s.hotbar[r.stagingSlot] != null
+                        && s.hotbar[r.stagingSlot].isPresent()
+                        && s.hotbar[r.stagingSlot].sameType(r.piece);
+                if (onBodyNow) {
+                    finishRecovery(r, out, "the piece is already back on the body");
+                    return;
+                }
+                if (!inStageNow) {
+                    int found = locateStack(s, r.piece);
+                    out.log("error", "recovery: the " + PIECE_NAMES[r.armorIndex]
+                            + " left its staging slot mid-sweep"
+                            + (found >= 0 ? " (it is now in " + slotName(found) + ")"
+                                : " - check your inventory"));
+                    giveUpRecovery(r, out);
+                    return;
+                }
+                if (s.slotView(r.armorSlot).isPresent()) {
+                    giveUpRecovery(r, out); // the armor slot filled mid-sweep
+                    return;
+                }
+                if (!ensureScreen(s, out)) return;
+                out.log("info", "recovery click: swap hotbar " + r.stagingSlot
+                        + " back into armor slot " + r.armorSlot
+                        + " [player-style number-key swap]");
+                out.clickSwap(r.armorSlot, r.stagingSlot);
+                recoveryClickAt = flowTicks;
+                step = 1;
+                recoveryWaitUntil = 0; // polled every tick from now
+                return;
+            case 1: {
+                // the same both-sides verification as S_RESTORE step 1, but
+                // TYPE-based: the sweep runs late and the piece's damage may
+                // have drifted (the player repaired it in the hotbar) - the
+                // id is what the swap moves
+                ItemView inArmor = s.slotView(r.armorSlot);
+                ItemView inStage = s.hotbar[r.stagingSlot];
+                boolean bodyHasPiece = inArmor.isPresent()
+                        && inArmor.sameType(r.piece);
+                boolean stageStillHolds = inStage != null && inStage.isPresent()
+                        && inStage.sameType(r.piece);
+                if (bodyHasPiece && !stageStillHolds) {
+                    out.log("info", "recovery VERIFIED: the " + PIECE_NAMES[r.armorIndex]
+                            + " is back in armor slot " + r.armorSlot + ", damage "
+                            + inArmor.damage + "/" + inArmor.maxDamage);
+                    closeOurScreen(s, out);
+                    finishRecovery(r, out, "re-equipped (verified)");
+                    return;
+                }
+                if (bodyHasPiece && stageStillHolds) {
+                    // the exchange happened between two same-type stacks -
+                    // the piece counts as on the body
+                    out.log("info", "recovery: same-type stacks on both sides - the "
+                            + PIECE_NAMES[r.armorIndex] + " counts as restored");
+                    closeOurScreen(s, out);
+                    finishRecovery(r, out, "restored (same-type exchange)");
+                    return;
+                }
+                if (!bodyHasPiece && stageStillHolds) {
+                    // the click did not land (yet) - poll, then bounded re-clicks
+                    if (flowTicks - recoveryClickAt < cfg.verifyDelayTicks) {
+                        return;
+                    }
+                    if (recovering.clicksLeft > 0) {
+                        recovering.clicksLeft--;
+                        if (!recoveryLagLogged) {
+                            recoveryLagLogged = true;
+                            out.log("warn", "recovery: the swap did not land (server "
+                                    + "dropped/undone it?) - re-clicking");
+                        }
+                        if (!ensureScreen(s, out)) return;
+                        out.clickSwap(r.armorSlot, r.stagingSlot);
+                        recoveryClickAt = flowTicks;
+                        return;
+                    }
+                    giveUpRecovery(r, out);
+                    return;
+                }
+                // the piece is neither on the body nor in the staging slot
+                int found = locateStack(s, r.piece);
+                out.log("error", "recovery: the " + PIECE_NAMES[r.armorIndex]
+                        + " is no longer in hotbar slot " + (r.stagingSlot + 1)
+                        + " and did not land in armor slot " + r.armorSlot
+                        + (found >= 0 ? " - it is now in " + slotName(found)
+                            : " - check your inventory"));
+                giveUpRecovery(r, out);
+                return;
+            }
+            default:
+                giveUpRecovery(r, out);
+        }
+    }
+
+    /** Recovery succeeded (or became unnecessary): clear and go idle. */
+    private void finishRecovery(RecoveryRecord r, Output out, String how) {
+        out.log("info", "=== RECOVERY DONE for the " + PIECE_NAMES[r.armorIndex]
+                + ": " + how + " ===");
+        recovering = null;
+        cooldownUntil = ticks + REPAIR_REPEAT_GAP_TICKS;
+        state = S_IDLE;
+    }
+
+    /** Recovery failed for good: report, drop the record, go idle. */
+    private void giveUpRecovery(RecoveryRecord r, Output out) {
+        out.log("error", "=== RECOVERY FAILED for the " + PIECE_NAMES[r.armorIndex]
+                + " - it is still in hotbar slot " + (r.stagingSlot + 1)
+                + ": put it back by hand ===");
+        out.chatLine("fail", "could not re-equip the " + PIECE_NAMES[r.armorIndex]
+                + " automatically - it is still in hotbar slot " + (r.stagingSlot + 1)
+                + ", put it back by hand");
+        recovering = null;
+        cooldownUntil = ticks + cfg.cooldownTicks;
+        state = S_IDLE;
+    }
+
+    /**
+     * v4.5.0: enqueue a stranded piece for the recovery sweep. Called from
+     * the flow terminal paths when the piece ended the flow OUT of its
+     * armor slot but still verifiably in its staging slot.
+     */
+    private void enqueueRecovery(int armorIndex, int stagingSlot, ItemView piece) {
+        if (piece == null || !piece.isPresent()) return;
+        if (recoveryQueue.size() >= 4) {
+            recoveryQueue.poll(); // drop the oldest - four stranded pieces
+                                  // means the player must look anyway
+        }
+        recoveryQueue.add(new RecoveryRecord(ARMOR_SLOTS[armorIndex], armorIndex,
+                piece, stagingSlot, ticks));
+        out2log("recovery queued: the " + PIECE_NAMES[armorIndex]
+                + " will be re-equipped from hotbar slot " + (stagingSlot + 1)
+                + " as soon as the game is clickable again");
+    }
+
+    /**
+     * v4.5.0: the host-installed sink for out-of-flow brain messages (the
+     * recovery-queue bookkeeping). The headless JVM has no Minecraft classes
+     * and runs WITHOUT a sink - the messages are simply dropped there. The
+     * real host (ArmorRepairHandler) installs one at construction.
+     */
+    public interface LogSink {
+        void note(String message);
+    }
+
+    private static volatile LogSink logSink;
+
+    /** The host installs its logging bridge once at startup. */
+    public static void setLogSink(LogSink sink) {
+        logSink = sink;
+    }
+
+    /** The brain has no logger outside a flow - goes to the installed sink. */
+    private static void out2log(String message) {
+        LogSink s = logSink;
+        if (s != null) {
+            s.note(message);
         }
     }
 
@@ -1415,6 +1829,7 @@ public final class RepairBrain {
         ItemView stage = s.hotbar[hotbarE];
         if (stage == null || !stage.isPresent() || !stage.sameType(armorSnapshot)) {
             // the piece left the staging slot - the player acted themselves
+            disarmReplay();
             if (s.slotView(armorSlot).sameType(armorSnapshot)) {
                 outcome = "player";
                 out.log("info", "the " + PIECE_NAMES[armorIndex] + " was re-equipped by the "
@@ -1429,8 +1844,41 @@ public final class RepairBrain {
             finish(out, s);
             return;
         }
+        // v4.5.0 PROFILING - the player's own repair key press: one exact
+        // "hold -> press" sample per watch, MANUAL mode only (in semi/full
+        // the exe taps the real macro key itself - that press is the FLOW's,
+        // never a player sample).
+        if (s.macroKeyPressed && cfg.mode == MODE_MANUAL && profile != null
+                && !macroSampleRecorded) {
+            macroSampleRecorded = true;
+            profile.recordSample((int) Math.max(1, flowTicks - watchStartFlowTick),
+                    "macro");
+            out.log("info", "profile: learned your press - the repair key landed "
+                    + String.format("%.1f", (flowTicks - watchStartFlowTick) / 20.0)
+                    + "s after the hold (" + profile.summary() + ")");
+        }
+        // v4.5.0 PROFILING - the learned replay: the flow sends the command
+        // after the learned delay, exactly like the player's own macro press
+        // (the same chat-Enter mirror; the second send after the gap catches
+        // the ghost-item race). Skipped the moment the repair already landed.
+        if (replayArmed && flowTicks >= replayAtTick
+                && stage.damage >= watchStartDamage) {
+            out.log("info", "profile: replaying your repair press ("
+                    + cfg.command + ") - " + (replaysSentThisWatch == 0
+                        ? "first send" : "ghost-race second send"));
+            out.sendChat(cfg.command);
+            replaysSentThisWatch++;
+            if (profile != null) profile.noteReplaySent();
+            if (replaysLeft > 0) {
+                replaysLeft--;
+                replayAtTick = flowTicks + SEND_GAP_TICKS;
+            } else {
+                disarmReplay();
+            }
+        }
         if (stage.maxDamage > 0 && stage.damage < watchStartDamage) {
             outcome = "repaired";
+            noteWatchRepairLanded(out);
             out.log("info", "repair detected: damage " + watchStartDamage + " -> "
                     + stage.damage + "/" + stage.maxDamage + " - re-equipping the "
                     + PIECE_NAMES[armorIndex]);
@@ -1440,6 +1888,12 @@ public final class RepairBrain {
             return;
         }
         if (flowTicks >= watchDeadline) {
+            disarmReplay();
+            if (replaysSentThisWatch > 0 && profile != null) {
+                profile.noteReplayResult(false); // the mimicry did not repair
+                out.log("warn", "profile: the replayed press did NOT repair the "
+                        + PIECE_NAMES[armorIndex] + " within the watch - result counted");
+            }
             if (cfg.wearBackOnTimeout) {
                 outcome = "timeout";
                 out.log("warn", "no repair detected within " + cfg.repairWaitTicks
@@ -1457,6 +1911,28 @@ public final class RepairBrain {
             finish(out, s);
             return;
         }
+    }
+
+    /** The watch observed the repair landing: profiling bookkeeping. */
+    private void noteWatchRepairLanded(Output out) {
+        if (profile == null) return;
+        if (replaysSentThisWatch > 0) {
+            profile.noteReplayResult(true); // the mimicry repaired the piece
+        } else if (!macroSampleRecorded && cfg.mode == MODE_MANUAL) {
+            // no replay, no macro press - the player typed the command:
+            // still a valid "hold -> repaired" sample, source chat
+            profile.recordSample((int) Math.max(1, flowTicks - watchStartFlowTick),
+                    "chat");
+            out.log("info", "profile: learned your typed repair - the damage dropped "
+                    + String.format("%.1f", (flowTicks - watchStartFlowTick) / 20.0)
+                    + "s after the hold (" + profile.summary() + ")");
+        }
+    }
+
+    /** v4.5.0: stop the scheduled replay (watch over or repair landed). */
+    private void disarmReplay() {
+        replayArmed = false;
+        replaysLeft = 0;
     }
 
     private void stepMove(Snapshot s, Output out) {
@@ -1525,6 +2001,27 @@ public final class RepairBrain {
                             && s.hotbar[hotbarE].isPresent() ? s.hotbar[hotbarE].damage : 0;
                     watchDeadline = flowTicks + cfg.repairWaitTicks;
                     outcome = null;
+                    // v4.5.0: profiling bookkeeping for this watch
+                    watchStartFlowTick = flowTicks;
+                    macroSampleRecorded = false;
+                    replaysSentThisWatch = 0;
+                    replayArmed = false;
+                    if (cfg.mode == MODE_MANUAL && cfg.manualProfile
+                            && profile != null && profile.hasData()) {
+                        int learned = profile.learnedDelayTicks();
+                        long deadlineSlack = (watchDeadline - flowTicks) - SEND_GAP_TICKS;
+                        if (learned > 0 && deadlineSlack > 0) {
+                            replayArmed = true;
+                            replaysLeft = 1; // the ghost-race second send
+                            replayAtTick = flowTicks + Math.min(learned,
+                                    (int) deadlineSlack);
+                            out.log("info", "profile: mimicking your repair press in "
+                                    + String.format("%.1f", (replayAtTick - flowTicks) / 20.0)
+                                    + "s (learned from " + profile.sampleCount()
+                                    + " samples) - the flow sends \"" + cfg.command
+                                    + "\" like your macro key would");
+                        }
+                    }
                     if (cfg.autoSend) {
                         state = S_SEND;
                         step = 0;
@@ -1821,6 +2318,25 @@ public final class RepairBrain {
     private void fail(Output out, String reason) {
         this.failReason = reason;
         out.log("warn", "flow failed: " + reason);
+        if (rollback) {
+            // v4.5.0: the ROLLBACK itself cannot proceed (this fail() fired
+            // while a rollback was already running - e.g. the armor slot
+            // filled with a foreign stack mid-rollback). The old code
+            // re-entered the rollback forever; now the loop ends here and
+            // the staged piece is handed to the recovery sweep, which
+            // re-verifies everything against the live inventory before it
+            // clicks anything.
+            out.log("error", "the rollback itself cannot proceed - the staged piece "
+                    + "goes to the recovery sweep");
+            closeOurScreen(null, out);
+            out.ensureInventoryClosed("rollback failure: " + reason);
+            if (armorMoved && armorIndex >= 0 && armorIndex <= 3) {
+                enqueueRecovery(armorIndex, hotbarE, armorSnapshot);
+            }
+            cooldownUntil = ticks + cfg.cooldownTicks;
+            state = S_IDLE;
+            return;
+        }
         beginRollback(out, reason);
     }
 
@@ -1836,6 +2352,9 @@ public final class RepairBrain {
 
     private void finish(Output out, Snapshot s) {
         closeOurScreen(s, out); // never leave the player's inventory screen open
+        // v4.5.0: belt-and-braces - the host closes a flow-left inventory
+        // screen at EVERY terminal path (the "inventory left open" report)
+        out.ensureInventoryClosed("flow end (outcome=" + outcome + ")");
         long dur = ticks - flowStartedAt;
         // v4.3.1: THE TRUTH CHECK - the outcome wording is derived from the
         // synced inventory state, never from what the flow attempted. The
@@ -1856,6 +2375,23 @@ public final class RepairBrain {
             autoRetryUntil = ticks + cfg.autoRetryTicks;
         }
         autoRequested = false;
+        // v4.5.0: a flow that ended with the piece OFF the body but still
+        // verifiably in its staging slot enqueues the recovery sweep - the
+        // intense-PvP "multiple armor pieces are unequipped" report ends
+        // here. ONLY the endings that WERE SUPPOSED to re-equip (a repaired
+        // or timed-out wear-back, a rollback) enqueue; the hold-only endings
+        // (outcome null: wearBackOnTimeout=false, the v4.2.2 contract, and
+        // the test hold) leave the piece in the player's hand BY DESIGN and
+        // must never be "recovered" unrepaired.
+        if (!onBody && armorMoved
+                && (restoreFailed || "repaired".equals(outcome)
+                    || "timeout".equals(outcome))) {
+            ItemView stagedNow = s.hotbar[hotbarE];
+            if (stagedNow != null && stagedNow.isPresent()
+                    && stagedNow.sameType(armorSnapshot)) {
+                enqueueRecovery(armorIndex, hotbarE, stagedNow);
+            }
+        }
         if (testActive) {
             finishTest(out, dur);
             return;
@@ -2020,6 +2556,7 @@ public final class RepairBrain {
             boolean wornClaim = r.worn;
             boolean onBody = false;
             boolean stillInStage = false;
+            ItemView stagedView = null;
             if (wornClaim) {
                 ItemView wornNow = s != null ? s.slotView(ARMOR_SLOTS[armorIndex]) : null;
                 onBody = wornNow != null && wornNow.isPresent()
@@ -2028,6 +2565,7 @@ public final class RepairBrain {
                         ? s.hotbar[hotbarE] : null;
                 stillInStage = stageNow != null && stageNow.isPresent()
                         && stageNow.sameType(armorSnapshot);
+                stagedView = stillInStage ? stageNow : null;
             }
             if (wornClaim && !onBody && stillInStage) {
                 out.chatLine("fail", "restoration FAILED - the " + PIECE_NAMES[armorIndex]
@@ -2036,6 +2574,8 @@ public final class RepairBrain {
                 out.log("warn", "=== exe flow claimed a re-equip but the " + PIECE_NAMES[armorIndex]
                         + " is still in hotbar slot " + (hotbarE + 1)
                         + " after " + dur + " ticks - reported as a failed restoration ===");
+                // v4.5.0: the recovery sweep takes it from here
+                enqueueRecovery(armorIndex, hotbarE, stagedView);
                 state = S_IDLE;
                 return;
             }
@@ -2100,9 +2640,19 @@ public final class RepairBrain {
 
     private void emergencyAbort(Output out, Snapshot s) {
         closeOurScreen(s, out); // never leave the player's inventory screen open
+        out.ensureInventoryClosed("emergency abort (container stuck open)");
         if (heldChanged) {
             out.log("warn", "emergency: restoring the held slot to " + originalHeld);
             out.setHeld(originalHeld);
+        }
+        // v4.5.0: the piece may be stranded in the staging slot - the
+        // recovery sweep picks it up once the container situation clears
+        if (armorMoved) {
+            ItemView stagedNow = s.hotbar[hotbarE];
+            if (stagedNow != null && stagedNow.isPresent()
+                    && stagedNow.sameType(armorSnapshot)) {
+                enqueueRecovery(armorIndex, hotbarE, stagedNow);
+            }
         }
         if (testActive) {
             testActive = false;
@@ -2134,6 +2684,18 @@ public final class RepairBrain {
             autoRequested = false;
         }
         closeOurScreen(null, out); // adapter no-ops unless a GuiInventory is open
+        out.ensureInventoryClosed("flow reset: " + reason);
+        // v4.5.0: a reset mid-flow can strand the staged piece (death, world
+        // change) - when the piece is still tracked, the recovery sweep gets
+        // it once the player is back and clickable. The snapshot here may be
+        // null (reset is also called defensively); the handler-side world
+        // change path passes the last known state through its own reset.
+        if (armorMoved && armorIndex >= 0 && armorIndex <= 3) {
+            out2log("flow reset with the " + PIECE_NAMES[armorIndex]
+                    + " staged in hotbar slot " + (hotbarE + 1)
+                    + " - if it is still there, re-equip it or let the recovery"
+                    + " sweep handle it");
+        }
         state = S_IDLE;
     }
 

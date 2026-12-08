@@ -60,6 +60,20 @@ import org.apache.logging.log4j.Logger;
  * /aimhelper, toggle key G, GUI key H) and the input QoL guards
  * (double-tap T to open chat, double-right-click to open chests, the
  * cinematic camera stays off).
+ *
+ * v4.5.0 adds: the CLIENT-SIDE DEBUG LOG (logs/armorrepair-latest.log +
+ * dated .gz history archives, Minecraft-style rotation - every flow event,
+ * click, verification, send, screen change, damage marker and failure with
+ * its reason, always, independent of /armorrepair debug); MANUAL-MODE
+ * PROFILING (/armorrepair profile on|off|reset - the flow learns the delay
+ * and key of the player's own repair press and, when on, replays it on the
+ * next manual repair; learning never stops, even when off; the profile is
+ * persisted in config/armorrepair-profile.cfg); and the RECOVERY SWEEP (a
+ * wear-back that did not land mid-fight no longer strands the piece in the
+ * hotbar - the flow enqueues it and the idle brain re-equips it with the
+ * same verified swap, one piece at a time, which is the fix for the
+ * "sometimes multiple armor pieces are unequipped during intense PVP"
+ * report).
  * v3.0.0 INPUT ARCHITECTURE (Abaser-style, at the server owner's request):
  * by default (inputMode=exe) the swaps and the cursor are performed by the
  * mod's small external helper exe (assets/armorrepair/native/
@@ -79,15 +93,29 @@ import org.apache.logging.log4j.Logger;
 public class ArmorRepair {
     public static final String MODID = "armorrepair";
     public static final String NAME = "ArmorRepair";
-    public static final String VERSION = "4.4.0";
+    public static final String VERSION = "4.5.0";
 
     public static final Logger LOGGER = LogManager.getLogger(NAME);
 
     private static ArmorRepairHandler handler;
 
+    /**
+     * v4.5.0: a log line from code outside a flow (the brain's idle-time
+     * bookkeeping) - console + the client-side debug log file.
+     */
+    public static void note(String message) {
+        LOGGER.info("[AR] " + message);
+        DebugLog.log("brain", message);
+    }
+
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         ArmorRepairConfig.init(event.getModConfigurationDirectory());
+        // v4.5.0: the client-side debug log - logs/armorrepair-latest.log,
+        // rotated Minecraft-style on every start (the history archives stay)
+        DebugLog.init(event.getModConfigurationDirectory().getParentFile());
+        DebugLog.log("mod", "ArmorRepair " + VERSION + " preInit - config dir "
+                + event.getModConfigurationDirectory().getAbsolutePath());
     }
 
     @Mod.EventHandler
@@ -141,6 +169,7 @@ public class ArmorRepair {
             Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
                 public void run() {
                     HelperBridge.stop();
+                    DebugLog.close();
                 }
             }, "ArmorRepair-Shutdown"));
 
@@ -148,6 +177,8 @@ public class ArmorRepair {
                     + ArmorRepairConfig.inputMode + ", repair key: " + RepairKeybind.name()
                     + ", macro key: " + RepairMacro.name()
                     + "). " + ArmorRepairConfig.summary());
+            DebugLog.log("mod", "ArmorRepair " + VERSION + " loaded - "
+                    + ArmorRepairConfig.summary());
         }
     }
 

@@ -3,6 +3,74 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.5.0]
+
+### Added
+
+- **the client-side debug log** (the "really bad issues" evidence file):
+  the mod now keeps its OWN log the way Minecraft keeps `latest.log` -
+  `logs/armorrepair-latest.log` for the running session and a gzipped
+  `logs/armorrepair-YYYY-MM-DD-N.log.gz` archive per game start, so the
+  full history of every session stays on disk. It records EVERYTHING, big
+  to tiny, ALWAYS (the `/armorrepair debug` switch only controls the
+  console): every flow event with its trigger source, the piece selection
+  WITH the "why" (all four pieces' durability at pick time), the staging
+  slot decision, every window click with its packet parameters, every
+  verification and poll result, every send, watch transitions, restore
+  attempts and re-clicks, the outcome and its duration. On top of the flow
+  narrative it logs the exact edge cases this file exists to prove: a
+  damage tick with the inventory open near a swap (`PVP-EDGE`), a flow that
+  ended with its inventory screen still open (`INVENTORY_LEFT_OPEN` - and
+  the automatic close that follows), every input-lock engage/release with
+  its safety-valve firings, every screen open/close transition, every
+  server chat line, every QoL intervention, every AimHelper and config
+  change, and every command invocation. `/armorrepair log` prints the path.
+- **manual-mode profiling** (the "sorta machine learning", config
+  `manualProfile`, default ON, `/armorrepair profile on|off|reset`): in
+  MANUAL mode the flow now watches HOW you repair - the delay between the
+  piece being staged and your repair-key press (or your typed command),
+  one exact sample per repair. When the option is ON, the NEXT manual
+  repair replays that learned press automatically: the same command after
+  the learned delay (the median of the last 8 samples, clamped to 0.5-8 s,
+  with a second send after the gap to catch the ghost-item race, exactly
+  like semi mode) - manual mode becomes slight-auto tuned to YOUR rhythm.
+  Learning NEVER stops: with the option OFF nothing is replayed but every
+  manual repair is still recorded, so switching on later starts from data
+  it already has. The profile (samples, sources, replay success rate) is
+  persisted in `config/armorrepair-profile.cfg` and survives restarts and
+  `/armorrepair reload`; `/armorrepair profile` shows the learned delay,
+  the last samples and the replay success rate; `reset` forgets all of it.
+- **the recovery sweep** (the intense-PvP edge cases): when a flow ends
+  without the piece back on the body (the server dropped the wear-back
+  clicks mid-fight, a death reset the flow, a rollback could not proceed),
+  the piece is ENQUEUED for recovery - whenever the brain is idle, the
+  container is clickable and the piece still verifiably sits in its
+  staging slot with its armor slot empty, the same verified number-key
+  swap re-equips it (bounded re-clicks, one piece at a time, never while
+  another flow runs, a single "recovering: ..." warning per piece). This
+  is the self-healing answer to "sometimes multiple armor pieces are
+  unequipped during intense PvP": a wear-back that did not land no longer
+  strands a piece in the hotbar until the player notices. Hold-only
+  endings (the v4.2.2 hold contract and the test hold) never trigger the
+  sweep - a piece the flow deliberately left in your hand stays there.
+
+### Fixed
+
+- **a flow-left inventory screen can no longer survive any ending**: every
+  terminal path (success, failure, rollback, reset, emergency abort, the
+  exe-flow results) now ends with an inventory-closed guarantee, and a
+  watchdog closes (and logs) a flow-owned screen that is still open a
+  second after the flow ended - the "inventory is left open for longer"
+  report is dead on both the packet and the exe path.
+- **the rollback infinite loop**: a rollback whose restore could not
+  proceed (the armor slot filled with a foreign stack mid-rollback) used
+  to re-enter the rollback forever; the loop now ends and the staged piece
+  is handed to the recovery sweep, which re-verifies everything against
+  the live inventory before it clicks anything.
+- the recovery sweep and the repair clicks share the flow input lock (the
+  sweep's swap phases lock your input exactly like a grab phase), and the
+  lock's engage/release events and 15 s safety-valve firings are logged.
+
 ## [4.4.6]
 
 ### Fixed

@@ -13,6 +13,7 @@ import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.EnumChatFormatting;
 
 import net.zaminmc.armorrepair.ArmorRepairConfig;
+import net.zaminmc.armorrepair.DebugLog;
 
 /**
  * /aimhelper [status|add|remove|list|on|off] - the client-side control
@@ -59,6 +60,9 @@ public class AimHelperCommand extends CommandBase {
             boolean changed = "add".equals(sub)
                     ? AimHelper.config.addIgnored(name)
                     : AimHelper.config.removeIgnored(name);
+            // v4.5.0: ignore-list changes land in the debug log file
+            DebugLog.log("aim", "/aimhelper " + sub + " " + name
+                    + (changed ? " - applied and saved" : " - no change"));
             if (changed) {
                 AimHelper.config.save(ArmorRepairConfig.getConfigFile());
                 say(sender, EnumChatFormatting.GREEN + ("add".equals(sub)
@@ -89,6 +93,8 @@ public class AimHelperCommand extends CommandBase {
             boolean on = "on".equals(sub);
             AimHelper.aimAssistEnabled = on;
             ArmorRepairConfig.setAimAssistEnabled(on);
+            DebugLog.log("aim", "aim assist -> " + (on ? "ENABLED" : "DISABLED")
+                    + " (persisted)");
             say(sender, "Aim Assist " + (on
                     ? EnumChatFormatting.GREEN + "ENABLED" + EnumChatFormatting.WHITE
                         + " - toggle in game with G"

@@ -34,6 +34,12 @@ import net.zaminmc.armorrepair.helper.HelperBridge;
  *   debug   v4.0.0: toggle the verbose console logging (debug + debugChat),
  *           persisted to the config; "debug on" / "debug off" set it
  *           explicitly. Default is off - the console stays clean.
+ *   profile v4.5.0: the MANUAL-mode profiling - no arguments shows the
+ *           learned profile (samples, learned delay, replay success rate),
+ *           "on"/"off" toggles the replay (the profile keeps learning even
+ *           when off), "reset" forgets everything. Persisted.
+ *   log     v4.5.0: print the path of the client-side debug log file
+ *           (logs/armorrepair-latest.log + the dated .gz history archives).
  *   safety  v4.1.0: toggle the double-press requirement (default ON: the
  *           repair key must be pressed TWICE within half a second - a
  *           single accidental press does nothing). "safety on" /
@@ -74,7 +80,7 @@ public class ArmorRepairCommand extends CommandBase {
 
     @Override
     public String getCommandUsage(ICommandSender sender) {
-        return "/armorrepair [status|repair|mode|qol|debug|safety|diagnose|on|off|test|reload|restart]";
+        return "/armorrepair [status|repair|mode|qol|profile|log|debug|safety|diagnose|on|off|test|reload|restart]";
     }
 
     @Override
@@ -91,6 +97,8 @@ public class ArmorRepairCommand extends CommandBase {
     public void processCommand(ICommandSender sender, String[] args) throws CommandException {
         String sub = args.length == 0 ? "status" : args[0].toLowerCase();
         RepairBrain brain = mod.getHandler().getBrain();
+        // v4.5.0: every command invocation lands in the debug log file
+        DebugLog.log("cmd", "/armorrepair " + joinArgs(args));
         if ("status".equals(sub)) {
             say(sender, EnumChatFormatting.GRAY + "ArmorRepair " + ArmorRepair.VERSION
                     + EnumChatFormatting.WHITE + " state: " + brain.stateName()
@@ -195,6 +203,40 @@ public class ArmorRepairCommand extends CommandBase {
                         + EnumChatFormatting.GRAY + "  toggle with /armorrepair qol"
                         + " chat|chests|cinematic on|off");
             }
+        } else if ("profile".equals(sub)) {
+            ManualProfile p = mod.getHandler().getProfile();
+            if (args.length > 1 && "on".equalsIgnoreCase(args[1])) {
+                ArmorRepairConfig.setManualProfile(true);
+                mod.getHandler().reloadConfig();
+                say(sender, "Manual-mode profiling " + EnumChatFormatting.GREEN + "ON"
+                        + EnumChatFormatting.WHITE + " - the next manual repair replays your"
+                        + " learned press (" + p.summary() + ").");
+            } else if (args.length > 1 && "off".equalsIgnoreCase(args[1])) {
+                ArmorRepairConfig.setManualProfile(false);
+                mod.getHandler().reloadConfig();
+                say(sender, "Manual-mode profiling " + EnumChatFormatting.RED + "OFF"
+                        + EnumChatFormatting.WHITE + " - nothing is replayed, but the profile"
+                        + " keeps learning from every manual repair.");
+            } else if (args.length > 1 && "reset".equalsIgnoreCase(args[1])) {
+                p.reset();
+                ArmorRepairConfig.saveManualProfile(p);
+                say(sender, "Profile reset - everything learned so far is forgotten.");
+            } else {
+                say(sender, EnumChatFormatting.GRAY + "Manual-mode profiling: "
+                        + (ArmorRepairConfig.manualProfile
+                            ? EnumChatFormatting.GREEN + "ON (the learned press is replayed)"
+                            : EnumChatFormatting.YELLOW + "OFF (learning only - nothing replayed)"));
+                say(sender, EnumChatFormatting.GRAY + "profile: " + EnumChatFormatting.WHITE
+                        + p.summary());
+                say(sender, EnumChatFormatting.GRAY + "last samples: "
+                        + EnumChatFormatting.WHITE + lastSamples(p)
+                        + EnumChatFormatting.GRAY + "  toggle: /armorrepair profile"
+                        + " on|off  clear: /armorrepair profile reset");
+            }
+        } else if ("log".equals(sub)) {
+            say(sender, "Client debug log: " + DebugLog.latestPath());
+            say(sender, EnumChatFormatting.GRAY + "history: logs/armorrepair-YYYY-MM-DD-N.log.gz"
+                    + " (one archive per game start, Minecraft-style)");
         } else if ("debug".equals(sub)) {
             boolean on;
             if (args.length > 1) {
@@ -290,8 +332,8 @@ public class ArmorRepairCommand extends CommandBase {
                                                 BlockPos pos) {
         if (args.length == 1) {
             List<String> out = new ArrayList<String>();
-            for (String s : new String[]{"status", "repair", "mode", "qol", "debug", "safety",
-                    "diagnose", "on", "off", "test", "reload", "restart"}) {
+            for (String s : new String[]{"status", "repair", "mode", "qol", "profile", "log",
+                    "debug", "safety", "diagnose", "on", "off", "test", "reload", "restart"}) {
                 if (s.startsWith(args[0].toLowerCase())) out.add(s);
             }
             return out;
@@ -325,7 +367,38 @@ public class ArmorRepairCommand extends CommandBase {
             }
             return out;
         }
+        if (args.length == 2 && "profile".equals(head)) {
+            List<String> out = new ArrayList<String>();
+            for (String s : new String[]{"on", "off", "reset"}) {
+                if (s.startsWith(args[1].toLowerCase())) out.add(s);
+            }
+            return out;
+        }
         return null;
+    }
+
+    /** Space-joined args for the debug log (empty -> "status"). */
+    private static String joinArgs(String[] args) {
+        if (args == null || args.length == 0) return "status";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < args.length; i++) {
+            sb.append(i == 0 ? "" : " ").append(args[i]);
+        }
+        return sb.toString();
+    }
+
+    /** The last few learned samples for the profile status line. */
+    private static String lastSamples(ManualProfile p) {
+        if (p.sampleCount() == 0) return "none yet";
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(5, p.sampleCount());
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(String.format("%.1f", p.recentDelay(i) / 20.0))
+                    .append("s (").append(p.recentSource(i)).append(")");
+        }
+        if (p.sampleCount() > n) sb.append(", ...");
+        return sb.toString();
     }
 
     private static void say(ICommandSender sender, String text) {

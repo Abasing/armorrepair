@@ -11,6 +11,7 @@ import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 import net.zaminmc.armorrepair.ArmorRepair;
 import net.zaminmc.armorrepair.ArmorRepairConfig;
+import net.zaminmc.armorrepair.DebugLog;
 
 /**
  * v4.4.0 INPUT QoL - three small guards around the vanilla input paths, all
@@ -54,6 +55,8 @@ public final class QolHandler {
     private static boolean useKeyWasDown;
     /** The one-per-session console note when a cinematic turn-on is forced off. */
     private static boolean cinematicNoteLogged;
+    /** v4.5.0: rate limit for the cinematic forced-off debug lines. */
+    private static long lastCinematicKillMs;
 
     @SubscribeEvent
     public void onClientTick(TickEvent.ClientTickEvent event) {
@@ -66,6 +69,14 @@ public final class QolHandler {
                 ArmorRepair.LOGGER.info("[qol] the cinematic camera was switched on -"
                         + " forced back off (blockCinematic=true; set it false in"
                         + " config/armorrepair.cfg to use cinematic mode)");
+            }
+            // v4.5.0: every forced-off lands in the debug file (rate-limited
+            // to once per 5 s - another mod fighting back would spam)
+            long now = System.currentTimeMillis();
+            if (now - lastCinematicKillMs > 5000) {
+                lastCinematicKillMs = now;
+                DebugLog.log("qol", "cinematic camera forced OFF (something turned it on)"
+                        + " - this is the 'cinematic turned on during PvP' protection");
             }
         }
         useKeyWasDown = mc.gameSettings != null
@@ -90,6 +101,7 @@ public final class QolHandler {
         long now = System.currentTimeMillis();
         if (firstChatTapMs > 0 && now - firstChatTapMs <= DOUBLE_TAP_MS) {
             firstChatTapMs = 0; // the second tap - the chat opens
+            DebugLog.log("qol", "chat opened on the SECOND T press (the gate worked)");
             if (ArmorRepairConfig.debug) {
                 ArmorRepair.LOGGER.info("[qol] chat opened on the second T press");
             }
@@ -97,6 +109,8 @@ public final class QolHandler {
         }
         firstChatTapMs = now;
         event.setCanceled(true);
+        DebugLog.log("qol", "first T press swallowed - the chat opens on the second "
+                + "press within " + DOUBLE_TAP_MS + " ms (doubleTapChat)");
         if (ArmorRepairConfig.debug) {
             ArmorRepair.LOGGER.info("[qol] the first T press was swallowed - press it"
                     + " again within " + DOUBLE_TAP_MS + " ms to open the chat");
@@ -131,6 +145,7 @@ public final class QolHandler {
         long now = System.currentTimeMillis();
         if (firstChestTapMs > 0 && now - firstChestTapMs <= DOUBLE_TAP_MS) {
             firstChestTapMs = 0; // the second press - the chest opens
+            DebugLog.log("qol", "chest opened on the SECOND right-click (the gate worked)");
             if (ArmorRepairConfig.debug) {
                 ArmorRepair.LOGGER.info("[qol] chest opened on the second right-click");
             }
@@ -138,6 +153,9 @@ public final class QolHandler {
         }
         firstChestTapMs = now;
         event.setCanceled(true);
+        DebugLog.log("qol", "first chest right-click swallowed - click again within "
+                + DOUBLE_TAP_MS + " ms to open it (doubleTapChests, "
+                + block.getClass().getSimpleName() + " at " + event.pos + ")");
         if (ArmorRepairConfig.debug) {
             ArmorRepair.LOGGER.info("[qol] the first chest right-click was swallowed -"
                     + " click again within " + DOUBLE_TAP_MS + " ms to open it");
@@ -162,6 +180,7 @@ public final class QolHandler {
         else if ("chests".equals(n)) ArmorRepairConfig.doubleTapChests = on;
         else if ("cinematic".equals(n)) ArmorRepairConfig.blockCinematic = on;
         else return false;
+        DebugLog.log("qol", "guard " + n + " -> " + (on ? "on" : "off"));
         if (ArmorRepairConfig.getConfigFile() != null) {
             ArmorRepairConfig.getConfigFile()
                     .get("qol", n, true, "input QoL guard").set(on);

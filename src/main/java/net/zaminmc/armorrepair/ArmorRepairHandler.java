@@ -62,9 +62,29 @@ import net.zaminmc.armorrepair.helper.WinKeys;
 public class ArmorRepairHandler {
 
     private RepairBrain brain;
+    /** v4.5.0: the manual-mode profile - created once, kept across reloads. */
+    private ManualProfile profile;
     private EntityPlayerSP lastPlayer;
     /** Chat lines captured since the previous tick, handed to the brain. */
     private final List<String> pendingReplies = new ArrayList<String>();
+
+    /** v4.5.0: the macro key sent the command THIS tick (snapshot telemetry). */
+    private boolean thisTickMacroPressed;
+
+    /**
+     * v4.5.0 inventory-left-open tracking: true while the FLOW is the one
+     * that has the player's inventory screen open (its own openInventory
+     * calls, or the helper exe's E press during a flow). ensureInventory-
+     * Closed and the watchdog only ever close a screen while this is set -
+     * a screen the PLAYER opened is never touched.
+     */
+    private boolean screenOpenByFlow;
+    /** Client tick when the flow-opened screen was last seen. */
+    private long screenOpenByFlowAtTick;
+    /** v4.5.0: the previous tick's screen, for open/close transition logging. */
+    private net.minecraft.client.gui.GuiScreen lastScreen;
+    /** v4.5.0: last hurtTime, for the damage-taken markers. */
+    private int lastHurtTime;
 
     /** Single background executor for the external-exe flows. */
     private final ExecutorService nativeExecutor =
@@ -93,7 +113,18 @@ public class ArmorRepairHandler {
     private long lastCombatTick = Long.MIN_VALUE;
 
     public ArmorRepairHandler() {
-        this.brain = new RepairBrain(ArmorRepairConfig.buildSettings());
+        // v4.5.0: the brain's out-of-flow messages (recovery bookkeeping)
+        // route through this handler into the logger + the debug log file
+        RepairBrain.setLogSink(new RepairBrain.LogSink() {
+            public void note(String message) {
+                log("info", message);
+            }
+        });
+        // v4.5.0: the profile is loaded once and REUSED on every reload - the
+        // learned samples survive /armorrepair reload (and, persisted, restarts)
+        this.profile = ArmorRepairConfig.loadManualProfile();
+        this.brain = new RepairBrain(ArmorRepairConfig.buildSettings(), profile);
+        DebugLog.log("mod", "profile loaded: " + profile.summary());
     }
 
     public RepairBrain getBrain() {
@@ -110,6 +141,9 @@ public class ArmorRepairHandler {
      * @return the reason code (null = started or queued), for the command
      */
     public String triggerRepair(Minecraft mc, EntityPlayerSP player, boolean test) {
+        DebugLog.log("flow", (test ? "TEST" : "repair") + " trigger: source="
+                + (test ? "/armorrepair test" : "repair key/command")
+                + "; mode=" + brain.getSettings().mode + "; state=" + brain.stateName());
         RepairBrain.Snapshot s = buildSnapshot(mc, player);
         RepairBrain.Output out = new OutputAdapter(mc, player);
         String reason = brain.requestManualRepair(s, out, test);
@@ -175,11 +209,16 @@ public class ArmorRepairHandler {
     public void reloadConfig() {
         RepairBrain old = brain;
         ArmorRepairConfig.load();
-        this.brain = new RepairBrain(ArmorRepairConfig.buildSettings());
+        this.brain = new RepairBrain(ArmorRepairConfig.buildSettings(), this.profile);
         if (old.isRuntimeEnabled() != old.getSettings().enabled) {
             this.brain.setRuntimeEnabled(old.isRuntimeEnabled());
         }
         log("info", "config reloaded: " + ArmorRepairConfig.summary());
+    }
+
+    /** The manual-mode profile (for /armorrepair profile status|reset). */
+    public ManualProfile getProfile() {
+        return profile;
     }
 
     @SubscribeEvent
@@ -198,6 +237,8 @@ public class ArmorRepairHandler {
             if (brain.isBusy()) {
                 log("warn", "world/player changed during a repair flow; the flow was reset - "
                         + "if an armor piece is in your hotbar, re-equip it manually");
+                DebugLog.log("flow", "world/player changed mid-flow - the recovery sweep "
+                        + "will try to re-equip any stranded piece");
             }
             cancelNativeFlow();
             cancelDiagnoseFlow();
@@ -207,24 +248,33 @@ public class ArmorRepairHandler {
             brain.abort();
             lastPlayer = player;
             FlowInputLock.setActive(false); // never carry a lock across worlds
+            screenOpenByFlow = false; // and never a flow-owned screen
             synchronized (pendingReplies) {
                 pendingReplies.clear();
             }
         }
 
-        // ---- v4.4.6: the flow input lock -----------------------------------
-        // While a PACKET-mode flow is in a click phase the player's keyboard
-        // and mouse are locked (the stray input that used to close the screen
-        // mid-swap, swap random slots or corrupt the verifications). The
-        // send/watch phases (no screen) and the exe mode play free. tick()
-        // unpresses all keys FIRST - so the macro/keybind drains below see
-        // nothing while the lock holds (a TAB spam mid-grab must not fire
-        // /repair hand at whatever is held).
-        FlowInputLock.setActive(ArmorRepairConfig.lockInputDuringFlow
+        // ---- v4.5.0: the flow input lock (with transition logging) --------
+        boolean wantLock = ArmorRepairConfig.lockInputDuringFlow
                 && !ArmorRepairConfig.exeMode()
-                && brain.isPacketClickPhase());
+                && brain.isPacketClickPhase();
+        boolean lockWas = FlowInputLock.isActive();
+        FlowInputLock.setActive(wantLock);
+        if (FlowInputLock.isActive() != lockWas) {
+            DebugLog.log("input-lock", FlowInputLock.isActive()
+                    ? "ENGAGED - your keyboard and mouse are locked while the flow "
+                        + "grabs the armor (state " + brain.stateName() + ")"
+                    : "released - you can play freely again (state "
+                        + brain.stateName() + ")");
+        }
         if (FlowInputLock.isActive()) {
             FlowLockHost.tick(mc);
+            FlowInputLock.checkValve();
+            if (FlowInputLock.isValveReleased()) {
+                DebugLog.log("input-lock", "SAFETY VALVE - the lock ran over 15s and "
+                        + "released the input; the flow is likely stuck (state "
+                        + brain.stateName() + ")");
+            }
         }
 
         // ---- v4.0.0: the repair keybind ---------------------------------
@@ -243,9 +293,13 @@ public class ArmorRepairHandler {
         // repair key now.
         boolean macroSent = RepairMacro.consumeAndSend(mc, player,
                 brain.getSettings().command);
-        if (macroSent && ArmorRepairConfig.debug) {
-            ArmorRepair.LOGGER.info("[macro] " + brain.getSettings().command
-                    + " sent by a macro key press (chat-Enter mirror)");
+        thisTickMacroPressed = macroSent;
+        if (macroSent) {
+            // v4.5.0: every manual repair key press is an event worth the file
+            DebugLog.log("macro", "repair key press -> " + brain.getSettings().command
+                    + " sent (chat-Enter mirror); flow=" + brain.stateName()
+                    + (brain.getSettings().mode == RepairBrain.MODE_MANUAL
+                        ? " (the watch records this press for the profile)" : ""));
         }
 
         if (RepairKeybind.consumePress()) {
@@ -281,6 +335,93 @@ public class ArmorRepairHandler {
             brain.applyNativeResult(nativeResult, snapshot, adapter);
         }
         brain.tick(snapshot, adapter);
+
+        // ---- v4.5.0: the debug-log telemetry ------------------------------
+        logScreenTransitions(mc);
+        logDamageTelemetry(mc, player, snapshot);
+        watchdogLeftOpenScreen(mc);
+        // persist the profile whenever it learned something
+        if (profile.isDirty()) {
+            profile.clearDirty();
+            ArmorRepairConfig.saveManualProfile(profile);
+        }
+    }
+
+    /** v4.5.0: every screen open/close transition lands in the debug log. */
+    private void logScreenTransitions(Minecraft mc) {
+        net.minecraft.client.gui.GuiScreen cur = mc.currentScreen;
+        if (cur != lastScreen) {
+            DebugLog.log("gui", "screen "
+                    + (lastScreen == null ? "(in game)" : lastScreen.getClass().getSimpleName())
+                    + " -> " + (cur == null ? "(in game)" : cur.getClass().getSimpleName())
+                    + "; flow=" + brain.stateName());
+            // a flow-owned screen that vanished on its own (the player closed
+            // it, a world change swallowed it) releases the ownership marker
+            if (screenOpenByFlow && !(cur instanceof net.minecraft.client.gui.inventory.GuiInventory)) {
+                screenOpenByFlow = false;
+            }
+            lastScreen = cur;
+        }
+    }
+
+    /**
+     * v4.5.0: the damage-taken markers - the exact correlation the debug
+     * file exists to prove ("taking damage and inventory is opened and just
+     * few ticks before the repair swap happened > inventory close failure").
+     * One line per fresh hurt, plus a PVP-EDGE line when it happened with
+     * the inventory open near the flow's swap phases.
+     */
+    private void logDamageTelemetry(Minecraft mc, EntityPlayerSP player,
+                                    RepairBrain.Snapshot snapshot) {
+        if (player.hurtTime > 0 && lastHurtTime <= 0) {
+            boolean invOpen = mc.currentScreen instanceof net.minecraft.client.gui.inventory.GuiInventory;
+            DebugLog.log("combat", "DAMAGE taken (hurtTime " + player.hurtTime
+                    + "); invScreenOpen=" + invOpen + "; flow=" + brain.stateName()
+                    + "; held=" + player.inventory.currentItem);
+            if (invOpen) {
+                DebugLog.log("combat", "PVP-EDGE: damage with the inventory open - "
+                        + (brain.isBusy()
+                            ? "a flow is running (" + brain.stateName() + "): a dropped "
+                                + "wear-back click here is exactly the close-failure chain"
+                            : "no flow running, but window clicks may be rejected until "
+                                + "the screen is closed"));
+            }
+        }
+        lastHurtTime = player.hurtTime;
+    }
+
+    /**
+     * v4.5.0: the inventory-left-open watchdog. When the FLOW owns the open
+     * inventory screen but no flow has been running for over a second, the
+     * screen is closed the vanilla way (C0D + screen down) and the event is
+     * logged - the "inventory left open for longer" report can no longer
+     * survive unnoticed.
+     */
+    private void watchdogLeftOpenScreen(Minecraft mc) {
+        if (!screenOpenByFlow) return;
+        boolean invOpen = mc.currentScreen instanceof net.minecraft.client.gui.inventory.GuiInventory;
+        if (!invOpen) {
+            screenOpenByFlow = false; // gone on its own (already handled above)
+            return;
+        }
+        if (!brain.isBusy()
+                && mc.thePlayer != null
+                && clientTicks - screenOpenByFlowAtTick > 20) {
+            log("warn", "the flow left the inventory screen open - closing it "
+                    + "(this was INVENTORY_LEFT_OPEN, now self-healed)");
+            closeFlowScreen(mc);
+        }
+    }
+
+    /** The vanilla E/Esc close path for the flow-owned inventory screen. */
+    private void closeFlowScreen(Minecraft mc) {
+        EntityPlayerSP p = mc.thePlayer;
+        if (p != null && mc.currentScreen instanceof net.minecraft.client.gui.inventory.GuiInventory) {
+            DebugLog.log("gui", "closing the flow-owned inventory screen (C0D "
+                    + "CloseWindow(0), exactly like the player pressing E)");
+            p.closeScreen();
+        }
+        screenOpenByFlow = false;
     }
 
     /**
@@ -296,6 +437,9 @@ public class ArmorRepairHandler {
         if (text == null) return;
         text = text.trim();
         if (text.isEmpty()) return;
+        // v4.5.0: EVERY server line lands in the debug file (the context for
+        // every decision); the console mirror stays behind debugChat
+        DebugLog.log("chat", "<- \"" + text + "\"");
         if (ArmorRepairConfig.debugChat) {
             ArmorRepair.LOGGER.info("[chat] type=" + event.type + " \"" + text + "\"");
         }
@@ -324,11 +468,23 @@ public class ArmorRepairHandler {
     @SubscribeEvent
     public void onGuiOpen(GuiOpenEvent event) {
         if (event == null || event.gui == null) return;
+        DebugLog.log("gui", "GuiOpenEvent: " + event.gui.getClass().getSimpleName()
+                + " (flow=" + brain.stateName() + ")");
         // v4.4.6: the flow input lock first (packet-mode click phases) - the
         // flow's screens become the fully-locked twin (all keys dead, all
         // clicks dead, ONLY Esc bails) and chat opens are canceled.
         if (FlowLockHost.onGuiOpen(event)) return;
-        if (!ArmorRepairConfig.guardInput || !InputGuard.isActive()) return;
+        if (!ArmorRepairConfig.guardInput || !InputGuard.isActive()) {
+            // v4.5.0 exe-mode screen ownership: the helper exe pressed E for
+            // the flow - the inventory screen it opens is FLOW-OWNED, so the
+            // terminal paths and the watchdog may close it
+            if (event.gui instanceof net.minecraft.client.gui.inventory.GuiInventory
+                    && brain.isBusy()) {
+                screenOpenByFlow = true;
+                screenOpenByFlowAtTick = clientTicks;
+            }
+            return;
+        }
         Minecraft mc = Minecraft.getMinecraft();
         if (mc == null || mc.thePlayer == null) return;
         // v4.2.0: the flow opens only the inventory (the macro key press
@@ -418,7 +574,7 @@ public class ArmorRepairHandler {
         return new RepairBrain.Snapshot(playerActive, canClick, invScreenOpen,
                 player.inventory.currentItem, hotbar, main, armor, replies,
                 screenClear, nativeAvailable, keyUsable, healPotionSlot,
-                bottleSlot, ticksSinceCombat);
+                bottleSlot, ticksSinceCombat, thisTickMacroPressed);
     }
 
     /** First hotbar slot holding an EMPTY glass bottle (-1 = none). Only the
@@ -493,6 +649,9 @@ public class ArmorRepairHandler {
     }
 
     static void log(String level, String message) {
+        // v4.5.0: the FULL narrative always lands in the debug log file -
+        // this is the funnel every brain/flow line flows through
+        DebugLog.log(level, "flow", message);
         if ("warn".equals(level)) {
             ArmorRepair.LOGGER.warn(message);
         } else if ("error".equals(level)) {
@@ -595,6 +754,9 @@ public class ArmorRepairHandler {
             // the entire held stack - the same packet and the same drop the
             // real Q press (Q vs Ctrl+Q) produces.
             player.dropOneItem(dropAll);
+            DebugLog.log("drop", "C07PacketPlayerDigging("
+                    + (dropAll ? "DROP_ALL_ITEMS" : "DROP_ITEM") + ") - "
+                    + (dropAll ? "the whole held stack" : "one item") + " dropped");
             if (ArmorRepairConfig.debug) {
                 ArmorRepair.LOGGER.info("[drop] C07PacketPlayerDigging("
                         + (dropAll ? "DROP_ALL_ITEMS" : "DROP_ITEM") + ") - "
@@ -617,6 +779,10 @@ public class ArmorRepairHandler {
             // local prediction and the transaction id.
             ItemStack prediction = mc.playerController.windowClick(
                     0, containerSlot, hotbarIndex, 2, player);
+            // v4.5.0: every click lands in the debug file, always
+            DebugLog.log("click", "C0EPacketClickWindow(window=0, slot=" + containerSlot
+                    + ", button=" + hotbarIndex + ", mode=2 SWAP) -> prediction: "
+                    + (prediction == null ? "null (normal for mode 2)" : prediction.toString()));
             if (ArmorRepairConfig.debug) {
                 ArmorRepair.LOGGER.info("[click] C0EPacketClickWindow(window=0, slot="
                         + containerSlot + ", button=" + hotbarIndex + ", mode=2 SWAP) -> "
@@ -631,6 +797,8 @@ public class ArmorRepairHandler {
             // path: select the slot locally and tell the server with C09.
             player.inventory.currentItem = hotbarIndex;
             player.sendQueue.addToSendQueue(new C09PacketHeldItemChange(hotbarIndex));
+            DebugLog.log("held", "C09PacketHeldItemChange(" + hotbarIndex
+                    + ") - now holding hotbar slot " + hotbarIndex);
             if (ArmorRepairConfig.debug) {
                 ArmorRepair.LOGGER.info("[held] C09PacketHeldItemChange(" + hotbarIndex
                         + ") - now holding hotbar slot " + hotbarIndex);
@@ -639,6 +807,7 @@ public class ArmorRepairHandler {
 
         @Override
         public void sendChat(String message) {
+            DebugLog.log("send", "C01PacketChatMessage \"" + message + "\"");
             if (ArmorRepairConfig.debug) {
                 ArmorRepair.LOGGER.info("[chat->] C01PacketChatMessage \"" + message + "\"");
             }
@@ -655,6 +824,11 @@ public class ArmorRepairHandler {
                         C16PacketClientStatus.EnumState.OPEN_INVENTORY_ACHIEVEMENT));
                 mc.displayGuiScreen(new GuiInventory(player));
             }
+            // v4.5.0: the flow owns this screen until it closes it again
+            screenOpenByFlow = true;
+            screenOpenByFlowAtTick = clientTicks;
+            DebugLog.log("gui", "C16 OPEN_INVENTORY_ACHIEVEMENT + GuiInventory - the "
+                    + "inventory screen is open like pressing E (FLOW-OWNED)");
             if (ArmorRepairConfig.debug) {
                 ArmorRepair.LOGGER.info("[gui] C16 OPEN_INVENTORY_ACHIEVEMENT + GuiInventory "
                         + "- the inventory screen is open like pressing E");
@@ -669,11 +843,33 @@ public class ArmorRepairHandler {
             // player's OWN inventory screen, nothing else.
             if (mc.currentScreen instanceof GuiInventory) {
                 player.closeScreen();
+                DebugLog.log("gui", "C0D CloseWindow(0) - the inventory screen is "
+                        + "closed like pressing E");
                 if (ArmorRepairConfig.debug) {
                     ArmorRepair.LOGGER.info("[gui] C0D CloseWindow(0) - the inventory screen "
                             + "is closed like pressing E");
                 }
             }
+            screenOpenByFlow = false;
+        }
+
+        /**
+         * v4.5.0: the terminal-path guarantee - a screen the FLOW opened is
+         * closed here no matter which ending the flow took. Only the
+         * flow-owned screen is touched; a screen the player opened
+         * themselves is never closed.
+         */
+        @Override
+        public void ensureInventoryClosed(String reason) {
+            if (!screenOpenByFlow) return; // nothing the flow opened
+            if (mc.currentScreen instanceof GuiInventory) {
+                DebugLog.log("gui", "INVENTORY_LEFT_OPEN at flow end (" + reason
+                        + ") - closing it now");
+                log("warn", "the flow ended but its inventory screen was still open ("
+                        + reason + ") - closed automatically");
+                player.closeScreen();
+            }
+            screenOpenByFlow = false;
         }
 
         @Override

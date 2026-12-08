@@ -181,6 +181,63 @@ Default **Y**, rebindable under Options > Controls > Armor Repair.
 All three wear the piece back the same verified way; the differences are
 only who triggers the flow and who sends the command.
 
+## Manual-mode profiling (the learned repair press)
+
+In MANUAL mode the flow watches how YOU repair: the delay between the
+piece being staged and your repair-key press (or your typed command) is
+recorded as one exact sample per repair. With `manualProfile` (default
+**on**, `/armorrepair profile on|off`), the NEXT manual repair replays
+that learned press: the same command goes out automatically after the
+learned delay - the median of the last 8 samples, clamped to 0.5-8 s, with
+a second send after the gap when the first hits the ghost-item race.
+Manual mode becomes slight-auto tuned to your own rhythm, and it keeps
+adjusting with every repair (a slower fight today shifts tomorrow's
+replay).
+
+- **learning never stops**: with the option OFF nothing is replayed, but
+every manual repair is still recorded - switching on later starts from
+data it already has.
+- the profile lives in `config/armorrepair-profile.cfg` (samples, sources,
+replay success rate) and survives restarts and `/armorrepair reload`.
+- `/armorrepair profile` shows the learned delay and your last samples;
+`/armorrepair profile reset` forgets everything.
+- semi and full are untouched - they already send the command by design.
+
+## The client-side debug log
+
+The mod keeps its own log exactly the way Minecraft keeps `latest.log`:
+`logs/armorrepair-latest.log` for the running session and a gzipped
+`logs/armorrepair-YYYY-MM-DD-N.log.gz` archive per game start (one archive
+per launch - the history stays on disk). It records EVERYTHING, big to
+tiny, ALWAYS - the `/armorrepair debug` switch only controls the console:
+
+- every flow event: trigger source, the piece selection with the "why"
+(all four pieces' durability at pick time), the staging slot decision,
+every window click with its packet parameters, every verification and
+poll result, every send, watch transitions, restore attempts and
+re-clicks, the outcome and its duration;
+- the PvP edge cases: a damage tick with the inventory open near a swap
+(`PVP-EDGE`), a flow that ended with its inventory screen still open
+(`INVENTORY_LEFT_OPEN`), every input-lock engage/release and 15 s
+safety-valve firing, every screen open/close transition;
+- every server chat line, every QoL intervention, every AimHelper and
+config change, every command invocation.
+
+`/armorrepair log` prints the path. When something feels wrong mid-fight,
+the file has the whole story.
+
+## The recovery sweep
+
+A wear-back that did not land (the server dropped the clicks mid-fight, a
+death reset the flow) used to strand the piece in the hotbar - press Y
+again and the NEXT piece went out too ("multiple armor pieces are
+unequipped during intense PvP"). Now the flow enqueues the stranded piece
+and, the moment the brain is idle and the container is clickable, the
+same verified swap re-equips it - bounded re-clicks, one piece at a time,
+never while another flow runs, one "recovering: ..." warning per piece.
+A piece the flow deliberately left in your hand (the hold-only endings)
+never triggers the sweep.
+
 ## The automatic repair (full mode)
 
 Fights are when you cannot watch durability bars, so the flow can start
@@ -320,6 +377,8 @@ command goes out through the identical chat-Enter packet directly.
 | `repair` | trigger ONE flow now - the same thing the keybind does |
 | `mode` | show or switch the repair mode: `manual` / `semi` / `full` (persisted) |
 | `qol` | show or toggle the input QoL guards: `chat`, `chests`, `cinematic` (persisted) |
+| `profile [on\|off\|reset]` | the manual-mode profiling: show the learned delay/samples/replay rate, toggle the replay, or forget everything (persisted) |
+| `log` | print the path of the client-side debug log (`logs/armorrepair-latest.log` + the dated `.gz` history) |
 | `debug [on\|off]` | toggle the verbose console narrative (default off, persisted) |
 | `safety [on\|off]` | toggle the double-press requirement (default on, persisted) |
 | `on` / `off` | enable/disable the keybind and `/armorrepair repair` |

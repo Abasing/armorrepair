@@ -117,6 +117,18 @@ public final class ArmorRepairConfig {
      *  out of the flow's screen. */
     public static boolean lockInputDuringFlow = true;
 
+    /** v4.5.0 MANUAL-MODE PROFILING: when true, a MANUAL-mode flow replays
+     *  the learned repair press - the repair command goes out automatically
+     *  after the delay learned from the player's own presses (the median of
+     *  the last samples, clamped; a second send after the gap catches the
+     *  ghost-item race). When false nothing is replayed - but the profile
+     *  STILL records every manual repair, so turning it on later starts
+     *  from data it already has ("even when off the profiling should still
+     *  improve it"). Only ever affects MANUAL mode; semi and full send
+     *  their command by design. Persisted; runtime command:
+     *  /armorrepair profile on|off|reset. */
+    public static boolean manualProfile = true;
+
     // ---- v4.4.0: the AimHelper (the aim-assist feature) --------------------
     /** Whether the aim assist starts enabled (toggle in game with G,
      *  /aimhelper on|off). */
@@ -140,6 +152,8 @@ public final class ArmorRepairConfig {
      *  <configDir>/armorrepair/ instead of a temp dir). */
     private static File configDir;
     private static Configuration cached;
+    /** v4.5.0: the separate profile file (config/armorrepair-profile.cfg). */
+    private static File profileFile;
 
     private ArmorRepairConfig() {
     }
@@ -147,6 +161,7 @@ public final class ArmorRepairConfig {
     public static void init(File dir) {
         configDir = dir;
         configFile = new File(dir, "armorrepair.cfg");
+        profileFile = new File(dir, "armorrepair-profile.cfg");
         load();
     }
 
@@ -283,6 +298,19 @@ public final class ArmorRepairConfig {
                         + "random slot or corrupt the re-equip verification cannot happen\n"
                         + "anymore. The send/watch phases (no screen) never lock, the input\n"
                         + "self-releases after 15 s no matter what, and Esc always bails.");
+        manualProfile = c.getBoolean("manualProfile", "general", manualProfile,
+                "v4.5.0 MANUAL-MODE PROFILING (only affects the 'manual' repair\n"
+                        + "mode): the mod watches how YOU repair - the delay between the\n"
+                        + "piece being staged and your repair key press - and, with this\n"
+                        + "on, the NEXT manual repair replays that learned press\n"
+                        + "automatically (the same command after the same delay, plus a\n"
+                        + "second send when the first hits the ghost-item race). Manual\n"
+                        + "mode becomes slight-auto, tuned to YOUR rhythm. Even with this\n"
+                        + "off the profile KEEPS LEARNING - every manual repair is\n"
+                        + "recorded - so switching on later starts from data it already\n"
+                        + "has. The samples live in config/armorrepair-profile.cfg and\n"
+                        + "survive restarts; /armorrepair profile reset clears them.\n"
+                        + "Runtime: /armorrepair profile on|off.");
         aimAssistEnabled = c.getBoolean("enabled", "aimhelper", aimAssistEnabled,
                 "v4.4.0: whether the AimHelper (the aim-assist feature) starts enabled.\n"
                         + "Toggle in game with G or /aimhelper on|off.");
@@ -417,6 +445,82 @@ public final class ArmorRepairConfig {
         }
     }
 
+    /**
+     * v4.5.0 runtime switch for /armorrepair profile on|off: persisted to
+     * the config file. The brain picks it up on the next reload (the
+     * command handler triggers one).
+     */
+    public static void setManualProfile(boolean on) {
+        manualProfile = on;
+        if (cached != null) {
+            cached.get("general", "manualProfile", true,
+                    "manual-mode profiling").set(on);
+            cached.save();
+        }
+    }
+
+    /**
+     * v4.5.0: load the manual-mode profile from
+     * config/armorrepair-profile.cfg (missing file = empty profile; a
+     * hand-edited file can never crash the game - every read is guarded).
+     */
+    public static ManualProfile loadManualProfile() {
+        if (profileFile == null) return new ManualProfile();
+        try {
+            Configuration c = new Configuration(profileFile);
+            int[] delays = c.get("profile", "delays",
+                    new int[0], "learned hold->repair delays (ticks, oldest first)").getIntList();
+            String[] sources = c.get("profile", "sources",
+                    new String[0], "parallel source tags (macro|chat)").getStringList();
+            int ema = c.get("profile", "emaTicks", -1,
+                    "exponential average delay (ticks)").getInt();
+            int replays = c.get("profile", "replaysSent", 0,
+                    "how often the learned press was replayed").getInt();
+            int successes = c.get("profile", "replaySuccesses", 0,
+                    "how often the replay actually repaired").getInt();
+            int keys = c.get("profile", "playerSamples", 0,
+                    "samples from real macro-key presses").getInt();
+            int chats = c.get("profile", "chatSamples", 0,
+                    "samples from typed chat repairs").getInt();
+            return ManualProfile.load(delays, sources, ema, replays, successes,
+                    keys, chats);
+        } catch (Throwable t) {
+            ArmorRepair.LOGGER.warn("[profile] could not read "
+                    + profileFile.getName() + " - starting with an empty profile");
+            return new ManualProfile();
+        }
+    }
+
+    /**
+     * v4.5.0: persist the profile (called whenever a sample landed or a
+     * replay was counted - the file is tiny, the write is cheap).
+     */
+    public static void saveManualProfile(ManualProfile p) {
+        if (profileFile == null || p == null) return;
+        try {
+            Configuration c = new Configuration(profileFile);
+            c.get("profile", "delays", new int[0],
+                    "learned hold->repair delays (ticks, oldest first)")
+                    .set(p.saveDelays());
+            c.get("profile", "sources", new String[0],
+                    "parallel source tags (macro|chat)").set(p.saveSources());
+            c.get("profile", "emaTicks", -1,
+                    "exponential average delay (ticks)").set(p.emaDelayTicks());
+            c.get("profile", "replaysSent", 0,
+                    "how often the learned press was replayed").set(p.replaysSent);
+            c.get("profile", "replaySuccesses", 0,
+                    "how often the replay actually repaired").set(p.replaySuccesses);
+            c.get("profile", "playerSamples", 0,
+                    "samples from real macro-key presses").set(p.playerSamples);
+            c.get("profile", "chatSamples", 0,
+                    "samples from typed chat repairs").set(p.chatSamples);
+            if (c.hasChanged()) c.save();
+        } catch (Throwable t) {
+            ArmorRepair.LOGGER.warn("[profile] could not save "
+                    + profileFile.getName());
+        }
+    }
+
     private static int clamp(int v, int min, int max) {
         return Math.max(min, Math.min(max, v));
     }
@@ -431,7 +535,7 @@ public final class ArmorRepairConfig {
                 Math.max(1, Math.min(9, repairSlot)) - 1, true, repairWaitTicks,
                 wearBackOnTimeout, autoRepairBelow, autoRetryTicks, dropEmptyBottles,
                 dropWholeStack,
-                modeConst, RepairMacro.MACRO.getKeyCode());
+                modeConst, RepairMacro.MACRO.getKeyCode(), manualProfile);
     }
 
     public static String summary() {
@@ -439,6 +543,7 @@ public final class ArmorRepairConfig {
                 + "\" cooldown=" + cooldownTicks + "t timeout=" + repairTimeoutTicks
                 + "t guiAssist=" + guiAssist + " guardInput=" + guardInput
                 + " lockInput=" + lockInputDuringFlow
+                + " manualProfile=" + manualProfile
                 + " doublePress=" + requireDoublePress
                 + " repairSlot=" + repairSlot
                 + " repairWait=" + repairWaitTicks + "t wearBackOnTimeout=" + wearBackOnTimeout
