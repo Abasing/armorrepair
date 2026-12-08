@@ -3,6 +3,45 @@
 All notable changes to ArmorRepair are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) with a version per release.
 
+## [4.6.0]
+
+### Added
+
+- **the BowHelper** - the bow-boost helper (`/bowhelper`, activation key
+  default Left Ctrl, rebindable): draw the bow manually once and the exact
+  draw duration is recorded (nanotime on the vanilla use-item edges); while
+  the activation key stays physically held together with a held bow, the
+  recorded duration is repeated automatically at the player's own observed
+  release-to-next-draw rhythm - the helper exe presses and releases the
+  REAL right mouse button and the vanilla client sends its own packets.
+  The camera, the aim and the bow state are never touched; every burst is
+  armed by one manual draw (the key alone never fires - Left Ctrl is also
+  the sprint key); releasing the key, a GUI, an item switch, empty arrows,
+  a bow about to break, death or disconnect stops the automation the same
+  tick and releases the simulated button. `fresh` repeats the latest
+  recording; `best` repeats the stored one, persisted across restarts
+  (with no reliable client-side boost evaluation, Best currently stores
+  the latest recording - the evaluation is deliberately out of scope).
+
+### Changed
+
+- **the wear-back is a right-click now**: after the repair, the piece is
+  selected in the repair slot and the helper presses and releases the REAL
+  right mouse button - vanilla equips the armor onto the empty slot (the
+  exact C08 a player's own right-click sends). No inventory screen, no
+  hover, no cursor move in the restore phase, so the whole "inventory left
+  open mid-fight" class of failures is gone from it. The verified
+  inventory swap stays as the automatic fallback: a same-id spare already
+  in the armor slot (the equip would be a vanilla no-op), a chest/door/
+  entity under the crosshair (the click would be consumed), a refused
+  click or a helper older than 4.3.0 - each falls back cleanly.
+- **the helper protocol gained `MBTN <L|R|M> <1|0>`** (helper build 4.3.0,
+  rebuilt and shipped in the jar): mouse button press/release as a real
+  SendInput event. A DOWN requires the Minecraft window to be the
+  foreground window (ERR FOCUS - a click must never land in another app
+  the user alt-tabbed into); the UP always succeeds so a held button can
+  never stay stuck.
+
 ## [4.5.0]
 
 ### Added

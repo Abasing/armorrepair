@@ -74,6 +74,20 @@ import org.apache.logging.log4j.Logger;
  * same verified swap, one piece at a time, which is the fix for the
  * "sometimes multiple armor pieces are unequipped during intense PVP"
  * report).
+ * v4.6.0 adds: the RIGHT-CLICK WEAR-BACK (the restore phase no longer opens
+ * the inventory - the piece is selected in the staging slot and the helper
+ * presses and releases the REAL right mouse button; vanilla equips it onto
+ * the empty armor slot, the verified inventory swap stays as the fallback
+ * for an occupied slot, an unsafe crosshair or a refused click) and the
+ * BOW HELPER (/bowhelper - draw the bow once, the helper records the draw
+ * duration and repeats it while the activation key, default Left Ctrl,
+ * stays held: the helper exe presses and releases the real right mouse
+ * button for exactly the recorded time at the player's own rhythm; fresh
+ * repeats the latest recording, best the persisted stored one; the camera
+ * and the aim are never touched, a burst is always armed by one manual
+ * draw). Both build on the helper protocol's new MBTN mouse-button command
+ * (helper build 4.3.0, rebuilt and shipped in the jar).
+ *
  * v3.0.0 INPUT ARCHITECTURE (Abaser-style, at the server owner's request):
  * by default (inputMode=exe) the swaps and the cursor are performed by the
  * mod's small external helper exe (assets/armorrepair/native/

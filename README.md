@@ -36,22 +36,39 @@ step confirms as soon as the synced inventory shows it instead of waiting
 out fixed delays, the semi/full send gap ends the moment the first send
 repairs the piece, and a verified repair re-arms the key after half a
 second instead of the full cooldown - the whole set repairs one piece
-after another.
+after another. And since 4.6.0 the wear-back no longer opens the
+inventory at all: the piece is selected in the repair slot and the helper
+presses the REAL right mouse button - vanilla equips the armor onto the
+empty slot, the way you would do it by hand. The inventory swap stays as
+the automatic fallback (a spare already in the slot, a chest or entity
+under the crosshair, a refused click - the verified swap carries it).
 
-The jar also carries two extras, so one mod does everything:
+The jar also carries three extras, so one mod does everything:
 
 - **AimHelper** - the standalone aim-assist feature (toggle key **G**, GUI
   key **H**, `/aimhelper add|remove <player-name>` to never target a
   player). Pauses itself while any menu is open. Every setting and the
   ignore list are saved to the config.
+- **BowHelper** - the bow-boost helper (4.6.0): draw your bow manually
+  once and the helper records the exact draw duration; while the
+  activation key (default **Left Ctrl**, rebindable) stays held together
+  with the bow, it repeats that duration at your own release-to-next-draw
+  rhythm - the helper exe presses and releases the real right mouse
+  button for exactly the recorded time, the vanilla client sends its own
+  packets, and your aim and camera are never touched. **fresh** repeats
+  the latest recording, **best** repeats the stored one (persisted across
+  restarts). A burst is always armed by one manual draw - the key alone
+  never fires (Left Ctrl is also the sprint key). `/bowhelper`
+  status|on|off|mode|reset.
 - **input QoL** - the chat opens on a double-tap of **T**, chests and ender
   chests open on a double right-click, and the cinematic camera never turns
   on by accident. Each guard is switchable.
 
 The external helper exe performs every game-visible action at the OS level
-(real E key, real cursor moves, real digit keys); a headless end-to-end
-test (433 checks) runs the real flow engine against a two-layer simulator
-of the OS/LWJGL input layer and the vanilla mechanics on every push.
+(real E key, real cursor moves, real digit keys, real mouse buttons); a
+headless end-to-end test (567 checks) runs the real flow engine and the
+real bow-helper engine against a two-layer simulator of the OS/LWJGL input
+layer and the vanilla mechanics on every push.
 The [CHANGELOG](CHANGELOG.md) has the full history.
 
 - [How it works](#how-it-works)
@@ -60,6 +77,7 @@ The [CHANGELOG](CHANGELOG.md) has the full history.
 - [The repair macro key](#the-repair-macro-key)
 - [The empty-bottle drop](#the-empty-bottle-drop)
 - [The AimHelper](#the-aimhelper)
+- [The BowHelper](#the-bowhelper)
 - [The flow input lock](#the-flow-input-lock)
 - [Input QoL](#input-qol)
 - [Commands](#commands)
@@ -294,6 +312,46 @@ does nothing, the same way vanilla gates its own keybinds.
   restarts. The GUI's Apply button saves too.
 - `/aimhelper on|off` enables or disables it (same as the G key).
 
+## The BowHelper
+
+The bow-boost helper (4.6.0): on a punch bow, an arrow that hits you while
+you run forward knocks you forward - the boost. The helper automates the
+FIRING side of that, nothing else. Draw the bow manually once and the
+helper records the exact draw duration (`System.nanoTime` on the vanilla
+use-item state's edges; interrupted cycles - a GUI, a death, an item
+switch - are never recorded). Then, while the activation key (default
+**Left Ctrl**, rebindable, hold-to-activate - never a toggle) stays held
+together with a held bow, it repeats the recorded duration at your own
+observed release-to-next-draw rhythm: the helper exe presses and releases
+the REAL right mouse button for exactly the recorded time, and the vanilla
+client runs its own use-item lifecycle and sends its own packets - the
+same ones your physical click produces. Nothing else is touched: no yaw or
+pitch change, no camera control, no target tracking, no packet the vanilla
+client would not build itself. Every shot uses wherever you are looking at
+that instant.
+
+- **fresh** (default) repeats the most recent valid manual draw of the
+  session; every new manual recording replaces it, faster or slower.
+- **best** repeats the stored duration, persisted across world changes and
+  restarts in the config. With no reliable client-side way to score the
+  actual boost, Best currently stores the latest recording too - the boost
+  evaluation is deliberately left out rather than guessed.
+- A burst is always armed by one manual draw: the key alone never fires
+  (Left Ctrl is also the sprint key - sprinting to the bow must never
+  start shooting). Releasing the key, opening any GUI, switching away
+  from the bow, running out of arrows, the bow about to break, dying or
+  disconnecting stops the automation the same tick and releases the
+  simulated button - nothing stays stuck, and your own bow works normally
+  again immediately.
+- The vanilla right-click cooldown is honored: the next automated shot
+  never lands inside the 4-tick window. A helper exe older than 4.3.0
+  (no mouse-button command) stops the helper with a clear chat line
+  instead of guessing.
+- `/bowhelper status|on|off|mode fresh|best|reset` - the status shows the
+  latest recording, the stored best, the observed rhythm gap and the
+  session counters. Every event lands in the client-side debug log under
+  the `bow` tag.
+
 ## The flow input lock
 
 v4.4.6, config `lockInputDuringFlow` (default ON) - the fix for the live
@@ -389,6 +447,11 @@ command goes out through the identical chat-Enter packet directly.
 
 `/aimhelper` (the aim assist): `add` / `remove <player-name>` (ignore
 list), `list`, `on` / `off`, `status`.
+
+`/bowhelper` (the bow helper): `status` (default), `on` / `off`,
+`mode fresh|best`, `reset` (forget every recording). The activation key
+itself is the rebindable "Bow Helper" keybind (default Left Ctrl) under
+Options > Controls > Armor Repair.
 
 ## Config
 

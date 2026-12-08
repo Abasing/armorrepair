@@ -17,6 +17,10 @@ net.zaminmc.armorrepair
  ├─ ArmorRepairCommand     /armorrepair (status|repair|debug|safety|on|off|test|reload|restart)
  ├─ ArmorRepairConfig      config/armorrepair.cfg
  ├─ RepairBrain            PURE state machine (no Minecraft imports, unit-testable)
+ ├─ bow/                   the BowHelper (v4.6.0): BowHelper = PURE draw-record/replay
+ │                         engine (no Minecraft imports), BowHandler = the Forge adapter
+ │                         + the production BowPort (MBTN through the exe),
+ │                         BowHelperCommand = /bowhelper (status|on|off|mode|reset)
  └─ helper/
      ├─ NativeFlow         the exe-driven flow - PURE ENGINE, no Minecraft imports
      ├─ GamePort           the seam: every state read the flow needs
@@ -33,7 +37,8 @@ headless/                        (NOT in the jar - the end-to-end test rig)
  │                         retained-event merge + per-VK dedup
  ├─ SimGame                faithful vanilla-1.8.9-mechanics simulator (implements GamePort)
  ├─ SimLink                the fake exe (implements HelperLink) + fault injection
- ├─ HeadlessTest           16 scenarios / 212 checks driving the REAL NativeFlow
+ ├─ HeadlessTest           50+ scenarios / 567 checks driving the REAL NativeFlow
+ │                         and the REAL BowHelper engine
  └─ run.sh                 compile + run (also runs in CI on every push)
 native/
  ├─ ArmorRepairHelper.c    the helper exe source (protocol v4)
@@ -129,8 +134,17 @@ jar AND exactly the code the headless test verifies. Phases:
   key sends directly instead of stalling the flow.
 - **C - confirm**: poll the server reply queue (success regex / permission
   denial / failure markers) and the synced durability; timeout = rollback.
-- **D - restore**: the same verified swap, reversed; one re-press retry if
-  the digit goes missing.
+- **D - restore (v4.6.0 right-click wear-back)**: the piece is selected in
+  the staging slot (digit key) and the helper presses and releases the
+  REAL right mouse button (MBTN) - vanilla ItemArmor.onItemRightClick
+  equips onto the empty armor slot, no inventory screen at all. The fast
+  path only runs in-game, only onto an EMPTY armor slot and only over a
+  safe crosshair (an entity or an activatable block would consume the
+  click - `GamePort.crosshairSafeForUse` reads the ray); one retry with a
+  full re-check, and on any refusal or failed verification the verified
+  inventory swap (below) carries the restore from the same clean state.
+- **D (fallback) - inventory restore**: the same verified swap, reversed;
+  one re-press retry if the digit goes missing.
 - **E - finish**: select the splash healing potion (or the original slot).
 
 Every exit path funnels through `cleanupQuietly()`: guard down, cursor
@@ -223,6 +237,31 @@ with real keys; `GuiOpenEvent` swaps in the guarded twins - see above):
   MacroSend check replaced the read-back.)
 
 `guardInput=false` turns both screens into vanilla pass-throughs.
+
+## BowHelper - the bow-boost helper (v4.6.0)
+
+`net.zaminmc.armorrepair.bow` follows the same pure-engine/port split: the
+`BowHelper` engine has no Minecraft imports - every read comes through the
+`BowPort` seam, every action goes out through it. It watches the vanilla
+use-item state's edges to record MANUAL bow draw durations (nanotime; an
+interrupted cycle is never recorded), and after a manual release it is
+ARMED for a short window: while the activation keybind (default Left Ctrl,
+hold-to-activate) stays held together with a held bow, it repeats the
+recorded duration - `mouseRightDown` / `mouseRightUp` are the helper exe's
+MBTN (a real SendInput event), the vanilla use-item lifecycle runs
+untouched and sends its own packets. The engine never touches yaw, pitch,
+camera or packets; the key alone never fires (Left Ctrl is also the sprint
+key, so a burst is always armed by a manual draw); any condition drop (key,
+GUI, bow, arrows, death, world) releases the simulated button the same
+tick - an UP always succeeds at the exe level, so nothing stays stuck.
+`fresh` repeats the latest recording (session), `best` repeats the stored
+duration (persisted in the config; with no reliable client-side boost
+evaluation it currently stores the latest recording - the evaluation is
+deliberately out of scope). The vanilla right-click cooldown (4 ticks) is
+honored in the shot cadence. The headless scenarios drive the real engine
+against the simulator's bow model (a player click and the helper's MBTN
+land in the same `mouseButtonEvent`, so the sim cannot tell them apart -
+exactly like vanilla).
 
 ## The helper exe
 
