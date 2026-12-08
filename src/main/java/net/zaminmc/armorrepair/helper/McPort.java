@@ -15,6 +15,8 @@ import net.minecraft.item.Item;
 import net.minecraft.item.ItemPotion;
 import net.minecraft.potion.Potion;
 import net.minecraft.potion.PotionEffect;
+import net.minecraft.util.BlockPos;
+import net.minecraft.util.MovingObjectPosition;
 
 import net.zaminmc.armorrepair.RepairBrain;
 import net.zaminmc.armorrepair.RepairMacro;
@@ -367,6 +369,68 @@ public final class McPort implements GamePort {
                 return mc.currentScreen == null;
             }
         }, Boolean.FALSE));
+    }
+
+    /**
+     * v4.6.0: the crosshair read for the wear-back's right-click equip.
+     * The ray result decides: MISS (or no ray at all) is safe, an ENTITY
+     * is not (interactAt would trade/sit instead of equipping), a BLOCK is
+     * safe unless it is one of the activatable kinds whose
+     * onBlockActivated consumes the right-click (containers, doors,
+     * buttons, ...). Everything is read on the caller's thread - the ray
+     * state is one frame old at worst, and the flow re-verifies the equip
+     * after the click anyway.
+     */
+    @Override
+    public boolean crosshairSafeForUse() {
+        try {
+            Minecraft mc = Minecraft.getMinecraft();
+            if (mc.thePlayer == null || mc.theWorld == null) return false;
+            MovingObjectPosition mop = mc.objectMouseOver;
+            if (mop == null) return true;
+            if (mop.typeOfHit == MovingObjectPosition.MovingObjectType.ENTITY) {
+                return false;   // interactAt would consume the click
+            }
+            if (mop.typeOfHit != MovingObjectPosition.MovingObjectType.BLOCK) {
+                return true;    // MISS - nothing consumes the click
+            }
+            BlockPos pos = mop.getBlockPos();
+            if (pos == null) return true;
+            net.minecraft.block.Block block = mc.theWorld.getBlockState(pos).getBlock();
+            return !isActivatableBlock(block);
+        } catch (Throwable t) {
+            return false;   // unsure - the safe answer is the inventory fallback
+        }
+    }
+
+    /**
+     * The activatable-block denylist: every 1.8.9 block whose
+     * onBlockActivated consumes a right-click instead of letting the use
+     * fall through to the held item (the instanceof checks cover the
+     * variants - both buttons, both door halves, weighted plates, ...).
+     * A block missing from this list is not dangerous: the wear-back
+     * verifies the equip and falls back to the inventory swap; the worst
+     * case is one consumed click on an exotic block, which the debug log
+     * records.
+     */
+    private static boolean isActivatableBlock(net.minecraft.block.Block block) {
+        return block instanceof net.minecraft.block.BlockContainer          // chests, furnaces, dispensers, hoppers, droppers, brewing, enchanting, beacon, command
+                || block instanceof net.minecraft.block.BlockEnderChest
+                || block instanceof net.minecraft.block.BlockWorkbench
+                || block instanceof net.minecraft.block.BlockAnvil
+                || block instanceof net.minecraft.block.BlockBed
+                || block instanceof net.minecraft.block.BlockButton
+                || block instanceof net.minecraft.block.BlockLever
+                || block instanceof net.minecraft.block.BlockDoor
+                || block instanceof net.minecraft.block.BlockTrapDoor
+                || block instanceof net.minecraft.block.BlockFenceGate
+                || block instanceof net.minecraft.block.BlockBasePressurePlate
+                || block instanceof net.minecraft.block.BlockNote
+                || block instanceof net.minecraft.block.BlockJukebox
+                || block instanceof net.minecraft.block.BlockRedstoneRepeater
+                || block instanceof net.minecraft.block.BlockRedstoneComparator
+                || block instanceof net.minecraft.block.BlockFlowerPot
+                || block instanceof net.minecraft.block.BlockCake;
     }
 
     // ------------------------------------------------------------- helpers

@@ -184,6 +184,10 @@ final class SimGame implements GamePort {
      *  production read is GamePort.crosshairSafeForUse). */
     boolean crosshairHitsEntity = false;
     boolean crosshairHitsChest = false;
+    /** v4.6.0 fault: the server drops the wear-back's use packet - the
+     *  right-click never equips (the flow must retry once, then fall back
+     *  to the verified inventory swap). */
+    boolean blockRightClickEquip = false;
 
     // keybinds (LWJGL keycodes - defaults: E=18 inventory, T=20 chat, TAB=15 macro, 1..9 = 2..10)
     final int[] hotbarKeys = {2, 3, 4, 5, 6, 7, 8, 9, 10};
@@ -620,6 +624,11 @@ final class SimGame implements GamePort {
         for (int a = 0; a < ARMOR_IDS.length; a++) {
             if (held.id == ARMOR_IDS[a]) {
                 if (slots[5 + a] == null) {
+                    if (blockRightClickEquip) {
+                        events.add("USE_ITEM equip DROPPED (fault: the server "
+                                + "ignored the use)");
+                        return;
+                    }
                     slots[5 + a] = held;
                     slots[36 + currentItem] = null;   // the hand empties
                     events.add("USE_ITEM equip armor " + held.id + " (right-click)");
@@ -909,10 +918,9 @@ final class SimGame implements GamePort {
      * v4.6.0: the crosshair safety read the wear-back's right-click equip
      * checks before sending the use action. The sim models the two unsafe
      * cases through fault knobs (an entity in reach / an activatable block
-     * like a chest in reach); the default crosshair is safe. (Implements
-     * GamePort.crosshairSafeForUse - the interface lands with the
-     * wear-back itself.)
+     * like a chest in reach); the default crosshair is safe.
      */
+    @Override
     public boolean crosshairSafeForUse() {
         return !crosshairHitsEntity && !crosshairHitsChest;
     }
@@ -943,6 +951,7 @@ final class SimGame implements GamePort {
         useStartNanos = 0;
         crosshairHitsEntity = false;
         crosshairHitsChest = false;
+        blockRightClickEquip = false;
         for (int b = 0; b < mouseButtons.length; b++) mouseButtons[b] = false;
         serverMode = ServerMode.REPAIR_HELD;
         serverDelayMs = 40;

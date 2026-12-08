@@ -88,6 +88,10 @@ public final class HeadlessTest {
         scenarioPacketReject();
         scenarioExeRepairAndWearBack();
         scenarioExeTimeoutWearBack();
+        scenarioExeWearBackFallbackOccupiedSpare();
+        scenarioExeWearBackFallbackChestCrosshair();
+        scenarioExeWearBackFallbackOldHelper();
+        scenarioExeWearBackFallbackClickDropped();
         scenarioExePlayerReequips();
         scenarioPacketRepairAndWearBack();
         scenarioPacketTimeout();
@@ -780,26 +784,26 @@ public final class HeadlessTest {
     }
 
     /**
-     * The rollback's restore direction (v4.2.2: the restore only ever runs
-     * on the rollback path): the helper dies right after the unequip, the
-     * rollback restarts it and opens the inventory for the restore - and
-     * the armor slot is filled again before the restore digit. The flow
-     * must not press, must not displace the foreign item, and must end
-     * with an explicit manual-action note (the armor stays in the staging
-     * slot - the safe place it already is).
+     * The rollback's restore direction: the helper dies right after the
+     * unequip, the rollback restarts it - and the armor slot is filled
+     * with a FOREIGN item before the restore. The v4.6.0 right-click
+     * wear-back declines WITHOUT clicking (an occupied slot makes the
+     * equip a vanilla no-op), and the inventory-swap fallback's pre-press
+     * check refuses to displace the foreign occupant - the flow ends with
+     * an explicit manual-action note and the armor stays in the staging
+     * slot, the safe place it already is.
      */
     private static void scenarioRestoreSlotOccupied() throws Exception {
         SimGame game = new SimGame();
         game.standardBody();
+        // the helper dies right after the unequip digit (rollback territory);
+        // the foreign item lands exactly when the rollback restarts the
+        // helper - BEFORE the wear-back's pre-check reads the armor slot
         SimLink link = new SimLink(game);
-        // the helper dies right after the unequip digit (rollback territory)
         link.failAfterCommands = 5;
-        // ... and the armor slot is filled again right before the ROLLBACK's
-        // inventory opens (and stays filled for any further attempt)
-        final int[] opens = {0};
-        game.onInventoryOpen = new Runnable() {
-            public void run() {
-                if (++opens[0] >= 2) game.slots[5] = new SimGame.Stack(777, 1, 0, 0);
+        link.onEnsureAlive = () -> {
+            if (game.slots[5] == null) {
+                game.slots[5] = new SimGame.Stack(777, 1, 0, 0);
             }
         };
         Capture cap = new Capture();
@@ -811,6 +815,8 @@ public final class HeadlessTest {
         check("restore occupied: flow failed", r != null && !r.success);
         check("restore occupied: MANUAL ACTION NEEDED note",
                 r != null && r.note != null && r.note.startsWith("MANUAL ACTION NEEDED"));
+        check("restore occupied: NO right-click was sent (the pre-check declined)",
+                !hasEvent(game, "MOUSEBTN 1 down"));
         check("restore occupied: exactly ONE digit pressed (the unequip only)",
                 game.digitPressesInInventory.size() == 1);
         check("restore occupied: the foreign item was NOT displaced",
@@ -1116,8 +1122,9 @@ public final class HeadlessTest {
      * staging slot is occupied (junk in hotbar slot 3), so the brain stages
      * into the last FREE slot (9) instead - and the junk stack NEVER moves.
      * The helmet is swapped into the free slot, held - the player's macro
-     * repair lands - and it goes back on. The whole cycle is exactly two
-     * inventory opens (unequip + wear-back) - the relocation cycles of
+     * repair lands - and it goes back on. The whole cycle is exactly ONE
+     * inventory open (the unequip; the v4.6.0 wear-back is a right-click
+     * equip with no inventory screen at all) - the relocation cycles of
      * v4.3.0/v4.3.1 are gone, so an occupied repair slot costs no extra
      * time. The repair is injected at the server level exactly when the
      * piece becomes the held item (the faithful model of the macro key).
@@ -1165,6 +1172,11 @@ public final class HeadlessTest {
                 digitPressesAllOver(game, new int[]{5, 44}));
         check("wear-back: no relocation jump (no getFirstEmptyStack displacement)",
                 !hasEvent(game, "displaced hotbar item relocated"));
+        check("wear-back: the wear-back was a RIGHT-CLICK equip (one inventory"
+                        + " open, no cursor move in the restore)",
+                countEvents(game, "USE_ITEM equip armor") == 1
+                        && countEvents(game, "C16 OPEN_INVENTORY") == 1
+                        && !hasEvent(game, "USE_ITEM refused"));
         check("wear-back: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
         check("wear-back: the player's cursor was restored",
                 game.cursorX == 600 && game.cursorY == 400);
@@ -1206,10 +1218,160 @@ public final class HeadlessTest {
         check("timeout wear-back: the sword is the held item again", game.currentItem == 0);
         check("timeout wear-back: no command was sent",
                 game.serverReceived.isEmpty() && !hasEvent(game, "C01 ChatMessage"));
-        check("timeout wear-back: two armor-slot digit presses (unequip + restore)",
-                game.digitPressesInInventory.size() == 2);
+        check("timeout wear-back: ONE armor-slot digit press (unequip only - the"
+                        + " v4.6.0 wear-back is a right-click, no inventory open)",
+                game.digitPressesInInventory.size() == 1);
+        check("timeout wear-back: the wear-back was a right-click equip (no second"
+                        + " inventory open)",
+                countEvents(game, "USE_ITEM equip armor") == 1
+                        && countEvents(game, "C16 OPEN_INVENTORY") == 1);
         check("timeout wear-back: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
         checkUntouched(game, "timeout wear-back");
+        game.shutdown();
+    }
+
+    /**
+     * v4.6.0 FALLBACK 1 - the fast right-click wear-back sees a SAME-ID
+     * spare already in the armor slot (the player put one on during the
+     * watch). The right-click equip would be a vanilla NO-OP against it
+     * (the same-id materials compare equal), so the flow goes straight to
+     * the verified inventory swap WITHOUT clicking - the pure same-type
+     * swap puts the staged piece on the body and the spare in the staging
+     * slot, exactly like vanilla mode-2 does.
+     */
+    private static void scenarioExeWearBackFallbackOccupiedSpare() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        // a same-id spare lands in the helmet slot mid-watch (the player
+        // swapped one on themselves - deterministic, mid-watch timing)
+        game.schedule(500, () -> {
+            if (game.slots[5] == null) {
+                game.slots[5] = new SimGame.Stack(SimGame.HELMET, 1, 120, 300);
+            }
+        });
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true, 0, 600);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("spare wear-back: success", r != null && r.success);
+        check("spare wear-back: the staged piece is on the body (the pure swap)",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET
+                        && game.slots[5].damage == 200);
+        check("spare wear-back: the spare sits in the staging slot",
+                game.slots[44] != null && game.slots[44].id == SimGame.HELMET
+                        && game.slots[44].damage == 120);
+        check("spare wear-back: NO right-click was ever sent (the pre-check"
+                        + " refused before any click)",
+                !hasEvent(game, "MOUSEBTN 1 down"));
+        check("spare wear-back: the inventory swap ran (two opens: unequip +"
+                        + " restore)",
+                countEvents(game, "C16 OPEN_INVENTORY") == 2);
+        check("spare wear-back: both digit presses were over the armor slot",
+                game.digitPressesInInventory.size() == 2
+                        && game.digitPressesInInventory.get(0)[1] == 5
+                        && game.digitPressesInInventory.get(1)[1] == 5);
+        check("spare wear-back: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
+        game.shutdown();
+    }
+
+    /**
+     * v4.6.0 FALLBACK 2 - the crosshair is on an activatable block (a
+     * chest) at wear-back time. A right-click there would OPEN the chest
+     * instead of equipping the armor, so the pre-check defers to the
+     * verified inventory swap. Nothing was clicked, nothing consumed.
+     */
+    private static void scenarioExeWearBackFallbackChestCrosshair() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.crosshairHitsChest = true;   // the player is looking at a chest
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true, 0, 600);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("chest wear-back: success", r != null && r.success);
+        check("chest wear-back: the helmet is back in its armor slot",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET);
+        check("chest wear-back: the staging slot is empty", game.slots[44] == null);
+        check("chest wear-back: NO click landed (the chest was never opened)",
+                !hasEvent(game, "MOUSEBTN 1 down"));
+        check("chest wear-back: the inventory swap ran (two opens)",
+                countEvents(game, "C16 OPEN_INVENTORY") == 2);
+        check("chest wear-back: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
+        checkUntouched(game, "chest wear-back");
+        game.shutdown();
+    }
+
+    /**
+     * v4.6.0 FALLBACK 3 - the helper exe predates protocol 4.3.0 (it
+     * answers ERR UNKNOWN to MBTN). The right-click fast path reports the
+     * refusal and the verified inventory swap carries the wear-back - a
+     * helper update must never strand the piece in the hotbar.
+     */
+    private static void scenarioExeWearBackFallbackOldHelper() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        SimLink link = new SimLink(game);
+        link.mouseButtonSupported = false;   // a pre-4.3.0 helper
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true, 0, 600);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("old helper wear-back: success", r != null && r.success);
+        check("old helper wear-back: the helmet is back in its armor slot",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET);
+        check("old helper wear-back: the staging slot is empty", game.slots[44] == null);
+        check("old helper wear-back: the MBTN attempt happened and was refused",
+                countEvents(game, "C16 OPEN_INVENTORY") == 2
+                        && link.sent.stream().anyMatch(s -> s.contains("ERR UNKNOWN")));
+        check("old helper wear-back: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
+        checkUntouched(game, "old helper wear-back");
+        game.shutdown();
+    }
+
+    /**
+     * v4.6.0 FALLBACK 4 - the use packet is dropped (the server ignores
+     * the click, or the camera moved onto something interactive in the
+     * tiny window between the crosshair read and the click). The flow
+     * retries ONCE (re-checking every precondition), then falls back to
+     * the verified inventory swap from the clean pre-click state.
+     */
+    private static void scenarioExeWearBackFallbackClickDropped() throws Exception {
+        SimGame game = new SimGame();
+        game.standardBody();
+        game.blockRightClickEquip = true;   // the server drops the use
+        SimLink link = new SimLink(game);
+        Capture cap = new Capture();
+        RepairBrain brain = brainFull(160, "(?i)(has been repaired)", 8, true, 60, true, 0, 600);
+        NativeFlow flow = new NativeFlow(brain, game, link, 0, 8, 0,
+                game.armorView(0), cap, true);
+        flow.run();
+        RepairBrain.NativeResult r = cap.result;
+
+        check("dropped wear-back: success (the fallback carried it)", r != null && r.success);
+        check("dropped wear-back: the helmet is back in its armor slot",
+                game.slots[5] != null && game.slots[5].id == SimGame.HELMET);
+        check("dropped wear-back: the staging slot is empty", game.slots[44] == null);
+        check("dropped wear-back: exactly TWO click attempts (the retry ran)",
+                countEvents(game, "MOUSEBTN 1 down") == 2);
+        check("dropped wear-back: both attempts were dropped by the fault",
+                countEvents(game, "USE_ITEM equip DROPPED") == 2);
+        check("dropped wear-back: the inventory swap ran after the clicks (two opens)",
+                countEvents(game, "C16 OPEN_INVENTORY") == 2);
+        check("dropped wear-back: the piece never got stuck between the two paths",
+                game.currentItem == 0);
+        check("dropped wear-back: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
+        checkUntouched(game, "dropped wear-back");
         game.shutdown();
     }
 

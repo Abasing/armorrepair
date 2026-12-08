@@ -68,6 +68,9 @@ final class SimLink implements HelperLink {
 
     @Override
     public String ensureAlive() {
+        if (onEnsureAlive != null) {
+            onEnsureAlive.run();
+        }
         if (failed) {
             failed = false;      // a restart revives the simulated helper...
             retired = true;      // ...and it stays healthy (one death per test)
@@ -186,6 +189,10 @@ final class SimLink implements HelperLink {
     /** Fault knob: true models the user alt-tabbed away - every DOWN is
      *  refused like ERR FOCUS (the UP always succeeds, never stuck). */
     boolean mouseFocusRefused = false;
+    /** Test hook: runs at every ensureAlive() - the deterministic moment a
+     *  restarted helper is back (the rollback's restart). Scenarios use it
+     *  to inject state exactly between the failure and the recovery. */
+    Runnable onEnsureAlive = null;
 
     @Override
     public void mouseButton(int button, boolean down) throws Failure {

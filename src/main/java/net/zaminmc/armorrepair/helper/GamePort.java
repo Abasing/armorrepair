@@ -134,4 +134,15 @@ public interface GamePort {
      * key press through the exe). Returns true when no screen is left open.
      */
     boolean emergencyCloseScreen();
+
+    /**
+     * v4.6.0: true when the player's CURRENT crosshair is safe for a
+     * right-click use action (the wear-back's equip click): no entity in
+     * reach (an interactAt would consume the click) and no activatable
+     * block in reach (containers, doors, buttons, ... - onBlockActivated
+     * consumes the click before the use falls through to the held item).
+     * This is a READ only - the click itself is a real use action through
+     * the exe; a false answer sends the flow to the inventory swap.
+     */
+    boolean crosshairSafeForUse();
 }

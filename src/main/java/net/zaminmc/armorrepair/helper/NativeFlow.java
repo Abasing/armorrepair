@@ -148,6 +148,12 @@ public final class NativeFlow implements Runnable {
      * send aborts the flow with the drain's stage diagnostics.
      */
     private static final long MACRO_VERIFY_MS = 450;
+    /**
+     * v4.6.0: how long the wear-back's simulated right-click stays held
+     * before the release (the armor equip is instant and happens on the
+     * press edge - the hold just makes the click look like a real press).
+     */
+    private static final long RIGHT_CLICK_HOLD_MS = 40;
 
     public interface Listener {
         /** Called exactly once when the flow ends (executor thread). */
@@ -401,11 +407,11 @@ public final class NativeFlow implements Runnable {
             return result(true, null, note);
         }
 
-        // ---- phase D: WEAR-BACK (v4.3.0) ----------------------------------
+        // ---- phase D: WEAR-BACK (v4.3.0, v4.6.0 right-click fast path) -----
         // also runs when the watch is off for TEST flows? no - tests end at
         // the hold (watch=false above skips phase D via the hold note)
         if (watch) {
-            swapWithArmorSlot(true, hotVk, hotLwjgl);
+            wearBack(hotVk, hotLwjgl);
             // restore the previously held slot
             if (originalHeld >= 0 && originalHeld != hotbarE && heldNow() != originalHeld) {
                 int vk = port.hotbarKeyVk(originalHeld);
@@ -760,6 +766,141 @@ public final class NativeFlow implements Runnable {
         throw new Abort("the " + pieceName() + " did not return to its armor slot");
     }
 
+    // ------------------------------------------------------ the wear-back
+
+    /**
+     * v4.6.0 THE WEAR-BACK: put the piece back onto the body. The fast
+     * path is a plain RIGHT-CLICK - the piece is (re-)selected in the
+     * staging slot and the helper presses and releases the real right
+     * mouse button; vanilla ItemArmor.onItemRightClick equips onto an
+     * EMPTY armor slot and the hand empties. The C08 the server receives
+     * is the packet the player's own right-click sends - no inventory
+     * screen, no hover, no cursor move, and the whole "inventory left
+     * open" class of failures is gone from this phase.
+     *
+     * When the fast path cannot run or does not verify, the v4.3.0
+     * verified inventory swap runs as the fallback from the exact same
+     * clean state: an occupied armor slot (a same-id spare - the
+     * right-click equip is a vanilla no-op against it), an unsafe
+     * crosshair (an entity or an activatable block in reach), a refused
+     * or unequipped click, or a helper older than MBTN (ERR UNKNOWN).
+     */
+    private void wearBack(int hotVk, int hotLwjgl) throws Abort, HelperLink.Failure {
+        if (tryRightClickWearBack(hotVk)) {
+            armorMoved = false;
+            return;
+        }
+        log("info", "the right-click wear-back did not run or did not land -"
+                + " using the verified inventory swap instead");
+        swapWithArmorSlot(true, hotVk, hotLwjgl);
+        armorMoved = false;
+    }
+
+    /**
+     * The right-click fast path. Returns true only when the piece is
+     * VERIFIED back on the body (the armor slot holds the piece AND the
+     * staging slot emptied). Every pre-check failure and every
+     * verification timeout returns false for the caller's fallback -
+     * nothing in here aborts the flow.
+     */
+    private boolean tryRightClickWearBack(int hotVk)
+            throws Abort, HelperLink.Failure {
+        // the piece must still be where the flow left it (the same
+        // precondition the inventory swap checks)
+        if (!armorInStage()) {
+            throw new Abort("the " + pieceName() + " left hotbar " + (hotbarE + 1)
+                    + " before the wear-back - move it back by hand");
+        }
+        // an occupied armor slot makes the right-click a vanilla no-op
+        // (same-id materials compare equal, nothing is equipped) - the
+        // inventory swap handles a spare on the body correctly
+        if (port.armorView(armorIndex).isPresent()) {
+            log("debug", "the armor slot is occupied - the right-click equip would"
+                    + " be a vanilla no-op - straight to the inventory swap");
+            return false;
+        }
+        // the click must land IN-GAME: with any screen open it would hit
+        // the GUI instead of using the held item
+        if (port.screenKind() != GamePort.SCREEN_NONE) {
+            log("debug", "a screen is open (" + port.screenName()
+                    + ") - right-click wear-back deferred to the inventory swap");
+            return false;
+        }
+        // an entity or an activatable block in reach would consume the
+        // click instead of equipping the armor
+        if (!port.crosshairSafeForUse()) {
+            log("debug", "the crosshair is on something that consumes a right-click"
+                    + " (entity / activatable block) - inventory swap");
+            return false;
+        }
+        // the piece must be the held item - the player may have switched
+        // away during the watch
+        if (heldNow() != hotbarE) {
+            link.key(hotVk);   // no screen open: vanilla hotbar select + C09
+            final int expect = hotbarE;
+            waitFor("armor held (wear-back)", ACTION_WAIT_MS, new Condition() {
+                public boolean holds() {
+                    return heldNow() == expect;
+                }
+            });
+        }
+        log("info", "EXE flow WEAR-BACK: right-click equip (no inventory screen)");
+        // up to two click attempts: the first can miss (a camera move in
+        // the tiny window between the crosshair read and the click, a
+        // server that drops the use) - the retry re-checks everything
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            if (attempt == 2) {
+                if (!armorInStage()
+                        || port.armorView(armorIndex).isPresent()
+                        || port.screenKind() != GamePort.SCREEN_NONE
+                        || !port.crosshairSafeForUse()
+                        || heldNow() != hotbarE) {
+                    break;   // the state moved - let the caller fall back
+                }
+                log("info", "the first right-click did not equip - trying once more");
+            }
+            try {
+                link.mouseButton(HelperLink.MOUSE_RIGHT, true);
+                sleep(RIGHT_CLICK_HOLD_MS);
+                link.mouseButton(HelperLink.MOUSE_RIGHT, false);
+            } catch (HelperLink.Failure he) {
+                // an old helper (ERR UNKNOWN) or a refused DOWN (ERR
+                // FOCUS): best-effort release - an UP always succeeds -
+                // then the caller falls back
+                try {
+                    link.mouseButton(HelperLink.MOUSE_RIGHT, false);
+                } catch (Throwable ignored) {
+                }
+                log("info", "the helper refused the mouse button (" + he.getMessage()
+                        + ") - inventory swap");
+                return false;
+            }
+            long deadline = System.currentTimeMillis() + ACTION_WAIT_MS;
+            while (System.currentTimeMillis() < deadline) {
+                checkCancelled();
+                requirePlayer();
+                if (armorSlotOccupied()) {
+                    // the body now holds the piece; the hand must have
+                    // emptied (it cannot be in both places) - verify it
+                    waitFor("staging slot emptied (wear-back)", ACTION_WAIT_MS,
+                            new Condition() {
+                                public boolean holds() {
+                                    return !armorInStage();
+                                }
+                            });
+                    if (!armorInStage()) {
+                        log("info", "the " + pieceName() + " is back on the body"
+                                + " (right-click equip) in " + elapsedMs() + " ms");
+                        return true;
+                    }
+                    break;   // an impossible double-presence - fall back
+                }
+                sleep(POLL_MS);
+            }
+        }
+        return false;
+    }
+
     // ------------------------------------------------------ screens + chat
 
     /**
@@ -1005,7 +1146,7 @@ public final class NativeFlow implements Runnable {
                         + "the " + pieceName() + " from hotbar slot " + (hotbarE + 1)
                         + " back onto your body");
             }
-            swapWithArmorSlot(true, hotVk, hotLwjgl);
+            wearBack(hotVk, hotLwjgl);
             // restore the previously held slot
             if (originalHeld >= 0 && originalHeld != hotbarE && heldNow() != originalHeld) {
                 int vk = port.hotbarKeyVk(originalHeld);
