@@ -93,7 +93,7 @@ import org.apache.logging.log4j.Logger;
 public class ArmorRepair {
     public static final String MODID = "armorrepair";
     public static final String NAME = "ArmorRepair";
-    public static final String VERSION = "4.5.0";
+    public static final String VERSION = "4.6.0";
 
     public static final Logger LOGGER = LogManager.getLogger(NAME);
 
@@ -144,6 +144,15 @@ public class ArmorRepair {
             // a double right-click, cinematic camera forced off
             MinecraftForge.EVENT_BUS.register(
                     new net.zaminmc.armorrepair.qol.QolHandler());
+
+            // v4.6.0: the BowHelper - the bow-boost helper (Fresh/Best draw
+            // replay through the helper exe's real mouse button; activation
+            // key default Left Ctrl, /bowhelper on|off|mode|reset)
+            net.zaminmc.armorrepair.bow.BowHandler.register();
+            MinecraftForge.EVENT_BUS.register(
+                    new net.zaminmc.armorrepair.bow.BowHandler());
+            net.minecraftforge.client.ClientCommandHandler.instance
+                    .registerCommand(new net.zaminmc.armorrepair.bow.BowHelperCommand());
 
             // v3.0.0: own the external helper exe for the whole session. It is
             // started in the background (non-blocking) and dies automatically

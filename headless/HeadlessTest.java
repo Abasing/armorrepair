@@ -5,6 +5,8 @@ import java.util.List;
 
 import net.zaminmc.armorrepair.ManualProfile;
 import net.zaminmc.armorrepair.RepairBrain;
+import net.zaminmc.armorrepair.bow.BowHelper;
+import net.zaminmc.armorrepair.bow.BowPort;
 
 /**
  * THE HEADLESS LIVE TEST - runs the REAL exe-flow engine ({@link NativeFlow},
@@ -92,6 +94,14 @@ public final class HeadlessTest {
         scenarioExeWearBackFallbackChestCrosshair();
         scenarioExeWearBackFallbackOldHelper();
         scenarioExeWearBackFallbackClickDropped();
+        scenarioBowCtrlNoBow();
+        scenarioBowBowNoCtrl();
+        scenarioBowFreshRecordAndRepeat();
+        scenarioBowFreshUpdateFasterAndSlower();
+        scenarioBowBestUsesStoredDuration();
+        scenarioBowCtrlReleaseMidDraw();
+        scenarioBowScreenInterrupts();
+        scenarioBowOldHelperRefused();
         scenarioExePlayerReequips();
         scenarioPacketRepairAndWearBack();
         scenarioPacketTimeout();
@@ -1372,6 +1382,425 @@ public final class HeadlessTest {
                 game.currentItem == 0);
         check("dropped wear-back: no screen left open", game.screenKind() == GamePort.SCREEN_NONE);
         checkUntouched(game, "dropped wear-back");
+        game.shutdown();
+    }
+
+    // ==================================================================
+    // THE BOW HELPER (v4.6.0) - the REAL engine against the simulator.
+    // The player's own clicks go through SimGame.mouseButtonEvent (the OS
+    // delivering a physical click); the engine's automated shots go
+    // through the SimLink (the fake exe's MBTN) into the very same model -
+    // the sim cannot tell them apart, exactly like vanilla.
+    // ==================================================================
+
+    /**
+     * The BowPort adapter over the simulator: the reads come from
+     * {@link SimGame} (its mouse-button / use-item model), the actions go
+     * through {@link SimLink} (the fake exe's MBTN), and the config knobs
+     * are plain test fields.
+     */
+    static final class SimBowPort implements BowPort {
+        final SimGame game;
+        final SimLink link;
+        boolean enabled = true;
+        String mode = "fresh";
+        boolean keyHeld = false;
+        long bestMs = -1;
+        final List<String> notes = new ArrayList<String>();
+        final List<String> chats = new ArrayList<String>();
+
+        SimBowPort(SimGame game, SimLink link) {
+            this.game = game;
+            this.link = link;
+        }
+
+        public boolean enabled() {
+            return enabled;
+        }
+
+        public boolean playerActive() {
+            return game.playerActive();
+        }
+
+        public boolean screenOpen() {
+            return game.screenKind() != GamePort.SCREEN_NONE;
+        }
+
+        public boolean holdingBow() {
+            SimGame.Stack s = game.slots[36 + game.currentItem];
+            return s != null && s.id == SimGame.BOW;
+        }
+
+        public boolean itemInUse() {
+            return game.usingItem;
+        }
+
+        public boolean bowKeyHeld() {
+            return keyHeld;
+        }
+
+        public boolean arrowsAvailable() {
+            return game.hasArrows();
+        }
+
+        public boolean bowAboutToBreak() {
+            SimGame.Stack s = game.slots[36 + game.currentItem];
+            return s != null && s.maxDamage > 0 && s.damage >= s.maxDamage - 1;
+        }
+
+        public void mouseRightDown() throws BowPort.BowActionException {
+            try {
+                link.mouseButton(HelperLink.MOUSE_RIGHT, true);
+            } catch (HelperLink.Failure e) {
+                throw new BowPort.BowActionException(e.getMessage());
+            }
+        }
+
+        public void mouseRightUp() {
+            try {
+                link.mouseButton(HelperLink.MOUSE_RIGHT, false);
+            } catch (HelperLink.Failure ignored) {
+            }
+        }
+
+        public void note(String m) {
+            notes.add(m);
+        }
+
+        public void chat(String kind, String m) {
+            chats.add(kind + ": " + m);
+        }
+
+        public void persistBest(long ms) {
+            bestMs = ms;
+        }
+
+        public long loadBest() {
+            return bestMs;
+        }
+
+        public String mode() {
+            return mode;
+        }
+    }
+
+    /**
+     * Ticks the bow engine in real time for {@code ms} milliseconds (one
+     * tick per ~10 ms - the engine is tick-based, the durations are real
+     * nanotime). Returns after the loop; assertions read the port/game.
+     */
+    private static void bowRun(SimBowPort port, BowHelper engine, long ms) throws Exception {
+        long deadline = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < deadline) {
+            engine.tick(port);
+            Thread.sleep(10);
+        }
+        engine.tick(port);
+    }
+
+    /**
+     * One player draw: physical right-click down, hold (the engine ticks
+     * throughout - it must see the use edge), up.
+     */
+    private static void bowDraw(SimGame game, SimBowPort port, BowHelper engine,
+                                long holdMs) throws Exception {
+        game.mouseButtonEvent(1, true);
+        long deadline = System.currentTimeMillis() + holdMs;
+        while (System.currentTimeMillis() < deadline) {
+            engine.tick(port);
+            Thread.sleep(10);
+        }
+        game.mouseButtonEvent(1, false);
+    }
+
+    /** The charge ms of every "ARROW fired" event, in order. */
+    private static List<Long> arrowCharges(SimGame game) {
+        List<Long> out = new ArrayList<Long>();
+        for (String e : game.events) {
+            if (e.startsWith("ARROW fired chargeMs=")) {
+                out.add(Long.parseLong(e.substring("ARROW fired chargeMs=".length())));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 1. CTRL without a bow does nothing: the activation key held with a
+     *    sword in hand - no button command is ever sent, no recording.
+     */
+    private static void scenarioBowCtrlNoBow() throws Exception {
+        SimGame game = new SimGame();
+        game.bowBody();
+        SimLink link = new SimLink(game);
+        SimBowPort port = new SimBowPort(game, link);
+        port.keyHeld = true;
+        BowHelper engine = new BowHelper();
+        bowRun(port, engine, 300);
+        check("bow ctrl-no-bow: no mouse button was pressed",
+                !link.sent.contains("mouseButton 1 down"));
+        check("bow ctrl-no-bow: nothing recorded", engine.getRecordedCount() == 0);
+        check("bow ctrl-no-bow: no automation started", engine.getFiredCount() == 0);
+        game.shutdown();
+    }
+
+    /**
+     * 2. The bow without CTRL preserves normal behaviour: a manual draw is
+     *    recorded (that is the feature - it never needs the key) but the
+     *    automation NEVER fires without the key held after the release.
+     */
+    private static void scenarioBowBowNoCtrl() throws Exception {
+        SimGame game = new SimGame();
+        game.bowBody();
+        SimLink link = new SimLink(game);
+        SimBowPort port = new SimBowPort(game, link);
+        BowHelper engine = new BowHelper();
+        bowDraw(game, port, engine, 300);
+        bowRun(port, engine, 300);
+        check("bow bow-no-ctrl: the draw was recorded",
+                engine.getLatestDrawMs() >= 250 && engine.getLatestDrawMs() <= 360);
+        check("bow bow-no-ctrl: the best was persisted too", port.bestMs == engine.getLatestDrawMs());
+        check("bow bow-no-ctrl: no automated shot without the key",
+                engine.getFiredCount() == 0
+                        && !link.sent.contains("mouseButton 1 down"));
+        // and after the grace window the armed burst expires silently
+        bowRun(port, engine, 5200);
+        check("bow bow-no-ctrl: the burst window expired disarmed",
+                engine.getFiredCount() == 0);
+        game.shutdown();
+    }
+
+    /**
+     * 3+4. THE CORE CYCLE (Fresh): the player draws 300 ms and releases
+     *      while holding the activation key - the engine repeats the
+     *      recorded duration at the manual rhythm, shot after shot, and
+     *      none of the automated shots are recorded as new manual draws.
+     */
+    private static void scenarioBowFreshRecordAndRepeat() throws Exception {
+        SimGame game = new SimGame();
+        game.bowBody();
+        SimLink link = new SimLink(game);
+        SimBowPort port = new SimBowPort(game, link);
+        BowHelper engine = new BowHelper();
+        // the player draws 300 ms and releases WHILE holding the key
+        port.keyHeld = true;
+        bowDraw(game, port, engine, 300);
+        bowRun(port, engine, 1400);   // room for ~3 automated shots
+        check("bow fresh: the manual draw was recorded exactly once",
+                engine.getRecordedCount() == 1
+                        && engine.getLatestDrawMs() >= 250
+                        && engine.getLatestDrawMs() <= 360);
+        check("bow fresh: automated shots fired at the recorded cadence",
+                engine.getFiredCount() >= 2);
+        List<Long> charges = arrowCharges(game);
+        check("bow fresh: every shot holds ~the recorded duration",
+                charges.size() >= 3);
+        boolean allClose = true;
+        for (int i = 1; i < charges.size(); i++) {
+            if (Math.abs(charges.get(i) - engine.getLatestDrawMs()) > 90) {
+                allClose = false;
+            }
+        }
+        check("bow fresh: every automated charge is within 90 ms of the recording",
+                allClose);
+        check("bow fresh: the automated shots were NEVER recorded as manual draws",
+                engine.getRecordedCount() == 1);
+        // stop the burst deterministically before the input-state assertions
+        port.keyHeld = false;
+        bowRun(port, engine, 120);
+        // no overlapping cycles: between two downs there is always an up
+        int downs = 0, ups = 0, overlaps = 0;
+        boolean pendingDown = false;
+        for (String s : link.sent) {
+            if (s.startsWith("mouseButton 1 down")) {
+                downs++;
+                if (pendingDown) overlaps++;   // a second down with one still held
+                pendingDown = true;
+            } else if (s.startsWith("mouseButton 1 up")) {
+                ups++;
+                pendingDown = false;
+            }
+        }
+        check("bow fresh: no overlapping draw cycles (down only after up)",
+                downs == ups && overlaps == 0);
+        check("bow fresh: the button never stayed stuck",
+                !game.mouseButtons[1]);
+        game.shutdown();
+    }
+
+    /**
+     * 5. Fresh accepts BOTH faster and slower new recordings: a second
+     *    manual draw of 180 ms replaces the 300 ms one, and the subsequent
+     *    automated shots hold ~180 ms.
+     */
+    private static void scenarioBowFreshUpdateFasterAndSlower() throws Exception {
+        SimGame game = new SimGame();
+        game.bowBody();
+        SimLink link = new SimLink(game);
+        SimBowPort port = new SimBowPort(game, link);
+        BowHelper engine = new BowHelper();
+        port.keyHeld = true;
+        bowDraw(game, port, engine, 320);
+        bowRun(port, engine, 350);   // one shot fires
+        long shotsAt320 = engine.getFiredCount();
+        // stop the burst deterministically, then the player draws again -
+        // faster this time (180 ms); the new recording replaces the old
+        port.keyHeld = false;
+        bowRun(port, engine, 60);
+        bowDraw(game, port, engine, 180);
+        bowRun(port, engine, 60);   // let the release edge process into a recording
+        port.keyHeld = true;
+        check("bow fresh-update: the faster recording replaced the old one",
+                engine.getRecordedCount() == 2
+                        && engine.getLatestDrawMs() >= 140
+                        && engine.getLatestDrawMs() <= 230);
+        // let the automation fire the new duration
+        bowRun(port, engine, 700);
+        check("bow fresh-update: shots fired after the new recording",
+                engine.getFiredCount() > shotsAt320);
+        List<Long> charges = arrowCharges(game);
+        long lastCharge = charges.get(charges.size() - 1);
+        check("bow fresh-update: the latest automated shot holds the NEW duration",
+                Math.abs(lastCharge - engine.getLatestDrawMs()) <= 90);
+        game.shutdown();
+    }
+
+    /**
+     * 6-8. Best PERSISTS across a simulated restart: session 1 records
+     *      300 ms (stored through the port = the config), session 2's fresh
+     *      engine loads it (mode best) - and a NEW recording (450 ms)
+     *      updates the stored value, which is Best's defined behavior until
+     *      a real boost evaluation exists (Best currently stores the latest
+     *      recording; only the persistence differs from Fresh).
+     */
+    private static void scenarioBowBestUsesStoredDuration() throws Exception {
+        SimGame game = new SimGame();
+        game.bowBody();
+        SimLink link = new SimLink(game);
+        SimBowPort port = new SimBowPort(game, link);
+        BowHelper engine = new BowHelper();
+        // session 1: record 300 ms (Best stores it); the key is up - no burst
+        bowDraw(game, port, engine, 300);
+        bowRun(port, engine, 80);
+        check("bow best: the recording persisted its duration",
+                port.bestMs >= 250 && port.bestMs <= 360);
+        long stored = port.bestMs;
+        // session 2 (the restart): a new engine + best mode loads the stored
+        SimBowPort port2 = new SimBowPort(game, link);
+        port2.mode = "best";
+        port2.bestMs = stored;   // what the config would load
+        BowHelper engine2 = new BowHelper();
+        port2.keyHeld = true;
+        bowDraw(game, port2, engine2, 450);   // a new manual draw arms + records
+        bowRun(port2, engine2, 700);
+        check("bow best: the stored value was LOADED on the first tick",
+                port2.notes.stream().anyMatch(s -> s.contains("Best loaded from the config")));
+        check("bow best: the burst fired after the manual draw",
+                engine2.getFiredCount() >= 1);
+        List<Long> charges = arrowCharges(game);
+        long lastCharge = charges.get(charges.size() - 1);
+        check("bow best: the automated shot holds the latest recording",
+                Math.abs(lastCharge - engine2.getLatestDrawMs()) <= 90);
+        check("bow best: a new recording updates the stored value (persisted)",
+                port2.bestMs == engine2.getLatestDrawMs()
+                        && engine2.getLatestDrawMs() >= 400
+                        && engine2.getLatestDrawMs() <= 520);
+        game.shutdown();
+    }
+
+    /**
+     * 13. Releasing CTRL stops automation IMMEDIATELY - even mid-draw: the
+     *     simulated button is released the same tick, nothing stays stuck,
+     *     and the recorded durations survive for the next burst.
+     */
+    private static void scenarioBowCtrlReleaseMidDraw() throws Exception {
+        SimGame game = new SimGame();
+        game.bowBody();
+        SimLink link = new SimLink(game);
+        SimBowPort port = new SimBowPort(game, link);
+        BowHelper engine = new BowHelper();
+        port.keyHeld = true;
+        bowDraw(game, port, engine, 300);
+        // wait until the engine is mid-automated-draw (poll the state)
+        long deadline = System.currentTimeMillis() + 800;
+        while (System.currentTimeMillis() < deadline
+                && !"automated draw in progress".equals(engine.stateName())) {
+            engine.tick(port);
+            Thread.sleep(5);
+        }
+        check("bow mid-draw: the engine reached the automated draw",
+                "automated draw in progress".equals(engine.stateName()));
+        port.keyHeld = false;   // CTRL released mid-draw
+        bowRun(port, engine, 120);
+        check("bow mid-draw: the state returned to idle immediately",
+                "idle".equals(engine.stateName()));
+        check("bow mid-draw: the simulated button was released (never stuck)",
+                !game.mouseButtons[1]);
+        check("bow mid-draw: the recordings survived the interruption",
+                engine.getLatestDrawMs() >= 250);
+        game.shutdown();
+    }
+
+    /**
+     * 6 (interruption). A GUI opening mid-burst stops everything at once -
+     * the engine releases the button and stays idle while the screen is up.
+     */
+    private static void scenarioBowScreenInterrupts() throws Exception {
+        SimGame game = new SimGame();
+        game.bowBody();
+        SimLink link = new SimLink(game);
+        SimBowPort port = new SimBowPort(game, link);
+        BowHelper engine = new BowHelper();
+        port.keyHeld = true;
+        bowDraw(game, port, engine, 300);
+        long deadline = System.currentTimeMillis() + 800;
+        while (System.currentTimeMillis() < deadline
+                && !"automated draw in progress".equals(engine.stateName())) {
+            engine.tick(port);
+            Thread.sleep(5);
+        }
+        game.screen = GamePort.SCREEN_CHAT;   // a GUI opens mid-draw
+        bowRun(port, engine, 120);
+        check("bow screen: the automation stopped for the screen",
+                "idle".equals(engine.stateName()));
+        check("bow screen: the button was released", !game.mouseButtons[1]);
+        check("bow screen: no shot fired into the closed screen",
+                engine.getFiredCount() <= 1);
+        game.screen = GamePort.SCREEN_NONE;   // normal play resumes
+        game.usingItem = false;   // the GUI consumed the use (vanilla cancels it)
+        bowRun(port, engine, 120);
+        check("bow screen: no automation while the key is held but unarmed",
+                engine.getFiredCount() <= 1);
+        game.shutdown();
+    }
+
+    /**
+     * A helper that predates MBTN (ERR UNKNOWN) stops the automation with a
+     * clear chat line instead of retrying blindly - and normal manual bow
+     * use still works (the player's own clicks are never touched).
+     */
+    private static void scenarioBowOldHelperRefused() throws Exception {
+        SimGame game = new SimGame();
+        game.bowBody();
+        SimLink link = new SimLink(game);
+        link.mouseButtonSupported = false;
+        SimBowPort port = new SimBowPort(game, link);
+        BowHelper engine = new BowHelper();
+        port.keyHeld = true;
+        bowDraw(game, port, engine, 300);
+        bowRun(port, engine, 400);
+        check("bow old helper: no automated shot fired",
+                engine.getFiredCount() == 0);
+        check("bow old helper: the refusal was reported in chat",
+                !port.chats.isEmpty() && port.chats.get(port.chats.size() - 1)
+                        .contains("refused the draw"));
+        check("bow old helper: the state is idle (no retry loop)",
+                "idle".equals(engine.stateName()));
+        check("bow old helper: the manual draw was still recorded",
+                engine.getRecordedCount() >= 1);
+        // the player's own bow use works untouched
+        bowDraw(game, port, engine, 200);
+        check("bow old helper: normal manual bow use still fires arrows",
+                arrowCharges(game).size() == 2);
         game.shutdown();
     }
 

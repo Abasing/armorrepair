@@ -147,6 +147,19 @@ public final class ArmorRepairConfig {
      *  turns it on - the F8-style toggle and other mods included. */
     public static boolean blockCinematic = true;
 
+    // ---- v4.6.0: the BowHelper ---------------------------------------------
+    /** Whether the bow helper starts enabled (runtime: /bowhelper on|off).
+     *  The activation key is a rebindable keybind (default Left Ctrl). */
+    public static boolean bowHelperEnabled = true;
+    /** "fresh" repeats the most recent valid manual draw of this session;
+     *  "best" repeats the stored duration below. (With no reliable
+     *  client-side boost evaluation, Best currently stores the latest
+     *  recording too - the evaluation is deliberately out of scope.) */
+    public static String bowHelperMode = "fresh";
+    /** Best's stored draw duration in ms (-1 = none). Persisted on every
+     *  valid recording, so Best survives restarts and world changes. */
+    public static int bowHelperBestMs = -1;
+
     private static File configFile;
     /** The game's config directory (v4.1.0: the helper exe unpacks into
      *  <configDir>/armorrepair/ instead of a temp dir). */
@@ -330,6 +343,31 @@ public final class ArmorRepairConfig {
                         + "anything turns it on - the smooth-camera key and other mods\n"
                         + "included, so an accidental press can never slow your camera\n"
                         + "mid-fight. Set false when you actually want cinematic mode.");
+        bowHelperEnabled = c.getBoolean("enabled", "bowhelper", bowHelperEnabled,
+                "v4.6.0: whether the BowHelper starts enabled - it records your\n"
+                        + "manual bow draws and, while the activation key (default Left\n"
+                        + "Ctrl, rebindable) is held together with a held bow, repeats\n"
+                        + "the recorded draw duration automatically: the helper exe\n"
+                        + "presses and releases the REAL right mouse button for exactly\n"
+                        + "the recorded time, at your own observed rhythm. Your aim and\n"
+                        + "camera are never touched. Every burst is armed by one manual\n"
+                        + "draw (the key alone never fires). Runtime: /bowhelper on|off.");
+        bowHelperMode = c.getString("mode", "bowhelper", bowHelperMode,
+                "v4.6.0: the BowHelper mode - one of:\n"
+                        + "  fresh - repeat the most recent valid manual draw of this\n"
+                        + "          session; every new manual recording replaces it.\n"
+                        + "  best  - repeat the stored duration (persisted across\n"
+                        + "          restarts; with no reliable client-side boost\n"
+                        + "          evaluation it currently stores the latest recording).\n"
+                        + "Switch at runtime with /bowhelper mode fresh|best.");
+        if (!"fresh".equalsIgnoreCase(bowHelperMode)
+                && !"best".equalsIgnoreCase(bowHelperMode)) {
+            bowHelperMode = "fresh";
+        }
+        bowHelperBestMs = clamp(c.getInt("bestDrawMs", "bowhelper", bowHelperBestMs,
+                -1, 15000,
+                "v4.6.0: Best's stored draw duration in ms (-1 = none). Persisted\n"
+                        + "on every valid recording; /bowhelper reset clears it."), -1, 15000);
         successPattern = c.getString("successPattern", "detection", successPattern,
                 "Unused since v4.2.2 (kept for compatibility): the hold-only flow sends\n"
                 + "no command, so no server reply is matched.");
@@ -521,6 +559,52 @@ public final class ArmorRepairConfig {
         }
     }
 
+    /**
+     * v4.6.0 runtime switch for /bowhelper on|off: persisted to the config
+     * file immediately.
+     */
+    public static void setBowHelperEnabled(boolean on) {
+        bowHelperEnabled = on;
+        if (cached != null) {
+            cached.get("bowhelper", "enabled", true,
+                    "whether the BowHelper starts enabled").set(on);
+            cached.save();
+        }
+    }
+
+    /**
+     * v4.6.0 runtime switch for /bowhelper mode fresh|best: validates the
+     * name and persists it to the config file.
+     *
+     * @return true when the name was valid and applied
+     */
+    public static boolean setBowHelperMode(String name) {
+        String m = name == null ? null : name.toLowerCase();
+        if (!"fresh".equals(m) && !"best".equals(m)) {
+            return false;
+        }
+        bowHelperMode = m;
+        if (cached != null) {
+            cached.get("bowhelper", "mode", "fresh", "BowHelper mode").set(m);
+            cached.save();
+        }
+        return true;
+    }
+
+    /**
+     * v4.6.0: persist Best's stored draw duration (called on every valid
+     * recording and on /bowhelper reset; -1 clears it).
+     */
+    public static void setBowHelperBest(long durationMs) {
+        bowHelperBestMs = (int) Math.max(-1, Math.min(15000, durationMs));
+        if (cached != null) {
+            cached.get("bowhelper", "bestDrawMs", -1,
+                    "Best's stored draw duration in ms (-1 = none)")
+                    .set(bowHelperBestMs);
+            cached.save();
+        }
+    }
+
     private static int clamp(int v, int min, int max) {
         return Math.max(min, Math.min(max, v));
     }
@@ -552,6 +636,8 @@ public final class ArmorRepairConfig {
                 + " dropWholeStack=" + dropWholeStack
                 + " qol[chat=" + doubleTapChat + " chests=" + doubleTapChests
                 + " cinematic=" + blockCinematic + "]"
+                + " bow[" + bowHelperEnabled + ", " + bowHelperMode
+                + ", best=" + bowHelperBestMs + "ms]"
                 + " debug=" + debug;
     }
 }
