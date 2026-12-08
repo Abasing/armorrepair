@@ -80,4 +80,27 @@ public interface HelperLink {
 
     /** Restore the cursor position saved by {@link #saveCursor()}. */
     void restoreCursor() throws Failure;
+
+    /** Mouse button ids for {@link #mouseButton(int, boolean)}. */
+    int MOUSE_LEFT = 0;
+    int MOUSE_RIGHT = 1;
+    int MOUSE_MIDDLE = 2;
+
+    /**
+     * v4.6.0 (helper 4.3.0, protocol command MBTN): press or release a
+     * mouse button as a REAL input event (SendInput). This is the repair
+     * flow's right-click wear-back and the bow helper's draw/release.
+     *
+     * <p>The helper refuses a DOWN when the Minecraft window is not the
+     * foreground window ({@code ERR FOCUS} - a click must never land in
+     * another application); an UP always succeeds so a held button can
+     * never stay stuck.</p>
+     *
+     * @param button {@link #MOUSE_LEFT}, {@link #MOUSE_RIGHT} or
+     *               {@link #MOUSE_MIDDLE}
+     * @param down   true to press, false to release
+     * @throws Failure when the helper is dead, predates MBTN (answers
+     *         {@code ERR UNKNOWN}) or refuses the event
+     */
+    void mouseButton(int button, boolean down) throws Failure;
 }

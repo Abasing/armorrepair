@@ -179,4 +179,29 @@ final class SimLink implements HelperLink {
             game.cursorY = savedCursorY;
         }
     }
+
+    /** Fault knob: models a helper that predates protocol 4.3.0 - every
+     *  mouseButton() answers like ERR UNKNOWN and the flow must fall back. */
+    boolean mouseButtonSupported = true;
+    /** Fault knob: true models the user alt-tabbed away - every DOWN is
+     *  refused like ERR FOCUS (the UP always succeeds, never stuck). */
+    boolean mouseFocusRefused = false;
+
+    @Override
+    public void mouseButton(int button, boolean down) throws Failure {
+        gate();
+        commandCount++;
+        if (!mouseButtonSupported) {
+            sent.add("mouseButton " + button + " " + (down ? "down" : "up")
+                    + " -> ERR UNKNOWN");
+            throw new Failure("helper refused 'MBTN': ERR UNKNOWN");
+        }
+        if (down && mouseFocusRefused) {
+            sent.add("mouseButton " + button + " down -> ERR FOCUS");
+            throw new Failure("helper refused 'MBTN': ERR FOCUS (the Minecraft"
+                    + " window is not the foreground window)");
+        }
+        sent.add("mouseButton " + button + " " + (down ? "down" : "up"));
+        pump.postMouseButton(button, down);
+    }
 }

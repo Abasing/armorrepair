@@ -464,6 +464,25 @@ public final class HelperBridge {
         command("MKEY 0x" + Integer.toHexString(vk));
     }
 
+    /**
+     * v4.6.0 (helper 4.3.0, protocol command MBTN): press or release a
+     * mouse button as a REAL SendInput event. The helper refuses a DOWN
+     * when the Minecraft window is not the foreground window (ERR FOCUS);
+     * an UP always succeeds so a held button can never stay stuck.
+     *
+     * @throws HelperException on transport problems or refusals (a
+     *         pre-4.3.0 helper answers ERR UNKNOWN - callers fall back)
+     */
+    public static void mouseButton(int button, boolean down) throws HelperException {
+        String name = button == HelperLink.MOUSE_LEFT ? "L"
+                : button == HelperLink.MOUSE_RIGHT ? "R"
+                : button == HelperLink.MOUSE_MIDDLE ? "M" : null;
+        if (name == null) {
+            throw new HelperException("bad mouse button id " + button);
+        }
+        command("MBTN " + name + " " + (down ? "1" : "0"));
+    }
+
     // -------------------------------------------------------------- threads
 
     private static final class ResponsePump implements Runnable {

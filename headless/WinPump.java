@@ -157,6 +157,19 @@ final class WinPump {
     }
 
     /**
+     * v4.6.0 MBTN: a SendInput mouse button event. Buttons do NOT ride the
+     * keyboard message queue - the OS delivers them straight to the window
+     * under the cursor and LWJGL's WindowsDisplay mouse handling updates
+     * the Mouse state immediately (no TranslateMessage, no retained-event
+     * merge, nothing to dedup at this layer; the game's own repeated
+     * down/up dedup happens in {@link SimGame#mouseButtonEvent}). The event
+     * is applied at once - SendInput is not queued behind a frame.
+     */
+    void postMouseButton(int button, boolean down) {
+        game.mouseButtonEvent(button, down);
+    }
+
+    /**
      * THE REJECTED DESIGN (fault injection): WM_KEYDOWN + WM_CHAR +
      * WM_KEYUP per typed character. TranslateMessage synthesizes an extra
      * WM_CHAR for every KEYDOWN; the synthesized char merges into the key

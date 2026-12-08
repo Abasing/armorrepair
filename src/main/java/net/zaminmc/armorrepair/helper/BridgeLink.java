@@ -77,4 +77,13 @@ public final class BridgeLink implements HelperLink {
             throw new Failure(e.getMessage(), e);
         }
     }
+
+    @Override
+    public void mouseButton(int button, boolean down) throws Failure {
+        try {
+            HelperBridge.mouseButton(button, down);
+        } catch (HelperBridge.HelperException e) {
+            throw new Failure(e.getMessage(), e);
+        }
+    }
 }

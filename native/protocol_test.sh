@@ -50,7 +50,7 @@ check() { # <line-no> <expected>
     fi
 }
 
-check  1 "OK 4.2.0-mock"
+check  1 "OK 4.3.0-mock"
 check  2 "PONG"
 check  3 "OK"                                   # MSAVE
 check  4 "OK 100 200 100 200"                   # MHOVER + readback (arrived exactly)
@@ -110,6 +110,42 @@ else
     echo "ok   MCHORD refusals never touch the modifier"
 fi
 rm -f "$ERRC_TMP" "$ERRC2_TMP" 2>/dev/null || true
+
+# ---- v4.3.0: MBTN - press/release a mouse button with SendInput.
+# The happy path answers OK for down AND up; the stderr log shows the
+# exact SendInput events.
+ERRB_TMP=$(mktemp)
+OUTB=$(printf 'MBTN R 1\nMBTN R 0\nQUIT\n' | ./helper_mock 2>"$ERRB_TMP"; true)
+ERRB=$ERRB_TMP
+[ "$(echo "$OUTB" | sed -n 1p)" = "OK" ] && echo "ok   MBTN R 1: OK" || { echo "FAIL MBTN down: [$(echo "$OUTB" | sed -n 1p)]"; fail=1; }
+[ "$(echo "$OUTB" | sed -n 2p)" = "OK" ] && echo "ok   MBTN R 0: OK" || { echo "FAIL MBTN up: [$(echo "$OUTB" | sed -n 2p)]"; fail=1; }
+err_expect_in() { # <file> <pattern>
+    if grep -q "$2" "$1"; then echo "ok   stderr: $2"; else echo "FAIL stderr missing: $2"; fail=1; fi
+}
+err_expect_in "$ERRB" "SENDINPUT btn=R down"
+err_expect_in "$ERRB" "SENDINPUT btn=R up"
+# parse/validation refusals
+OUTB2=$(printf 'MBTN R\nMBTN\nMBTN X 1\nMBTN R 2\nMBTN RR 1\nMBTN R 11\nQUIT\n' | ./helper_mock 2>/dev/null)
+for i in 1 2 3 4 5 6; do
+    [ "$(echo "$OUTB2" | sed -n "${i}p")" = "ERR ARGS" ] \
+        && echo "ok   MBTN refusal $i: ERR ARGS" \
+        || { echo "FAIL MBTN refusal $i: [$(echo "$OUTB2" | sed -n "${i}p")]"; fail=1; }
+done
+# left and middle buttons are valid too
+OUTB3=$(printf 'MBTN L 1\nMBTN M 1\nQUIT\n' | ./helper_mock 2>/dev/null)
+[ "$(echo "$OUTB3" | sed -n 1p)" = "OK" ] && echo "ok   MBTN L 1: OK" || { echo "FAIL MBTN L: [$(echo "$OUTB3" | sed -n 1p)]"; fail=1; }
+[ "$(echo "$OUTB3" | sed -n 2p)" = "OK" ] && echo "ok   MBTN M 1: OK" || { echo "FAIL MBTN M: [$(echo "$OUTB3" | sed -n 2p)]"; fail=1; }
+# the focus discipline: with the user alt-tabbed away every DOWN answers
+# ERR FOCUS - but the UP must STILL succeed (a held button can never stay
+# stuck; the Java cleanup paths rely on this)
+OUTB4=$(printf 'MBTN R 1\nMBTN R 0\nQUIT\n' | AR_MOCK_FOCUS=0 ./helper_mock 2>/dev/null)
+[ "$(echo "$OUTB4" | sed -n 1p)" = "ERR FOCUS" ] && echo "ok   MBTN down unfocused: ERR FOCUS" || { echo "FAIL MBTN focus: [$(echo "$OUTB4" | sed -n 1p)]"; fail=1; }
+[ "$(echo "$OUTB4" | sed -n 2p)" = "OK" ] && echo "ok   MBTN up unfocused: still OK (never stuck)" || { echo "FAIL MBTN unfocused up: [$(echo "$OUTB4" | sed -n 2p)]"; fail=1; }
+# a failed SendInput answers ERR SEND for both directions
+OUTB5=$(printf 'MBTN R 1\nMBTN R 0\nQUIT\n' | AR_MOCK_SENDFAIL=1 ./helper_mock 2>/dev/null)
+[ "$(echo "$OUTB5" | sed -n 1p)" = "ERR SEND" ] && echo "ok   MBTN down sendfail: ERR SEND" || { echo "FAIL MBTN sendfail down: [$(echo "$OUTB5" | sed -n 1p)]"; fail=1; }
+[ "$(echo "$OUTB5" | sed -n 2p)" = "ERR SEND" ] && echo "ok   MBTN up sendfail: ERR SEND" || { echo "FAIL MBTN sendfail up: [$(echo "$OUTB5" | sed -n 2p)]"; fail=1; }
+rm -f "$ERRB_TMP" 2>/dev/null || true
 
 # MREST without a previous MSAVE: protocol 4.1.0 answers ERR NOSAVE on both
 # builds (the mock tracks the save state now).

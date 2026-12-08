@@ -151,8 +151,9 @@ final class SimGame implements GamePort {
     // 5..8 accept exactly their own type), splash heal potion id 5,
     // EMPTY GLASS BOTTLE id 6 (what a drunk potion leaves in the hotbar -
     // a WATER bottle is a potion item (id 5) with damage 0 and is NEVER a
-    // bottle - the drop op must never touch it)
+    // bottle - the drop op must never touch it), bow id 7, arrow id 8
     static final int HELMET = 1, CHEST = 2, LEGS = 3, BOOTS = 4, POTION = 5, BOTTLE = 6;
+    static final int BOW = 7, ARROW = 8;
     static final int[] ARMOR_IDS = {HELMET, CHEST, LEGS, BOOTS};
 
     // ---------------------------------------------------------------- state
@@ -167,6 +168,22 @@ final class SimGame implements GamePort {
      *  GuiScreen.isCtrlKeyDown() reads in the vanilla client. */
     boolean ctrlDown = false;
     int cursorX = 600, cursorY = 400;        // the player's cursor (screen coords)
+
+    /**
+     * v4.6.0: the LWJGL Mouse button states (0=left, 1=right, 2=middle) -
+     * what Mouse.isButtonDown answers. The helper's MBTN (SendInput button
+     * events) drive these through {@link #mouseButtonEvent(int, boolean)};
+     * the player's own physical clicks would arrive through the same path.
+     */
+    final boolean[] mouseButtons = new boolean[8];
+    /** The vanilla in-game use-item state (a charging bow). The armor
+     *  right-click equip is instant - it never enters this state. */
+    boolean usingItem;
+    long useStartNanos;
+    /** v4.6.0 fault knobs for the wear-back's crosshair read (the
+     *  production read is GamePort.crosshairSafeForUse). */
+    boolean crosshairHitsEntity = false;
+    boolean crosshairHitsChest = false;
 
     // keybinds (LWJGL keycodes - defaults: E=18 inventory, T=20 chat, TAB=15 macro, 1..9 = 2..10)
     final int[] hotbarKeys = {2, 3, 4, 5, 6, 7, 8, 9, 10};
@@ -547,8 +564,115 @@ final class SimGame implements GamePort {
         NativeFlow.REPLY_QUEUE.add(line);
     }
 
-    // ---------------------------------------------- vanilla container logic
+    // ------------------------------------------------- mouse button input
 
+    /**
+     * One SendInput mouse button event as delivered by {@link WinPump} (the
+     * helper's MBTN). Mouse buttons do NOT ride the keyboard message queue:
+     * the OS delivers them to the window under the cursor and LWJGL's
+     * WindowsDisplay mouse handling updates the Mouse state + event buffer,
+     * which vanilla runTick polls IN-GAME. With a screen open the click
+     * lands in the GUI - the guarded screens absorb it (the flow never
+     * clicks inside a screen; the wear-back and the bow draw only ever run
+     * with no screen up).
+     *
+     * <p>In-game this is the vanilla rightClickMouse / release-use path,
+     * transcribed from the 1.8.9 mechanics:</p>
+     * <ul>
+     *   <li>right DOWN edge -> useItem(): armor in hand equips onto the
+     *       body (vanilla ItemArmor.onItemRightClick through the
+     *       sendUseItem fallback - onto an EMPTY armor slot only; a piece
+     *       already worn is NOT swapped because the same-id materials
+     *       compare equal), a bow starts charging, anything else is a
+     *       no-op;</li>
+     *   <li>right UP edge -> stopUsingItem(): a charging bow FIRES (the
+     *       charge is the ms between the edges - the exact timing the
+     *       helper orchestrates); the instant armor equip is unaffected.</li>
+     * </ul>
+     */
+    void mouseButtonEvent(int button, boolean down) {
+        if (button < 0 || button >= mouseButtons.length) return;
+        boolean edge = mouseButtons[button] != down;
+        mouseButtons[button] = down;
+        if (!edge) return;   // the OS drops a repeated down/up for this button
+        events.add("MOUSEBTN " + button + (down ? " down" : " up"));
+        if (screen != SCREEN_NONE) {
+            events.add("  click swallowed by the open screen");
+            return;
+        }
+        if (!playerAlive) return;
+        if (button == 1) {   // the use button
+            if (down) {
+                useHeldItem();
+            } else {
+                stopUsingHeldItem();
+            }
+        }
+    }
+
+    /** The vanilla rightClickMouse use model (in-game, right button down). */
+    private void useHeldItem() {
+        Stack held = slots[36 + currentItem];
+        if (held == null) {
+            events.add("USE_ITEM no-op (empty hand)");
+            return;
+        }
+        for (int a = 0; a < ARMOR_IDS.length; a++) {
+            if (held.id == ARMOR_IDS[a]) {
+                if (slots[5 + a] == null) {
+                    slots[5 + a] = held;
+                    slots[36 + currentItem] = null;   // the hand empties
+                    events.add("USE_ITEM equip armor " + held.id + " (right-click)");
+                } else {
+                    // vanilla 1.8.9: the same-id materials compare equal,
+                    // so nothing is equipped - the click is a clean no-op
+                    events.add("USE_ITEM refused (armor slot occupied)");
+                }
+                return;
+            }
+        }
+        if (held.id == BOW) {
+            usingItem = true;
+            useStartNanos = System.nanoTime();
+            events.add("USE_ITEM start bow charge");
+            return;
+        }
+        events.add("USE_ITEM no-op");
+    }
+
+    /** The vanilla release-use path (right button up while using). */
+    private void stopUsingHeldItem() {
+        if (!usingItem) return;
+        usingItem = false;
+        long chargeMs = (System.nanoTime() - useStartNanos) / 1000000L;
+        Stack held = slots[36 + currentItem];
+        if (held != null && held.id == BOW) {
+            events.add("ARROW fired chargeMs=" + chargeMs);
+        }
+    }
+
+    /** Any arrow anywhere in the inventory (the bow helper's ammo check). */
+    boolean hasArrows() {
+        for (int i = 0; i < 45; i++) {
+            if (slots[i] != null && slots[i].id == ARROW) return true;
+        }
+        return false;
+    }
+
+    /** Test body for the bow helper: the bow held, arrows in the hotbar. */
+    void bowBody() {
+        standardBody();
+        slots[36] = new Stack(BOW, 1, 0, 400);    // the bow held in slot 1
+        slots[40] = new Stack(ARROW, 64, 0, 0);   // arrows in hotbar slot 5
+        events.clear();
+    }
+
+    /** The current charge of a held bow in ms (-1 when not charging). */
+    long bowChargeMs() {
+        return usingItem ? (System.nanoTime() - useStartNanos) / 1000000L : -1L;
+    }
+
+    // ---------------------------------------------- vanilla container logic
     /**
      * Container.slotClick mode 2, transcribed 1:1 from the decompiled 1.8.9
      * source: the clicked stack is COPIED to the hotbar slot first; the
@@ -781,6 +905,18 @@ final class SimGame implements GamePort {
         return true;
     }
 
+    /**
+     * v4.6.0: the crosshair safety read the wear-back's right-click equip
+     * checks before sending the use action. The sim models the two unsafe
+     * cases through fault knobs (an entity in reach / an activatable block
+     * like a chest in reach); the default crosshair is safe. (Implements
+     * GamePort.crosshairSafeForUse - the interface lands with the
+     * wear-back itself.)
+     */
+    public boolean crosshairSafeForUse() {
+        return !crosshairHitsEntity && !crosshairHitsChest;
+    }
+
     // ------------------------------------------------------------- helpers
 
     /** Standard test body: full armor (mixed damage), sword, potion, junk. */
@@ -803,6 +939,11 @@ final class SimGame implements GamePort {
         cursorY = 400;
         potionEffects = false;
         legacyCentering = false;
+        usingItem = false;
+        useStartNanos = 0;
+        crosshairHitsEntity = false;
+        crosshairHitsChest = false;
+        for (int b = 0; b < mouseButtons.length; b++) mouseButtons[b] = false;
         serverMode = ServerMode.REPAIR_HELD;
         serverDelayMs = 40;
         serverReceived.clear();

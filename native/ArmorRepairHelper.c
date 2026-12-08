@@ -64,6 +64,16 @@
  *                                     the vanilla Ctrl+Q whole-stack drop as
  *                                     one chord; the mod is NEVER left down
  *                                     on a failed key post)
+ *   MBTN <L|R|M> <1|0>       -> OK   (v4.3.0: press/release a mouse button
+ *                                     with SendInput - the bow helper's
+ *                                     draw/release and the repair flow's
+ *                                     right-click wear-back. A DOWN event
+ *                                     requires the Minecraft window to BE
+ *                                     the foreground window (ERR FOCUS:
+ *                                     a click must never land in another
+ *                                     app the user alt-tabbed into); the
+ *                                     UP event skips that check so a held
+ *                                     button can never stay stuck)
  *   MCHAR <text...>          -> OK   (WM_CHAR per character)
  *   SLEEP <ms>               -> OK   (debug convenience, 0..10000)
  *   QUIT                     -> OK, then exit 0
@@ -109,6 +119,14 @@ typedef void *HWND;
 #define WM_KEYUP       257u
 #define WM_CHAR        258u
 
+/* mouse button injection flags (winuser.h values; the mock has no windows.h) */
+#define MOUSEEVENTF_LEFTDOWN    0x0002u
+#define MOUSEEVENTF_LEFTUP      0x0004u
+#define MOUSEEVENTF_RIGHTDOWN   0x0008u
+#define MOUSEEVENTF_RIGHTUP     0x0010u
+#define MOUSEEVENTF_MIDDLEDOWN  0x0020u
+#define MOUSEEVENTF_MIDDLEUP    0x0040u
+
 /* the geometry types/constants the shared winRect layer needs (mirrors
  * winuser.h so the REAL readWindowRect/rectSane code compiles unchanged) */
 typedef struct { long left, top, right, bottom; } RECT;
@@ -118,7 +136,7 @@ typedef struct { long x, y; } POINT;
 #define SM_CXVIRTUALSCREEN 78
 #define SM_CYVIRTUALSCREEN 79
 
-static const char *HELPER_VERSION_S = "4.2.0-mock";
+static const char *HELPER_VERSION_S = "4.3.0-mock";
 static HWND g_hwnd = (HWND) 0x1234;
 static DWORD g_parentPid = 4242;
 static long g_mockCursorX = 111, g_mockCursorY = 222;
@@ -142,6 +160,11 @@ static long g_mockMissX = 0, g_mockMissY = 0;
 static RECT g_mockRect = {0, 0, 854, 480};
 static long g_mockOriginX = 100, g_mockOriginY = 50;
 static int g_mockDeskX = 0, g_mockDeskY = 0, g_mockDeskW = 1920, g_mockDeskH = 1080;
+/* v4.3.0 mouse-button injection knobs (see sendMouseButton below):
+ * AR_MOCK_FOCUS=0 -> the MC window is NOT foreground (DOWN answers ERR
+ * FOCUS, UP still OK); AR_MOCK_SENDFAIL=1 -> SendInput fails (ERR SEND). */
+static int g_mockForeground = 1;
+static int g_mockSendFail = 0;
 
 static void mockEnvPoint(const char *name, long *x, long *y) {
     const char *v = getenv(name);
@@ -164,6 +187,10 @@ static void mockInitKnobs(void) {
                       &g_mockDeskW, &g_mockDeskH) != 4) {
         g_mockDeskX = 0; g_mockDeskY = 0; g_mockDeskW = 1920; g_mockDeskH = 1080;
     }
+    v = getenv("AR_MOCK_FOCUS");
+    if (v != NULL) g_mockForeground = atoi(v);
+    v = getenv("AR_MOCK_SENDFAIL");
+    if (v != NULL) g_mockSendFail = atoi(v);
 }
 
 static void out(const char *s) { printf("%s\n", s); fflush(stdout); }
@@ -244,6 +271,29 @@ static BOOL GetCursorPos(POINT *pt) {
     pt->x = g_mockCursorX; pt->y = g_mockCursorY;
     return TRUE;
 }
+
+/* v4.3.0 mouse-button injection mocks. AR_MOCK_FOCUS=0 models the user
+ * alt-tabbing away (the Minecraft window is NOT foreground - every DOWN
+ * must answer ERR FOCUS, while the UP must still succeed so a held button
+ * can never stay stuck); AR_MOCK_SENDFAIL=1 models a failed SendInput. */
+
+static HWND GetForegroundWindow(void) {
+    return g_mockForeground ? g_hwnd : (HWND) 0x9999;
+}
+
+static BOOL sendMouseButton(DWORD flags, int isDown, BOOL *focusRefused) {
+    *focusRefused = FALSE;
+    const char *name = flags == MOUSEEVENTF_RIGHTDOWN || flags == MOUSEEVENTF_RIGHTUP ? "R"
+                     : flags == MOUSEEVENTF_MIDDLEDOWN || flags == MOUSEEVENTF_MIDDLEUP ? "M"
+                     : "L";
+    if (g_mockSendFail) return FALSE;
+    if (isDown && GetForegroundWindow() != g_hwnd) {
+        *focusRefused = TRUE;
+        return FALSE;
+    }
+    fprintf(stderr, "SENDINPUT btn=%s %s\n", name, isDown ? "down" : "up");
+    return TRUE;
+}
 static BOOL SetCursorPos(long x, long y) {
     fprintf(stderr, "SETCURSORPOS %ld %ld\n", x, y);
     g_mockCursorX = x; g_mockCursorY = y;
@@ -274,7 +324,7 @@ static void leaveWindowContext(void) {}
 #include <string.h>
 #include <stdarg.h>
 
-#define HELPER_VERSION_S "4.2.0"
+#define HELPER_VERSION_S "4.3.0"
 
 static DWORD g_parentPid = 0;
 static HWND  g_hwnd = NULL;      /* the Minecraft window */
@@ -669,6 +719,36 @@ static BOOL restoreCursor(long x, long y) {
     return ok;
 }
 
+/**
+ * v4.3.0: press or release a mouse button with SendInput - the same REAL
+ * input channel the cursor move uses (MOUSEEVENTF_xDOWN / xUP). This is
+ * the bow helper's draw/release and the repair flow's right-click
+ * wear-back.
+ *
+ * The injected BUTTON event is delivered to the window UNDER THE CURSOR
+ * (it is not a posted message targeted at a hwnd), so a DOWN requires the
+ * Minecraft window to BE the foreground window - a right click must never
+ * land in another application the user alt-tabbed into, and a stuck
+ * down-state in a foreign app is far worse than a refused click (the
+ * caller answers ERR FOCUS). The UP event skips the foreground check ON
+ * PURPOSE: releasing a held button must always succeed, because a button
+ * left down corrupts every later click of the session (the Java cleanup
+ * paths rely on this).
+ */
+static BOOL sendMouseButton(DWORD flags, int isDown, BOOL *focusRefused) {
+    *focusRefused = FALSE;
+    if (!hwndValid() && !findWindow(g_parentPid)) return FALSE;
+    if (isDown && GetForegroundWindow() != g_hwnd) {
+        *focusRefused = TRUE;
+        return FALSE;
+    }
+    INPUT in;
+    ZeroMemory(&in, sizeof(in));
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = flags;
+    return SendInput(1, &in, sizeof(INPUT)) == 1; /* exactly one event */
+}
+
 #endif /* HELPER_MOCK */
 
 /* ------------------------------------------------------------ shared layer */
@@ -1030,6 +1110,46 @@ int main(int argc, char **argv) {
                     }
                 } else {
                     out("ERR SEND");
+                }
+            }
+        } else if (strcmp(cmd, "MBTN") == 0) {
+            /* v4.3.0: MBTN <L|R|M> <1|0> -> OK - press or release a mouse
+             * button with SendInput (see sendMouseButton for the
+             * foreground/focus discipline). A DOWN refused by the focus
+             * check answers ERR FOCUS; every other failure is ERR SEND
+             * (dead window / SendInput failure). */
+            char btnStr[8], stStr[8];
+            if (sscanf(line, "%*s %7s %7s", btnStr, stStr) != 2) {
+                out("ERR ARGS");
+            } else {
+                DWORD down = 0, up = 0;
+                if (btnStr[1] == '\0') {
+                    char b = btnStr[0] == 'L' || btnStr[0] == 'l' ? 'L'
+                           : btnStr[0] == 'R' || btnStr[0] == 'r' ? 'R'
+                           : btnStr[0] == 'M' || btnStr[0] == 'm' ? 'M' : 0;
+                    if (b == 'L') {
+                        down = MOUSEEVENTF_LEFTDOWN;
+                        up = MOUSEEVENTF_LEFTUP;
+                    } else if (b == 'R') {
+                        down = MOUSEEVENTF_RIGHTDOWN;
+                        up = MOUSEEVENTF_RIGHTUP;
+                    } else if (b == 'M') {
+                        down = MOUSEEVENTF_MIDDLEDOWN;
+                        up = MOUSEEVENTF_MIDDLEUP;
+                    }
+                }
+                int isDown = stStr[1] == '\0'
+                        ? (stStr[0] == '1' ? 1 : stStr[0] == '0' ? 0 : -1) : -1;
+                if (down == 0 || isDown < 0) {
+                    out("ERR ARGS");
+                } else {
+                    BOOL focusRefused = FALSE;
+                    if (sendMouseButton(isDown ? down : up, isDown,
+                                        &focusRefused)) {
+                        out("OK");
+                    } else {
+                        out(focusRefused ? "ERR FOCUS" : "ERR SEND");
+                    }
                 }
             }
         } else if (strcmp(cmd, "MCHAR") == 0) {

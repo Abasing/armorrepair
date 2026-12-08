@@ -33,6 +33,15 @@ mocked Win32 call):
 
 ## Version history
 
+- 4.3.0 - new `MBTN <L|R|M> <1|0>` command: press/release a mouse button
+  with SendInput (MOUSEEVENTF_xDOWN/xUP) - the same REAL input channel the
+  cursor move uses. The bow helper's automated draw/release and the repair
+  flow's right-click wear-back are built on it. A DOWN event is delivered
+  to the window under the cursor, so it requires the Minecraft window to
+  be the foreground window (ERR FOCUS otherwise - a click must never land
+  in another app the user alt-tabbed into); the UP event skips that check
+  so a held button can never stay stuck. A pre-4.3.0 helper answers
+  ERR UNKNOWN and the callers fall back.
 - 4.2.0 - new `MCHORD <modVk> <keyVk>` command: hold the modifier, tap the
   key, release the modifier - the vanilla Ctrl+Q whole-stack drop as ONE
   real input chord. The modifier stays down ~40 ms after the key's
@@ -76,6 +85,10 @@ and environment knobs:
   geometry tests);
 - `AR_MOCK_MISS="dx dy"` - the modeled cursor lands offset, which must
   surface as `ERR MOVE` with both points.
+- `AR_MOCK_FOCUS=0` - the Minecraft window is NOT the foreground window;
+  every `MBTN ... 1` (down) must answer `ERR FOCUS` while `MBTN ... 0`
+  (up) still succeeds (a held button can never stay stuck);
+- `AR_MOCK_SENDFAIL=1` - the SendInput button submission fails (`ERR SEND`).
 
 The real build exposes none of these; it verifies itself at runtime via
 the HELLO DPI fields and the MHOVER readback.

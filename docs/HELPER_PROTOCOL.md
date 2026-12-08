@@ -1,4 +1,4 @@
-# Helper protocol (v4 / 4.1.1)
+# Helper protocol (v4 / 4.3.0)
 
 Helper build 4.1.0 verifies its own DPI awareness by readback and its own
 cursor moves by reading the cursor back. The protocol gained diagnostic
@@ -6,6 +6,13 @@ fields (HELLO), virtual-desktop metrics (WINRECT) and a cursor-arrival
 readback (MHOVER); the Java parser accepts both the new and the legacy
 forms, so a mod build always works with the helper build bundled in the
 same jar.
+
+4.3.0 adds `MBTN` - mouse button DOWN/UP as a real SendInput event (the
+bow helper's automated draw and the repair flow's right-click wear-back).
+Nothing changed for the existing commands; a pre-4.3.0 helper answers
+`ERR UNKNOWN` to MBTN and callers fall back (the repair flow re-opens the
+inventory swap; the bow helper reports "helper update required" and stays
+off).
 
 4.1.1 changes NOTHING on the wire - it changes the MHOVER readback from a
 single sample to a bounded settle poll (see the MHOVER row): SendInput only
@@ -32,13 +39,16 @@ never reused.
 | `MSAVE` | `OK` | save the current cursor position (once per repair flow) |
 | `MREST` | `OK` | restore the saved cursor position (`ERR NOSAVE` when nothing was saved) |
 | `MKEY <vk> [holdMs]` | `OK` | tap a Windows virtual key: `WM_KEYDOWN` + hold (default 18 ms) + `WM_KEYUP`, posted to the Minecraft window with a proper scancode lParam |
+| `MCHORD <modVk> <keyVk>` | `OK` | v4.2.0: hold mod, tap key, release mod - the vanilla Ctrl+Q whole-stack drop as ONE input chord. The modifier is NEVER left down on a failed key post. |
+| `MBTN <L\|R\|M> <1\|0>` | `OK` / `ERR FOCUS` / `ERR SEND` | v4.3.0: press (`1`) or release (`0`) a mouse button with `SendInput(MOUSEEVENTF_xDOWN/xUP)` - a REAL input event through the Windows input stack, exactly like the cursor move. Used by the bow helper (draw/release) and the repair flow (the right-click wear-back). A DOWN event is delivered to the window UNDER THE CURSOR, so it requires the Minecraft window to be the FOREGROUND window - `ERR FOCUS` otherwise (a click must never land in another app the user alt-tabbed into). The UP event skips that check ON PURPOSE: releasing a held button must always succeed so the button can never stay stuck (the Java cleanup paths rely on this). |
 | `MCHAR <text...>` | `OK` | one `WM_CHAR` per character (minimal UTF-8 decode). v4.2.0: the flow no longer types - the command goes out through the mod's macro keybind (an `MKEY` on the macro key, default TAB). The command stays in the protocol and in the WinPump model (the pinned TranslateMessage verdict). |
 | `SLEEP <ms>` | `OK` | debug convenience, clamped to 0..10000 |
 | `QUIT` | `OK` then exit 0 | graceful shutdown |
 
 Errors: `ERR ARGS` (malformed), `ERR VK` (invalid virtual key), `ERR SEND`
 (post/move failed or off-desktop), `ERR MOVE` (submitted but the cursor
-did not reach the requested point), `ERR UNKNOWN` (unknown command),
+did not reach the requested point), `ERR FOCUS` (MBTN down with the
+Minecraft window not foreground), `ERR UNKNOWN` (unknown command),
 `ERR NOWINDOW` / `ERR NOPID` / `ERR CURSOR` / `ERR NOSAVE`.
 
 ## DPI awareness (v4.1.0)
